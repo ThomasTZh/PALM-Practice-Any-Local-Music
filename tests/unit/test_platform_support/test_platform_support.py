@@ -286,6 +286,7 @@ class FakeBoundProcess:
         return self.command.split()
 
 
+@pytest.mark.skipif(ps.WINDOWS, reason="Windows cannot open a directory as a file descriptor")
 def test_fsync_directory_is_posix_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from basseparate import platform_support
 

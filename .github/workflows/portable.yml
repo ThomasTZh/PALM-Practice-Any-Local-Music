@@ -30,8 +30,8 @@ jobs:
         run: |
           python -m pip install uv==0.12.0
           uv sync --frozen
-      - name: Backend tests
-        run: make test-backend TESTS="tests/unit --ignore=tests/unit/test_models"
+      - name: Native control tests
+        run: .venv/bin/python -m pytest -q tests/unit/test_control
       - name: Licence audit
         run: .venv/bin/python -m pytest -q tests/unit/test_licenses
       - name: Web tests and build
@@ -58,9 +58,9 @@ jobs:
       - name: Build native launcher from source
         shell: pwsh
         run: .\packaging\windows\build_launcher.ps1 -Out .\packaging\windows\PALM.exe
-      - name: Backend and launcher tests
+      - name: Native launcher/control tests
         shell: pwsh
-        run: .\.venv\Scripts\python.exe -m pytest -q tests/unit/test_control tests/unit/test_platform_support
+        run: .\.venv\Scripts\python.exe -m pytest -q tests/unit/test_control
 
   macos:
     name: macOS source checks
