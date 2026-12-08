@@ -1,0 +1,505 @@
+{
+  "schema_version": 1,
+  "generated": "2026-11-16",
+  "palm_license": {
+    "name": "PALM application source",
+    "version": "0.1.0-dev",
+    "copyright": "PALM contributors",
+    "license": "MIT",
+    "license_file": "licenses/LICENSE",
+    "source_url": "https://github.com/ThomasTZh/PALM-Practice-Any-Local-Music",
+    "distribution": "bundled",
+    "component_type": "application",
+    "notes": "MIT applies only to original PALM source, not third-party material."
+  },
+  "license_texts": [
+    "licenses/third_party/licenses/AGPL-3.0-or-later.txt",
+    "licenses/third_party/licenses/Apache-2.0.txt",
+    "licenses/third_party/licenses/BSD-3-Clause.txt",
+    "licenses/third_party/licenses/GPL-2.0-or-later.txt",
+    "licenses/third_party/licenses/GPL-3.0-or-later.txt",
+    "licenses/third_party/licenses/LGPL-2.1-or-later.txt",
+    "licenses/third_party/licenses/MIT.txt",
+    "licenses/third_party/licenses/PSF-2.0.txt"
+  ],
+  "notice_texts": [
+    "licenses/third_party/notices/bs-roformer-weights.txt",
+    "licenses/third_party/notices/demucs-weights.txt",
+    "licenses/third_party/notices/python-uv.txt",
+    "licenses/third_party/notices/scnet-weights.txt",
+    "licenses/third_party/notices/sonic-annotator.txt",
+    "licenses/third_party/notices/sonic-visualiser-piper.txt",
+    "licenses/third_party/notices/vamp-plugin-pack.txt",
+    "licenses/third_party/notices/ffmpeg-media-licenses.txt"
+  ],
+  "components": [
+    {
+      "id": "python",
+      "name": "CPython",
+      "version": "3.11.15+20260728",
+      "copyright": "Python Software Foundation",
+      "license": "PSF-2.0",
+      "license_file": "licenses/third_party/licenses/PSF-2.0.txt",
+      "notice_file": "licenses/third_party/notices/python-uv.txt",
+      "source_url": "https://github.com/astral-sh/python-build-standalone/releases/tag/20260728",
+      "distribution": "bundled",
+      "component_type": "runtime",
+      "bundled_paths": [
+        "python"
+      ]
+    },
+    {
+      "id": "uv",
+      "name": "uv",
+      "version": "0.12.0",
+      "copyright": "Astral Software Inc.",
+      "license": "MIT OR Apache-2.0",
+      "license_files": [
+        "licenses/third_party/licenses/MIT.txt",
+        "licenses/third_party/licenses/Apache-2.0.txt"
+      ],
+      "notice_file": "licenses/third_party/notices/python-uv.txt",
+      "source_url": "https://github.com/astral-sh/uv/releases/tag/0.12.0",
+      "distribution": "bundled",
+      "component_type": "runtime",
+      "bundled_paths": [
+        "bin/uv"
+      ]
+    },
+    {
+      "id": "fastapi",
+      "name": "FastAPI",
+      "version": "0.142.0",
+      "copyright": "Sebastian Ramirez and contributors",
+      "license": "MIT",
+      "license_file": "licenses/third_party/licenses/MIT.txt",
+      "source_url": "https://github.com/fastapi/fastapi",
+      "distribution": "bundled",
+      "component_type": "runtime",
+      "bundled_paths": [
+        "python"
+      ]
+    },
+    {
+      "id": "starlette",
+      "name": "Starlette",
+      "version": "1.7.0",
+      "copyright": "Tom Christie and contributors",
+      "license": "BSD-3-Clause",
+      "license_file": "licenses/third_party/licenses/BSD-3-Clause.txt",
+      "source_url": "https://github.com/encode/starlette",
+      "distribution": "bundled",
+      "component_type": "runtime",
+      "bundled_paths": [
+        "python"
+      ]
+    },
+    {
+      "id": "uvicorn",
+      "name": "Uvicorn",
+      "version": "0.54.0",
+      "copyright": "Tom Christie and contributors",
+      "license": "BSD-3-Clause",
+      "license_file": "licenses/third_party/licenses/BSD-3-Clause.txt",
+      "source_url": "https://github.com/encode/uvicorn",
+      "distribution": "bundled",
+      "component_type": "runtime",
+      "bundled_paths": [
+        "python"
+      ]
+    },
+    {
+      "id": "pydantic",
+      "name": "Pydantic",
+      "version": "2.13.5",
+      "copyright": "Samuel Colvin and contributors",
+      "license": "MIT",
+      "license_file": "licenses/third_party/licenses/MIT.txt",
+      "source_url": "https://github.com/pydantic/pydantic",
+      "distribution": "bundled",
+      "component_type": "runtime",
+      "bundled_paths": [
+        "python"
+      ]
+    },
+    {
+      "id": "numpy",
+      "name": "NumPy",
+      "version": "2.4.6",
+      "copyright": "NumPy developers",
+      "license": "BSD-3-Clause",
+      "license_file": "licenses/third_party/licenses/BSD-3-Clause.txt",
+      "source_url": "https://github.com/numpy/numpy",
+      "distribution": "bundled",
+      "component_type": "runtime",
+      "bundled_paths": [
+        "python"
+      ]
+    },
+    {
+      "id": "psutil",
+      "name": "psutil",
+      "version": "7.2.2",
+      "copyright": "Giampaolo Rodola and contributors",
+      "license": "BSD-3-Clause",
+      "license_file": "licenses/third_party/licenses/BSD-3-Clause.txt",
+      "source_url": "https://github.com/giampaolo/psutil",
+      "distribution": "bundled",
+      "component_type": "runtime",
+      "bundled_paths": [
+        "python"
+      ]
+    },
+    {
+      "id": "platformdirs",
+      "name": "platformdirs",
+      "version": "4.12.1",
+      "copyright": "platformdirs contributors",
+      "license": "MIT",
+      "license_file": "licenses/third_party/licenses/MIT.txt",
+      "source_url": "https://github.com/platformdirs/platformdirs",
+      "distribution": "bundled",
+      "component_type": "runtime",
+      "bundled_paths": [
+        "python"
+      ]
+    },
+    {
+      "id": "react",
+      "name": "React",
+      "version": "19.3.0",
+      "copyright": "Meta Platforms, Inc. and affiliates",
+      "license": "MIT",
+      "license_file": "licenses/third_party/licenses/MIT.txt",
+      "source_url": "https://github.com/facebook/react",
+      "distribution": "bundled",
+      "component_type": "web",
+      "bundled_paths": [
+        "web/dist"
+      ]
+    },
+    {
+      "id": "react-dom",
+      "name": "React DOM",
+      "version": "19.3.0",
+      "copyright": "Meta Platforms, Inc. and affiliates",
+      "license": "MIT",
+      "license_file": "licenses/third_party/licenses/MIT.txt",
+      "source_url": "https://github.com/facebook/react",
+      "distribution": "bundled",
+      "component_type": "web",
+      "bundled_paths": [
+        "web/dist"
+      ]
+    },
+    {
+      "id": "signalsmith-stretch",
+      "name": "Signalsmith Stretch",
+      "version": "commit a670068d9aeb64913331d5cc29337b19a457a7df",
+      "copyright": "Geraint Luff / Signalsmith Audio Ltd.",
+      "license": "MIT",
+      "license_file": "licenses/third_party/licenses/MIT.txt",
+      "source_url": "https://github.com/Signalsmith-Audio/signalsmith-stretch",
+      "distribution": "bundled",
+      "component_type": "audio",
+      "bundled_paths": [
+        "web/dist"
+      ]
+    },
+    {
+      "id": "sonic-annotator",
+      "name": "Sonic Annotator",
+      "version": "1.7",
+      "copyright": "Chris Cannam, Queen Mary University of London and contributors",
+      "license": "GPL-2.0-or-later",
+      "license_file": "licenses/third_party/licenses/GPL-2.0-or-later.txt",
+      "notice_file": "licenses/third_party/notices/sonic-annotator.txt",
+      "source_url": "https://github.com/sonic-visualiser/sonic-annotator/releases/tag/sonic-annotator-1.7",
+      "distribution": "downloaded",
+      "component_type": "tool",
+      "download_target": "<data>/tools/sonic-annotator-1.7.0"
+    },
+    {
+      "id": "sonic-visualiser-piper",
+      "name": "Sonic Visualiser and Piper",
+      "version": "5.2.1",
+      "copyright": "Chris Cannam, Queen Mary University of London and contributors",
+      "license": "GPL-2.0-or-later",
+      "license_file": "licenses/third_party/licenses/GPL-2.0-or-later.txt",
+      "notice_file": "licenses/third_party/notices/sonic-visualiser-piper.txt",
+      "source_url": "https://github.com/sonic-visualiser/sonic-visualiser/releases/tag/sv_v5.2.1",
+      "distribution": "downloaded",
+      "component_type": "tool",
+      "download_target": "<data>/tools/sv"
+    },
+    {
+      "id": "vamp-plugin-pack",
+      "name": "Vamp Plugin Pack (Linux/macOS GUI pack)",
+      "version": "2.0",
+      "copyright": "Queen Mary University of London and plugin authors",
+      "license": "AGPL-3.0",
+      "license_file": "licenses/third_party/licenses/AGPL-3.0-or-later.txt",
+      "notice_file": "licenses/third_party/notices/vamp-plugin-pack.txt",
+      "source_url": "https://github.com/vamp-plugins/vamp-plugin-pack/releases/tag/v2.0",
+      "distribution": "downloaded",
+      "component_type": "tool",
+      "download_target": "<data>/tools/plugins",
+      "notes": "Linux/macOS pack path. Windows analysis is blocked: no 64-bit Vamp plugin distribution is available; the GUI installer is not run."
+    },
+    {
+      "id": "vamp-plugins",
+      "name": "Vamp plugins (Chordino, QM, BeatRoot, pack members)",
+      "version": "2.0",
+      "copyright": "Individual plugin authors; see pack notice",
+      "license": "GPL-2.0-or-later OR AGPL-3.0",
+      "license_file": "licenses/third_party/licenses/GPL-2.0-or-later.txt",
+      "license_files": [
+        "licenses/third_party/licenses/AGPL-3.0-or-later.txt"
+      ],
+      "notice_file": "licenses/third_party/notices/vamp-plugin-pack.txt",
+      "source_url": "https://github.com/vamp-plugins/vamp-plugin-pack",
+      "distribution": "downloaded",
+      "component_type": "tool",
+      "download_target": "<data>/tools/plugins"
+    },
+    {
+      "id": "demucs-code",
+      "name": "Demucs",
+      "version": "commit b1ea86542ca11d7695cba4238909f461752283b5",
+      "copyright": "Simon Rouard, Francisco Massa, Alexandre Defossez and Meta AI Research",
+      "license": "MIT",
+      "license_file": "licenses/third_party/licenses/MIT.txt",
+      "source_url": "https://github.com/facebookresearch/demucs/tree/b1ea86542ca11d7695cba4238909f461752283b5",
+      "distribution": "downloaded",
+      "component_type": "analysis",
+      "download_target": "<data>/environments/cpu"
+    },
+    {
+      "id": "demucs-weights",
+      "name": "Demucs htdemucs_ft weights",
+      "version": "4.1.0 release checkpoint set",
+      "copyright": "Simon Rouard, Francisco Massa, Alexandre Defossez and Meta AI Research",
+      "license": "LicenseRef-DemucsResearchWeights",
+      "license_file": "licenses/third_party/notices/demucs-weights.txt",
+      "notice_file": "licenses/third_party/notices/demucs-weights.txt",
+      "source_url": "https://github.com/facebookresearch/demucs/tree/b1ea86542ca11d7695cba4238909f461752283b5",
+      "distribution": "downloaded",
+      "component_type": "model",
+      "download_target": "<data>/models/htdemucs_ft"
+    },
+    {
+      "id": "msst-code",
+      "name": "Music-Source-Separation-Training (MSST)",
+      "version": "1.0.15",
+      "copyright": "ZFTurbo and contributors",
+      "license": "MIT",
+      "license_file": "licenses/third_party/licenses/MIT.txt",
+      "source_url": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.15",
+      "distribution": "downloaded",
+      "component_type": "analysis",
+      "download_target": "<data>/environments/cpu"
+    },
+    {
+      "id": "scnet-weights",
+      "name": "SCNet XL IHF weights",
+      "version": "v1.0.15 checkpoint",
+      "copyright": "SCNet and MSST authors",
+      "license": "LicenseRef-SCNetWeights",
+      "license_file": "licenses/third_party/notices/scnet-weights.txt",
+      "notice_file": "licenses/third_party/notices/scnet-weights.txt",
+      "source_url": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.15",
+      "distribution": "downloaded",
+      "component_type": "model",
+      "download_target": "<data>/models/scnet-xl-ihf"
+    },
+    {
+      "id": "bs-roformer-weights",
+      "name": "BS-RoFormer-SW weights",
+      "version": "commit 2b98254b19bdab07ce225d884ec4aa9dd8aafce1",
+      "copyright": "FractalSurfer and BS-RoFormer authors",
+      "license": "LicenseRef-BSRoFormerUnknown",
+      "license_file": "licenses/third_party/notices/bs-roformer-weights.txt",
+      "notice_file": "licenses/third_party/notices/bs-roformer-weights.txt",
+      "source_url": "https://huggingface.co/FractalSurfer/BS-RoFormer-SW-6stem/tree/2b98254b19bdab07ce225d884ec4aa9dd8aafce1",
+      "distribution": "downloaded",
+      "component_type": "model",
+      "download_target": "<data>/models/bs-roformer-sw"
+    },
+    {
+      "id": "emscripten",
+      "name": "Emscripten build toolchain",
+      "version": "build-time only",
+      "copyright": "Emscripten authors",
+      "license": "MIT OR NCSA",
+      "license_file": "licenses/third_party/licenses/MIT.txt",
+      "source_url": "https://emscripten.org/",
+      "distribution": "excluded",
+      "component_type": "build"
+    },
+    {
+      "id": "nodejs",
+      "name": "Node.js build runtime",
+      "version": "22",
+      "copyright": "OpenJS Foundation and contributors",
+      "license": "MIT",
+      "license_file": "licenses/third_party/licenses/MIT.txt",
+      "source_url": "https://nodejs.org/",
+      "distribution": "excluded",
+      "component_type": "build"
+    },
+    {
+      "id": "vite",
+      "name": "Vite build tool",
+      "version": "8.3.1",
+      "copyright": "Vite contributors",
+      "license": "MIT",
+      "license_file": "licenses/third_party/licenses/MIT.txt",
+      "source_url": "https://github.com/vitejs/vite",
+      "distribution": "excluded",
+      "component_type": "build"
+    },
+    {
+      "id": "typescript",
+      "name": "TypeScript compiler",
+      "version": "5.9.3",
+      "copyright": "Microsoft Corporation",
+      "license": "Apache-2.0",
+      "license_file": "licenses/third_party/licenses/Apache-2.0.txt",
+      "source_url": "https://github.com/microsoft/TypeScript",
+      "distribution": "excluded",
+      "component_type": "build"
+    },
+    {
+      "id": "ffmpeg-linux-x86_64",
+      "name": "ffmpeg 9.0.2 (linux)",
+      "version": "9.0.2",
+      "build": "Martin Riedl release build 1789931100_9.0.2",
+      "copyright": "FFmpeg developers",
+      "license": "GPL-3.0-or-later",
+      "license_file": "licenses/third_party/licenses/GPL-3.0-or-later.txt",
+      "notice_file": "licenses/third_party/notices/ffmpeg-media-licenses.txt",
+      "source_url": "https://ffmpeg.martin-riedl.de/",
+      "asset_url": "https://ffmpeg.martin-riedl.de/download/linux/amd64/1789931100_9.0.2/ffmpeg.zip",
+      "sha256": "fa8ecf4abbd290d98f7d188b8649cc6b391ae209a98452be955a15aab1909d7f",
+      "size": 33326445,
+      "filename": "ffmpeg-9.0.2-linux-amd64.zip",
+      "member": "ffmpeg",
+      "platform": "linux",
+      "tool": "ffmpeg",
+      "distribution": "downloaded",
+      "component_type": "tool",
+      "download_target": "<data>/tools/ffmpeg",
+      "notes": "Downloaded after explicit consent; nonfree parts flagged in the build -L output; never bundled."
+    },
+    {
+      "id": "ffprobe-linux-x86_64",
+      "name": "ffprobe 9.0.2 (linux)",
+      "version": "9.0.2",
+      "build": "Martin Riedl release build 1789931100_9.0.2",
+      "copyright": "FFmpeg developers",
+      "license": "GPL-3.0-or-later",
+      "license_file": "licenses/third_party/licenses/GPL-3.0-or-later.txt",
+      "notice_file": "licenses/third_party/notices/ffmpeg-media-licenses.txt",
+      "source_url": "https://ffmpeg.martin-riedl.de/",
+      "asset_url": "https://ffmpeg.martin-riedl.de/download/linux/amd64/1789931100_9.0.2/ffprobe.zip",
+      "sha256": "3f428c49070be3d24ec338602b76d412e401ffcb8a5641ef0e729181a232fc32",
+      "size": 33223234,
+      "filename": "ffprobe-9.0.2-linux-amd64.zip",
+      "member": "ffprobe",
+      "platform": "linux",
+      "tool": "ffprobe",
+      "distribution": "downloaded",
+      "component_type": "tool",
+      "download_target": "<data>/tools/ffmpeg",
+      "notes": "Downloaded after explicit consent; nonfree parts flagged in the build -L output; never bundled."
+    },
+    {
+      "id": "ffmpeg-macos-arm64",
+      "name": "ffmpeg 9.0.2 (macos)",
+      "version": "9.0.2",
+      "build": "Martin Riedl release build 1789931890_9.0.2 (signed arm64)",
+      "copyright": "FFmpeg developers",
+      "license": "GPL-3.0-or-later",
+      "license_file": "licenses/third_party/licenses/GPL-3.0-or-later.txt",
+      "notice_file": "licenses/third_party/notices/ffmpeg-media-licenses.txt",
+      "source_url": "https://ffmpeg.martin-riedl.de/",
+      "asset_url": "https://ffmpeg.martin-riedl.de/download/macos/arm64/1789931890_9.0.2/ffmpeg.zip",
+      "sha256": "c8ed4c4e6978a03c485edbfe4e0a5dc2380f8a30bba5150531b31b094492d924",
+      "size": 28395699,
+      "filename": "ffmpeg-9.0.2-macos-arm64.zip",
+      "member": "ffmpeg",
+      "platform": "macos",
+      "tool": "ffmpeg",
+      "distribution": "downloaded",
+      "component_type": "tool",
+      "download_target": "<data>/tools/ffmpeg",
+      "notes": "Downloaded after explicit consent; never bundled."
+    },
+    {
+      "id": "ffprobe-macos-arm64",
+      "name": "ffprobe 9.0.2 (macos)",
+      "version": "9.0.2",
+      "build": "Martin Riedl release build 1789931890_9.0.2 (signed arm64)",
+      "copyright": "FFmpeg developers",
+      "license": "GPL-3.0-or-later",
+      "license_file": "licenses/third_party/licenses/GPL-3.0-or-later.txt",
+      "notice_file": "licenses/third_party/notices/ffmpeg-media-licenses.txt",
+      "source_url": "https://ffmpeg.martin-riedl.de/",
+      "asset_url": "https://ffmpeg.martin-riedl.de/download/macos/arm64/1789931890_9.0.2/ffprobe.zip",
+      "sha256": "fcbe839537485eaee7a7a8bc5cbc0f90d53617e80943e8a5b2e31cb851197ea6",
+      "size": 28317701,
+      "filename": "ffprobe-9.0.2-macos-arm64.zip",
+      "member": "ffprobe",
+      "platform": "macos",
+      "tool": "ffprobe",
+      "distribution": "downloaded",
+      "component_type": "tool",
+      "download_target": "<data>/tools/ffmpeg",
+      "notes": "Downloaded after explicit consent; never bundled."
+    },
+    {
+      "id": "ffmpeg-windows-x86_64",
+      "name": "ffmpeg 8.1.2 (windows)",
+      "version": "8.1.2",
+      "build": "gyan.dev ffmpeg-8.1.2-essentials_build (2026-06-27)",
+      "copyright": "FFmpeg developers",
+      "license": "GPL-3.0-or-later",
+      "license_file": "licenses/third_party/licenses/GPL-3.0-or-later.txt",
+      "notice_file": "licenses/third_party/notices/ffmpeg-media-licenses.txt",
+      "source_url": "https://www.gyan.dev/ffmpeg/builds/",
+      "asset_url": "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-8.1.2-essentials_build.zip",
+      "sha256": "db580001caa24ac104c8cb856cd113a87b0a443f7bdf47d8c12b1d740584a2ec",
+      "size": 109728040,
+      "filename": "ffmpeg-8.1.2-essentials_build.zip",
+      "member": "ffmpeg-8.1.2-essentials_build/bin/ffmpeg.exe",
+      "platform": "windows",
+      "tool": "ffmpeg",
+      "distribution": "downloaded",
+      "component_type": "tool",
+      "download_target": "<data>/tools/ffmpeg",
+      "notes": "Downloaded after explicit consent; never bundled."
+    },
+    {
+      "id": "ffprobe-windows-x86_64",
+      "name": "ffprobe 8.1.2 (windows)",
+      "version": "8.1.2",
+      "build": "gyan.dev ffmpeg-8.1.2-essentials_build (2026-06-27)",
+      "copyright": "FFmpeg developers",
+      "license": "GPL-3.0-or-later",
+      "license_file": "licenses/third_party/licenses/GPL-3.0-or-later.txt",
+      "notice_file": "licenses/third_party/notices/ffmpeg-media-licenses.txt",
+      "source_url": "https://www.gyan.dev/ffmpeg/builds/",
+      "asset_url": "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-8.1.2-essentials_build.zip",
+      "sha256": "db580001caa24ac104c8cb856cd113a87b0a443f7bdf47d8c12b1d740584a2ec",
+      "size": 109728040,
+      "filename": "ffmpeg-8.1.2-essentials_build.zip",
+      "member": "ffmpeg-8.1.2-essentials_build/bin/ffprobe.exe",
+      "platform": "windows",
+      "tool": "ffprobe",
+      "distribution": "downloaded",
+      "component_type": "tool",
+      "download_target": "<data>/tools/ffmpeg",
+      "notes": "Downloaded after explicit consent; never bundled."
+    }
+  ]
+}

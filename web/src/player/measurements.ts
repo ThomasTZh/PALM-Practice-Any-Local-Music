@@ -1,7 +1,7 @@
 /**
  * Reproducible acceptance measurements (t9, closes t12 finding 1).
  *
- * The numbers quoted in docs/progress.md and in the task report come from
+ * The numbers quoted in the project acceptance notes  come from
  * this module, not from an ad-hoc probe: `measurements.test.ts` runs it and
  * prints the JSON, and the engine tests assert the same tolerances. All
  * measurements use the committed real-WASM artifact through PlaybackCore.
@@ -252,7 +252,7 @@ export function measureLoop(
   };
 }
 
-/** The exact table quoted in docs/progress.md and the task report. */
+/** The exact table quoted in the project acceptance notes and the task report. */
 export interface AcceptanceMeasurements {
   pitch: PitchMeasurement[];
   transpose: PitchMeasurement[];

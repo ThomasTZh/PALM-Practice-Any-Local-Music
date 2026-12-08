@@ -4,9 +4,8 @@ The studio is a local, single-user application. A Python server owns the files
 and the analysis workers; a browser owns playback and the practice UI. Nothing
 leaves the machine: no accounts, no cloud calls, no downloads.
 
-This document describes the shipped code, not a future design. Every measured
-number quoted here is attached to the command that produced it; the full build
-log is [progress.md](progress.md).
+This document describes the shipped code, not a future design. Measured numbers
+are reported with the command that produced them.
 
 ## Processes
 
@@ -275,13 +274,8 @@ placeholder page.
 
 ## Verification
 
-The local gate and acceptance runs used for this document are recorded in
-[progress.md](progress.md) and [acceptance/report.md](acceptance/report.md):
-`make gate` (lint/format/types/fixtures/models verify, 299 backend tests with
-8 skipped, 53 web test files / 524 tests, production build, two-browser golden
-path with two specs) and
-`make accept` (five recordings; the committed report records 5/5 analysed,
-1103.98 s of audio and the per-file wall times of that run). The e2e suite runs
-the real FastAPI server with an isolated temporary data root per run; in the
-final run both Firefox and Chromium advanced the transport, changed speed,
-wrapped the section loop and completed the export.
+`make gate` runs linting, formatting, type checks, fixtures, model metadata,
+backend tests, web typecheck/tests/build and the two-browser golden-path and
+layout suites. `make test-package` checks the packaged contents. The release
+notes record the tested scope; hardware-specific and manual-listening results
+are marked as not covered.

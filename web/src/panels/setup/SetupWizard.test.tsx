@@ -12,6 +12,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   createFakeSetupClient,
   incompleteSetupStatus,
+  staleEnvironmentSetupStatus,
 } from "../../state/fakeSetup";
 import type { SetupJobState, SetupStatus } from "../../state/setup";
 import { SetupWizard } from "./SetupWizard";
@@ -63,7 +64,7 @@ describe("SetupWizard", () => {
     );
     const checks = screen.getByTestId("setup-checks");
     expect(checks).toHaveTextContent("glibc");
-    expect(checks).toHaveTextContent("ffmpeg is not on PATH");
+    expect(checks).not.toHaveTextContent("ffmpeg");
     const tools = screen.getByTestId("setup-tools");
     expect(tools).toHaveTextContent("GPL");
     expect(tools).toHaveTextContent("AGPL");
@@ -92,6 +93,162 @@ describe("SetupWizard", () => {
       ).not.toBeChecked();
     }
     expect(screen.getByTestId("setup-model-install")).toBeDisabled();
+  });
+
+  it("shows every downloadable component and full bundled licences before download", () => {
+    renderWizard(
+      createFakeSetupClient({
+        ...incompleteSetupStatus(),
+        platform: "windows",
+        tools: {
+          sonic_visualiser: {
+            installed: true,
+            path: "C:/PALM/tools/sonic-annotator",
+            license: "GPL-2.0-or-later",
+          },
+          vamp_plugin_pack: {
+            installed: true,
+            path: "C:/PALM/tools/vamp-plugins",
+            license: "AGPL-3.0",
+          },
+        },
+        readiness: {
+          ...incompleteSetupStatus().readiness,
+          tools_ready: true,
+        },
+      }),
+    );
+    const summary = screen.getByTestId("setup-licence-summary");
+    expect(summary).toHaveTextContent("Before downloading");
+    for (const id of [
+      "media-ffmpeg",
+      "media-ffprobe",
+      "tool-sonic",
+      "tool-vamp",
+      "environment-cpu",
+      "environment-cuda",
+      "model-htdemucs_ft",
+      "model-scnet-xl-ihf",
+      "model-bs-roformer-sw",
+    ]) {
+      expect(summary).toContainElement(
+        screen.getByTestId(`licence-component-${id}`),
+      );
+    }
+    const ffmpeg = screen.getByTestId("licence-component-media-ffmpeg");
+    expect(ffmpeg).toHaveTextContent("ffmpeg");
+    expect(ffmpeg).toHaveTextContent(/9\.0\.2|8\.1\.2/);
+    expect(ffmpeg).toHaveTextContent("GPL-3.0-or-later");
+    expect(ffmpeg).toHaveTextContent("Required");
+    expect(screen.getByTestId("licence-component-tool-vamp")).toHaveTextContent(
+      "Bundled",
+    );
+    expect(
+      screen.getByTestId("licence-component-tool-sonic"),
+    ).toHaveTextContent("Bundled");
+    expect(
+      screen.getByTestId("licence-source-media-ffmpeg").getAttribute("href"),
+    ).toMatch(/ffmpeg\.martin-riedl\.de|gyan\.dev/);
+    expect(
+      screen.getByTestId("licence-source-model-bs-roformer-sw"),
+    ).toHaveAttribute(
+      "href",
+      "https://huggingface.co/FractalSurfer/BS-RoFormer-SW-6stem/tree/2b98254b19bdab07ce225d884ec4aa9dd8aafce1",
+    );
+    expect(
+      screen.getByTestId("licence-component-environment-cpu"),
+    ).toHaveTextContent("~500 MB download");
+    expect(screen.getByTestId("licence-text-GPL-3.0")).toHaveTextContent(
+      "GNU GENERAL PUBLIC LICENSE",
+    );
+    expect(screen.getByTestId("licence-text-AGPL-3.0")).toHaveTextContent(
+      "GNU AFFERO GENERAL PUBLIC LICENSE",
+    );
+    expect(screen.getByTestId("setup-media-tools")).toHaveTextContent(
+      "not a system prerequisite",
+    );
+    expect(screen.queryByTestId("setup-windows-analysis-blocker")).toBeNull();
+    expect(screen.queryByLabelText("Accept GPL tool licences")).toBeNull();
+    expect(screen.queryByTestId("setup-tools-install")).toBeNull();
+    expect(screen.getByText("Vamp Plugin Pack")).toBeInTheDocument();
+    expect(screen.getByText("Sonic Annotator")).toBeInTheDocument();
+    expect(screen.getByTestId("setup-media-install")).toBeDisabled();
+    expect(screen.getByTestId("setup-recommended-install")).toBeDisabled();
+  });
+
+  it("shows bundled components, full PSF/Apache/MIT/BSD texts and the FFmpeg caveat", () => {
+    renderWizard();
+
+    expect(
+      screen.getByTestId("setup-download-licence-details"),
+    ).not.toHaveAttribute("open");
+    expect(screen.getByTestId("setup-bundled-components")).not.toHaveAttribute(
+      "open",
+    );
+    const bundled = screen.getByTestId("setup-bundled-components");
+    expect(bundled).toHaveTextContent("Bundled third-party components");
+    expect(screen.getByTestId("bundled-component-python")).toHaveTextContent(
+      "3.11.15",
+    );
+    expect(screen.getByTestId("bundled-component-python")).toHaveTextContent(
+      "PSF-2.0",
+    );
+    expect(screen.getByTestId("bundled-component-uv")).toHaveTextContent(
+      "0.12.0",
+    );
+    expect(screen.getByTestId("bundled-component-uv")).toHaveTextContent(
+      /MIT.*Apache-2.0/,
+    );
+    expect(
+      screen.getByTestId("bundled-component-python-fastapi"),
+    ).toHaveTextContent("0.142.0");
+    expect(screen.getByTestId("bundled-component-react")).toHaveTextContent(
+      "19.3.0",
+    );
+    expect(screen.getByTestId("bundled-source-python")).toHaveAttribute(
+      "href",
+      "https://github.com/astral-sh/python-build-standalone/releases/tag/20260728",
+    );
+    expect(
+      screen.getByTestId("bundled-licence-text-PSF-2.0"),
+    ).toHaveTextContent("Python Software Foundation");
+    expect(
+      screen.getByTestId("bundled-licence-text-Apache-2.0"),
+    ).toHaveTextContent("Apache License");
+    expect(screen.getByTestId("bundled-licence-text-MIT")).toHaveTextContent(
+      "Permission is hereby granted",
+    );
+    expect(
+      screen.getByTestId("bundled-licence-text-BSD-3-Clause"),
+    ).toHaveTextContent("Redistribution and use");
+
+    const caveat = screen.getByTestId("setup-ffmpeg-nonfree");
+    expect(caveat).toHaveTextContent("GPL-3.0-or-later");
+    expect(caveat).toHaveTextContent("--enable-nonfree");
+    expect(caveat).toHaveTextContent("not legally redistributable");
+    expect(caveat).toHaveTextContent("PALM downloads it");
+    expect(caveat).toHaveTextContent("does not bundle");
+  });
+
+  it("uses platform tool names and hides unsupported CUDA", () => {
+    const status = statusWith((value) => ({
+      ...value,
+      environments: { cpu: value.environments.cpu },
+      tools: {
+        ...value.tools,
+        sonic_visualiser: {
+          ...value.tools.sonic_visualiser,
+          name: "Sonic Annotator",
+        },
+      },
+    }));
+    renderWizard(createFakeSetupClient(status));
+
+    expect(screen.getByTestId("setup-tools")).toHaveTextContent(
+      "Sonic Annotator",
+    );
+    expect(screen.queryByLabelText("CUDA environment")).toBeNull();
+    expect(screen.getByLabelText("CPU environment")).toBeInTheDocument();
   });
 
   it("links every tool and model licence safely and can scroll by keyboard", () => {
@@ -292,6 +449,132 @@ describe("SetupWizard", () => {
       screen.getByLabelText("Accept CUDA environment licence"),
     ).not.toBeChecked();
     expect(screen.getByTestId("setup-env-install")).toBeDisabled();
+  });
+
+  it("offers a repair for an environment installed by an older version", async () => {
+    const client = createFakeSetupClient(staleEnvironmentSetupStatus());
+    renderWizard(client);
+
+    const environments = screen.getByTestId("setup-environments");
+    expect(environments).toHaveTextContent("Repair needed");
+    expect(environments).not.toHaveTextContent("Installed");
+
+    fireEvent.click(screen.getByLabelText("CPU environment"));
+    expect(screen.getByTestId("setup-env-repair-note")).toHaveTextContent(
+      "older PALM version",
+    );
+    const install = screen.getByTestId("setup-env-install");
+    expect(install).toHaveTextContent("Repair CPU environment");
+    expect(install).toBeDisabled();
+
+    fireEvent.click(screen.getByLabelText("Accept CPU environment licence"));
+    await waitFor(() => expect(install).toBeEnabled());
+    fireEvent.click(install);
+    await waitFor(() => expect(client.calls).toContain("environment:cpu"));
+    expect(client.calls.some((call) => call.startsWith("job:"))).toBe(true);
+  });
+
+  it("states missing consents and accepts required licences explicitly", () => {
+    renderWizard();
+
+    const recommended = screen.getByTestId("setup-recommended-install");
+    expect(recommended).toBeDisabled();
+    const reason = screen.getByTestId("setup-recommended-reason");
+    expect(reason).toHaveTextContent("accept the FFmpeg/FFprobe licence");
+    expect(reason).toHaveTextContent("accept the analysis tool licences");
+    expect(reason).toHaveTextContent("select CPU and accept");
+    expect(reason).toHaveTextContent("accept the Demucs licence");
+
+    for (const id of [
+      "setup-recommended-links",
+      "setup-media-links",
+      "setup-tools-links",
+      "setup-env-links",
+      "setup-model-links",
+    ]) {
+      const links = within(screen.getByTestId(id)).getAllByRole("link");
+      expect(links.length).toBeGreaterThanOrEqual(2);
+      for (const link of links) {
+        expect(link).toHaveAttribute("target", "_blank");
+        expect(link).toHaveAttribute("rel", "noopener noreferrer");
+        expect(link.getAttribute("href")).toMatch(/^https:\/\//);
+      }
+    }
+
+    fireEvent.click(screen.getByTestId("setup-accept-required"));
+    expect(screen.getByLabelText("Accept media tools licences")).toBeChecked();
+    expect(screen.getByLabelText("Accept GPL tool licences")).toBeChecked();
+    expect(screen.getByLabelText("CPU environment")).toBeChecked();
+    expect(
+      screen.getByLabelText("Accept CPU environment licence"),
+    ).toBeChecked();
+    expect(
+      screen.getByLabelText("Accept Demucs htdemucs_ft licence"),
+    ).toBeChecked();
+    expect(screen.getByTestId("setup-recommended-reason")).toHaveTextContent(
+      "All required licences are accepted",
+    );
+    expect(screen.getByTestId("setup-recommended-install")).toBeEnabled();
+  });
+
+  it("installs the recommended stack and visibly selects editable Demucs", async () => {
+    const client = createFakeSetupClient(incompleteSetupStatus());
+    const installOrder: string[] = [];
+    const startMediaTools = vi.fn(async () => {
+      installOrder.push("media");
+      return job("queued", 0);
+    });
+    const startTools = vi.fn(async () => {
+      installOrder.push("tools");
+      return job("queued", 0);
+    });
+    const startEnvironment = vi.fn(async () => {
+      installOrder.push("environment");
+      return job("queued", 0);
+    });
+    const startModels = vi.fn(async () => {
+      installOrder.push("models");
+      return job("queued", 0);
+    });
+    client.startMediaTools = startMediaTools;
+    client.startTools = startTools;
+    client.startEnvironment = startEnvironment;
+    client.startModels = startModels;
+    renderWizard(client);
+
+    fireEvent.click(screen.getByLabelText("Accept media tools licences"));
+    fireEvent.click(screen.getByLabelText("Accept GPL tool licences"));
+    fireEvent.click(screen.getByLabelText("CPU environment"));
+    fireEvent.click(screen.getByLabelText("Accept CPU environment licence"));
+    fireEvent.click(screen.getByLabelText("Select Demucs htdemucs_ft"));
+    fireEvent.click(screen.getByLabelText("Accept Demucs htdemucs_ft licence"));
+
+    const recommended = screen.getByTestId("setup-recommended-install");
+    expect(recommended).toBeEnabled();
+    fireEvent.click(recommended);
+    expect(screen.getByLabelText("Select Demucs htdemucs_ft")).toBeChecked();
+
+    await waitFor(() =>
+      expect(startModels).toHaveBeenCalledWith(
+        ["htdemucs_ft"],
+        ["htdemucs_ft"],
+      ),
+    );
+    await waitFor(() =>
+      expect(installOrder).toEqual(["media", "tools", "environment", "models"]),
+    );
+    expect(startMediaTools).toHaveBeenCalledWith(true);
+    expect(startTools).toHaveBeenCalledWith(true);
+    expect(startEnvironment).toHaveBeenCalledWith("cpu", true);
+    expect(
+      screen.getByTestId("setup-model-card-scnet-xl-ihf"),
+    ).toBeInTheDocument();
+    fireEvent.click(
+      within(
+        screen.getByTestId("setup-model-card-scnet-xl-ihf"),
+      ).getByLabelText("Select SCNet XL IHF"),
+    );
+    expect(screen.getByLabelText("Select SCNet XL IHF")).toBeChecked();
   });
 
   it("installs a chosen environment and selected consented models", async () => {

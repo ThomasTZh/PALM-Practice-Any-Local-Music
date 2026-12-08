@@ -13,13 +13,30 @@ from pathlib import Path
 from typing import Literal
 
 from basseparate.config import RuntimePaths, runtime_paths
+from basseparate.platform_support import hidden_process_kwargs, venv_python
 from basseparate.setup.errors import SetupCancelled, SetupInstallError
 
 EnvVariant = Literal["cpu", "cuda"]
 ENV_VARIANTS: tuple[EnvVariant, ...] = ("cpu", "cuda")
+PLATFORM_ENV_PROJECTS = {
+    "cpu-windows": "Windows CPU",
+    "cpu-macos": "macOS CPU",
+    "msst-windows": "Windows MSST",
+    "msst-macos": "macOS MSST",
+}
 ENV_INDEX_URLS: dict[EnvVariant, str] = {
     "cpu": "https://download.pytorch.org/whl/cpu",
     "cuda": "https://download.pytorch.org/whl/cu128",
+}
+# The managed inference environments are the shared runtime for both workers:
+# packaged Demucs separations fall back to the CPU/CUDA environment because no
+# separate demucs environment is created. Any environment setup installs must
+# therefore contain both separation runtimes, plus psutil because the MSST
+# worker imports the application's model registry, whose config layer requires
+# it. Environments created from older locks are rebuilt when a module is absent.
+ENVIRONMENT_MODULES: dict[EnvVariant, tuple[str, ...]] = {
+    "cpu": ("demucs", "msst", "psutil"),
+    "cuda": ("demucs", "msst", "psutil"),
 }
 RunUv = Callable[[list[str], dict[str, str], Path], None]
 Progress = Callable[[float, str], None]
@@ -37,11 +54,34 @@ class EnvironmentSpec:
     index_url: str
 
 
+def available_env_variants() -> tuple[EnvVariant, ...]:
+    """CUDA is a Linux-only inference target."""
+    from basseparate.platform_support import MACOS, WINDOWS
+
+    if WINDOWS or MACOS:
+        return ("cpu",)
+    return ENV_VARIANTS
+
+
+def environment_project_name(variant: EnvVariant) -> str:
+    from basseparate.platform_support import MACOS, WINDOWS
+
+    if variant == "cuda":
+        return "cuda"
+    if WINDOWS:
+        return "cpu-windows"
+    if MACOS:
+        return "cpu-macos"
+    return "cpu"
+
+
 def environment_spec(variant: EnvVariant, runtime: RuntimePaths | None = None) -> EnvironmentSpec:
     active = runtime or runtime_paths()
-    if variant not in ENV_VARIANTS:
-        raise SetupInstallError(f"unknown environment variant {variant!r}")
-    project = active.analysis_dir / "envs" / variant
+    if variant not in available_env_variants():
+        raise SetupInstallError(
+            f"environment variant {variant!r} is not available on this platform"
+        )
+    project = active.analysis_dir / "envs" / environment_project_name(variant)
     target = active.data_path("environments", variant)
     python = active.bundled_python
     return EnvironmentSpec(
@@ -55,21 +95,51 @@ def environment_spec(variant: EnvVariant, runtime: RuntimePaths | None = None) -
     )
 
 
+def _environment_has_package(root: Path, module: str) -> bool:
+    """Probe an existing environment tree for an installed package by path.
+
+    Filesystem checks keep setup status cheap: importing torch or demucs just
+    to render the setup page would cost seconds and hundreds of MiB.
+    """
+    for library in ("lib/python*/site-packages", "Lib/site-packages"):
+        if next(root.glob(f"{library}/{module}/__init__.py"), None) is not None:
+            return True
+    return False
+
+
+def environment_modules(variant: EnvVariant, root: Path) -> dict[str, bool]:
+    """Report which shared worker runtimes an environment tree provides."""
+    return {
+        module: _environment_has_package(root, module) for module in ENVIRONMENT_MODULES[variant]
+    }
+
+
 def environment_status(
     variant: EnvVariant, runtime: RuntimePaths | None = None
 ) -> dict[str, object]:
     active = runtime or runtime_paths()
     spec = environment_spec(variant, active)
-    python = spec.target / "bin" / "python"
+    python = venv_python(spec.target)
     installed = python.is_file()
+    modules: dict[str, bool] = {}
+    complete = False
+    if installed:
+        modules = environment_modules(variant, spec.target)
+        complete = all(modules.values())
     # The source checkout already has one working inference environment; keep
     # it visible as the CPU variant instead of making development run setup.
+    # Its modules are not probed (empty mapping means "not probed") because the
+    # shared analysis-models layout differs from the managed environment; treat
+    # it as complete so source mode never prompts for a repair.
     if not installed and not active.packaged and variant == "cpu" and active.msst_python.is_file():
         python = active.msst_python
         installed = True
+        complete = True
     return {
         "variant": variant,
         "installed": installed,
+        "complete": complete,
+        "modules": modules,
         "path": str(spec.target),
         "python": str(python),
         "project": str(spec.project_dir),
@@ -78,7 +148,7 @@ def environment_status(
 
 
 def environments_status(runtime: RuntimePaths | None = None) -> dict[str, dict[str, object]]:
-    return {variant: environment_status(variant, runtime) for variant in ENV_VARIANTS}
+    return {variant: environment_status(variant, runtime) for variant in available_env_variants()}
 
 
 def _default_run_uv(
@@ -100,6 +170,7 @@ def _default_run_uv(
             stdout=stdout_file,
             stderr=stderr_file,
             text=True,
+            **hidden_process_kwargs(),
         )
         if progress is not None:
             progress(0.25, "uv sync running")
@@ -157,10 +228,14 @@ def create_environment(
             cache_dir=spec.cache_dir,
             index_url=spec.index_url,
         )
-    if (spec.target / "bin" / "python").is_file():
+    if venv_python(spec.target).is_file() and all(
+        environment_modules(variant, spec.target).values()
+    ):
         if progress is not None:
             progress(1.0, f"{variant} environment already installed")
         return environment_status(variant, active)
+    # An environment created from an older lock can be missing the Demucs
+    # runtime; rebuild it in staging instead of reporting it as installed.
     parents = active.ensure_data_path(spec.target.parent)
     staging = parents / f".{variant}.staging-{uuid.uuid4().hex}"
     environment = dict(os.environ)
@@ -197,8 +272,8 @@ def create_environment(
             )
         if cancel is not None and cancel():
             raise SetupCancelled(f"{variant} environment creation cancelled")
-        if not (staging / "bin" / "python").is_file():
-            raise SetupInstallError(f"uv finished but {staging / 'bin' / 'python'} is missing")
+        if not venv_python(staging).is_file():
+            raise SetupInstallError(f"uv finished but {venv_python(staging)} is missing")
         if spec.target.exists():
             shutil.rmtree(spec.target)
         staging.replace(spec.target)

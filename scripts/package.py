@@ -17,6 +17,7 @@ import argparse
 import gzip
 import hashlib
 import importlib.metadata
+import json
 import os
 import shutil
 import subprocess
@@ -30,6 +31,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+try:
+    from release_checksums import update_checksums
+except ModuleNotFoundError:  # tests load this file directly via importlib
+    import sys as _sys
+
+    _sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from release_checksums import update_checksums
+
 ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist"
 CACHE = ROOT / "storage" / "tmp-package-cache"
@@ -41,7 +50,6 @@ FORBIDDEN_ROOT_ENTRIES = {
     "tests",
     "audio2test",
     "models",
-    "tools",
     "cache",
     "storage",
 }
@@ -65,6 +73,14 @@ REQUIRED_TAR_PARTS = (
     "palm.desktop",
     "palm.svg",
     "runtime-requirements.txt",
+    "install.json",
+    "tools/ffmpeg/ffmpeg",
+    "tools/ffmpeg/ffprobe",
+    "tools/sonic-annotator/squashfs-root/AppRun",
+    "tools/vamp-plugins/qm-vamp-plugins.so",
+    "tools/vamp-plugins/nnls-chroma.so",
+    "licenses/bundled-tools/sources/ffmpeg-9.0.2.tar.xz",
+    "licenses/third_party/manifest.json",
 )
 
 
@@ -252,6 +268,55 @@ def copy_file(source: Path, destination: Path, *, executable: bool = False) -> N
         destination.chmod(0o755)
 
 
+def write_install_json(destination: Path, channel: str, version_value: str) -> None:
+    mapping = json.loads((ROOT / "packaging" / "install.json").read_text(encoding="utf-8"))
+    spec = mapping["channels"][channel]
+    asset = str(spec["asset"]).format(version=version_value)
+    payload = {
+        "schema_version": 1,
+        "channel": channel,
+        "version": version_value,
+        "assets": {
+            channel: {
+                "name": asset,
+                "kind": spec["kind"],
+                "version": version_value,
+                "url": f"https://github.com/ThomasTZh/PALM-Practice-Any-Local-Music/releases/download/v{version_value}/{asset}",
+                "sha256": "",
+            }
+        },
+    }
+    destination.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+LINUX_BUNDLED = ROOT / "storage" / "bundled-tools" / "linux"
+
+
+def stage_bundled_tools(stage: Path) -> None:
+    """Stage the approved Linux FFmpeg/Sonic/Vamp payload."""
+    if not (LINUX_BUNDLED / "ffmpeg" / "ffmpeg").is_file():
+        raise PackageError("Linux bundled FFmpeg/FFprobe are missing")
+    copy_tree_filtered(LINUX_BUNDLED / "ffmpeg", stage / "tools" / "ffmpeg")
+    copy_tree_filtered(
+        LINUX_BUNDLED / "sonic-annotator" / "squashfs-root",
+        stage / "tools" / "sonic-annotator" / "squashfs-root",
+    )
+    copy_tree_filtered(LINUX_BUNDLED / "vamp-plugins", stage / "tools" / "vamp-plugins")
+    copy_tree_filtered(LINUX_BUNDLED / "licenses", stage / "licenses" / "bundled-tools")
+    copy_tree_filtered(
+        LINUX_BUNDLED / "sources",
+        stage / "licenses" / "bundled-tools" / "sources",
+    )
+    for executable in (
+        stage / "tools" / "ffmpeg" / "ffmpeg",
+        stage / "tools" / "ffmpeg" / "ffprobe",
+        stage / "tools" / "sonic-annotator" / "squashfs-root" / "AppRun",
+    ):
+        executable.chmod(0o755)
+    for plugin in (stage / "tools" / "vamp-plugins").glob("*.so"):
+        plugin.chmod(0o755)
+
+
 def stage_app(stage: Path, manifest: dict[str, Any]) -> None:
     if not (ROOT / "web" / "dist" / "index.html").is_file():
         raise PackageError("web/dist/index.html is missing; run `make build-web` first")
@@ -274,6 +339,8 @@ def stage_app(stage: Path, manifest: dict[str, Any]) -> None:
     copy_file(ROOT / "scripts" / "install_tools.py", stage / "scripts" / "install_tools.py")
     for name in ("LICENSE", "NOTICES.md", "components.json"):
         copy_file(ROOT / "licenses" / name, stage / "licenses" / name)
+    copy_tree_filtered(ROOT / "licenses" / "third_party", stage / "licenses" / "third_party")
+    write_install_json(stage / "install.json", "linux-x86_64", version())
     copy_file(ROOT / "packaging" / "README.release.md", stage / "README.md")
     copy_file(ROOT / "docs" / "portable.md", stage / "docs" / "portable.md")
     copy_file(ROOT / "packaging" / "launcher" / "palm", stage / "bin" / "palm", executable=True)
@@ -390,35 +457,11 @@ def clean_bytecode(root: Path) -> None:
 
 
 def write_release_notes(stage: Path, version_value: str) -> Path:
+    """Ship the current release notes with the Linux tar (no stale copy)."""
     notes = stage / "RELEASE-NOTES.md"
-    content = f"""# PALM {version_value}
-
-Practice Any Local Music, portable Linux x86_64 build.
-
-**Early version.** Limited testing and quality control; keep backups.
-
-- Launch: `bin/palm` in the tar root. It opens a terminal, starts the server
-  and opens the browser.
-- Stop: Ctrl+C in that terminal, or `./bin/palm --stop` if the terminal was
-  closed. `./bin/palm --status` prints the running address and process IDs.
-- First run: setup offers optional analysis tools, a CPU or CUDA runtime, and
-  three equal separation models with no default. Downloads happen only after
-  you choose them and accept their licences; nothing is bundled here.
-- Contents: application source, built UI, analysis workers/registry and
-  environment definitions, launcher, desktop entry, icon, licences, a bundled
-  Python runtime and `bin/uv`.
-- Not included: model weights, tools, analysis environments, caches,
-  recordings, tests, `.git` or virtual environments.
-- Build repeatability: the archive uses fixed timestamps and no build-time
-  filename, so the same source and locked dependencies produce the same
-  SHA-256. The published SHA256SUMS identifies the tested file.
-- Runtime lock: `runtime-requirements.txt` (hashes from
-  `packaging/app-runtime/uv.lock`).
-
-See `licenses/LICENSE` (MIT for the application) and `licenses/NOTICES.md` for
-third-party notices. Model weights keep their own terms.
-"""
-    notes.write_text(content, encoding="utf-8")
+    source = ROOT / "packaging" / "release-notes.md"
+    body = source.read_text(encoding="utf-8")
+    notes.write_text(f"# PALM {version_value} release notes\n\n{body}", encoding="utf-8")
     return notes
 
 
@@ -454,9 +497,7 @@ def build_tar(stage: Path, output: Path) -> Path:
 
 
 def write_checksums(dist: Path, assets: Iterable[Path]) -> Path:
-    path = dist / "SHA256SUMS"
-    lines = [f"{sha256(asset)}  {asset.name}" for asset in assets if asset.is_file()]
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path = update_checksums(dist, assets)
     print(f"package: wrote {path}")
     return path
 
@@ -603,6 +644,7 @@ def build(args: argparse.Namespace) -> int:
         clean_runtime_tests(stage_python)
         clean_bytecode(stage)
         write_release_notes(stage, version_value)
+        stage_bundled_tools(stage)
         tar_path = build_tar(stage, dist / f"PALM-{version_value}-linux-x86_64.tar.gz")
         write_checksums(dist, [tar_path])
         print(f"package: release assets in {dist}")

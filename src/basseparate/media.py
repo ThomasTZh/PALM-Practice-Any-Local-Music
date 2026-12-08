@@ -19,6 +19,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from basseparate.peaks import PEAK_BUCKET_SIZES, compute_peaks_from_file, encode_peaks
+from basseparate.platform_support import (
+    ffmpeg_binary,
+    ffprobe_binary,
+    fsync_directory,
+    hidden_process_kwargs,
+)
 
 # A decoded block is read and fed to the peak accumulator in chunks. 1 Mi
 # frames of stereo float32 is 8 MiB, small enough for any practice machine.
@@ -33,6 +39,13 @@ class MediaError(Exception):
 
 class MediaCancelled(MediaError):
     """The caller asked to stop; the partial result has been removed."""
+
+
+class MediaInternalError(MediaError):
+    """An unexpected media failure; the HTTP layer maps it to a safe 500."""
+
+
+MEDIA_SETUP_HINT = "Open Setup and install the managed FFmpeg/FFprobe tools, then retry."
 
 
 class RangeError(MediaError):
@@ -318,8 +331,9 @@ def parse_ffprobe(payload: object) -> MediaInfo:
     )
 
 
-def probe_media(path: Path, *, ffprobe: str = "ffprobe") -> MediaInfo:
+def probe_media(path: Path, *, ffprobe: str | None = None) -> MediaInfo:
     path = Path(path)
+    ffprobe = ffprobe or ffprobe_binary()
     if not path.is_file():
         raise MediaError(f"source file does not exist: {path}")
     try:
@@ -338,9 +352,14 @@ def probe_media(path: Path, *, ffprobe: str = "ffprobe") -> MediaInfo:
             text=True,
             check=False,
             timeout=120,
+            **hidden_process_kwargs(),
         )
     except FileNotFoundError as error:
-        raise MediaError(f"{ffprobe} is not installed") from error
+        raise MediaError(f"FFprobe is not available at {ffprobe}. {MEDIA_SETUP_HINT}") from error
+    except PermissionError as error:
+        raise MediaError(f"FFprobe is not executable at {ffprobe}. {MEDIA_SETUP_HINT}") from error
+    except OSError as error:
+        raise MediaError(f"FFprobe could not be started ({error}). {MEDIA_SETUP_HINT}") from error
     except subprocess.TimeoutExpired as error:
         raise MediaError(f"ffprobe timed out reading {path.name}") from error
     if result.returncode != 0:
@@ -422,7 +441,7 @@ def decode_to_pcm(
     duration_seconds: float,
     progress: Callable[[float, str], None] | None = None,
     is_cancelled: Callable[[], bool] | None = None,
-    ffmpeg: str = "ffmpeg",
+    ffmpeg: str | None = None,
     timeout_seconds: int = DECODE_TIMEOUT_SECONDS,
 ) -> int:
     """Decode the first audio stream to interleaved little-endian float32.
@@ -432,6 +451,7 @@ def decode_to_pcm(
     """
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg = ffmpeg or ffmpeg_binary()
     log_path = target.with_name(f"{target.name}.ffmpeg.log")
     command = [
         ffmpeg,
@@ -472,6 +492,7 @@ def decode_to_pcm(
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=log_handle,
+                **hidden_process_kwargs(),
             )
             if process.stdout is None:  # pragma: no cover - defensive
                 raise MediaError("ffmpeg stdout was not captured")
@@ -490,7 +511,11 @@ def decode_to_pcm(
                         progress(fraction, "decoding audio")
             returncode = process.wait(timeout=timeout_seconds)
     except FileNotFoundError as error:
-        raise MediaError(f"{ffmpeg} is not installed") from error
+        raise MediaError(f"FFmpeg is not available at {ffmpeg}. {MEDIA_SETUP_HINT}") from error
+    except PermissionError as error:
+        raise MediaError(f"FFmpeg is not executable at {ffmpeg}. {MEDIA_SETUP_HINT}") from error
+    except OSError as error:
+        raise MediaError(f"FFmpeg could not be started ({error}). {MEDIA_SETUP_HINT}") from error
     except subprocess.TimeoutExpired as error:
         raise MediaError(f"ffmpeg timed out decoding {source.name}") from error
     finally:
@@ -521,15 +546,6 @@ def decode_to_pcm(
     return size // frame_size
 
 
-def _fsync_directory(directory: Path) -> None:
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    descriptor = os.open(directory, flags)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
 def atomic_write_bytes(path: Path, payload: bytes) -> None:
     """Replace ``path`` atomically: a crash leaves the previous file intact."""
     path = Path(path)
@@ -544,7 +560,7 @@ def atomic_write_bytes(path: Path, payload: bytes) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         temporary.replace(path)
-        _fsync_directory(path.parent)
+        fsync_directory(path.parent)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
@@ -587,8 +603,8 @@ def import_media(
     sample_rate: int | None = None,
     progress: Callable[[float, str], None] | None = None,
     is_cancelled: Callable[[], bool] | None = None,
-    ffmpeg: str = "ffmpeg",
-    ffprobe: str = "ffprobe",
+    ffmpeg: str | None = None,
+    ffprobe: str | None = None,
 ) -> DecodedAsset:
     """Probe, hash, copy, decode and derive peaks for one source file.
 
@@ -603,6 +619,8 @@ def import_media(
     source = Path(source)
     if not source.is_file():
         raise MediaError(f"source file does not exist: {source}")
+    ffmpeg = ffmpeg or ffmpeg_binary()
+    ffprobe = ffprobe or ffprobe_binary()
     _check_cancelled(is_cancelled)
     report(0.02, "reading metadata")
     info = probe_media(source, ffprobe=ffprobe)

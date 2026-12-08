@@ -1,31 +1,69 @@
 # Portable release guide
 
-PALM ships as a self-contained Linux x86_64 tar. It contains the application,
-the built UI, the analysis workers/registry, environment definitions, the
-launcher, the desktop entry/icon and licences. It does **not** contain model
-weights, analysis tools, Python environments, caches, recordings, tests, `.git`
-or any virtual environment. The first run downloads what you choose and
-verifies every file.
+PALM ships as platform-specific portable builds. Every bundle contains the
+application, built UI, analysis workers/registry, environment definitions,
+launcher, licences, and pinned FFmpeg/FFprobe 9.0.2, Sonic Annotator 1.7 and
+the required Vamp plugins with source archives. Setup detects those tools and
+performs no tool download or UAC. Model weights and Python inference
+environments are downloaded only after you choose them; caches, recordings,
+tests, `.git` and virtual environments are not bundled.
 
-- Release assets: `PALM-<version>-linux-x86_64.tar.gz`, `SHA256SUMS`,
-  `RELEASE-NOTES.md`
-- Source release notes: [../packaging/release-notes.md](../packaging/release-notes.md)
-- Clean-room evidence: [../packaging/VERIFICATION.md](../packaging/VERIFICATION.md)
+## Support matrix
 
-## Run the tar
+| Platform | Status | Architecture | Inference | GPU claim |
+| --- | --- | --- | --- | --- |
+| Linux | **Supported** | x86_64 | CPU or CUDA | Linux CUDA path only |
+| Windows | **Beta** | x64 | CPU only | No CUDA/GPU support |
+| macOS | **Experimental** | Apple Silicon arm64 | CPU-first | No CUDA/GPU support |
 
-```sh
-tar -xzf PALM-<version>-linux-x86_64.tar.gz
-cd PALM-<version>-linux-x86_64
-./bin/palm
-```
+Linux is the supported platform. The Windows build is an unsigned beta for a
+normal user account; Windows acceptance is pending the laptop checklist at
+[docs/acceptance/windows-beta.md](acceptance/windows-beta.md). The macOS build
+is an unsigned, non-notarized experimental app for Apple Silicon; it has no
+stable-support claim until the one-shot checklist at
+[docs/acceptance/macos-experimental.md](acceptance/macos-experimental.md) is
+completed. Do not describe either as stable, signed, notarized or GPU-capable.
 
-The launcher prints `palm: running at http://127.0.0.1:<port>/` and opens your
-browser. It starts the existing server, keeps one instance per data root,
-records `run/server.json`, writes `logs/launcher.log` and `logs/server.log`,
-and forwards SIGINT/SIGTERM. The application listens on loopback only.
+| Platform | Asset | Launcher |
+| --- | --- | --- |
+| Linux x86_64 | `PALM-<version>-linux-x86_64.tar.gz` | desktop entry / `bin/palm` control window |
+| Windows x64 beta | `.exe` installer or portable `.zip` | all-users `Program Files` install (UAC) or per-user no-admin override / double-click `PALM.exe` |
+| macOS arm64 experimental | `PALM-<version>-macos-arm64.zip` / `.dmg` | double-click `PALM.app` |
 
-Launcher options:
+Each release also provides `SHA256SUMS` and `RELEASE-NOTES.md`. Source release
+notes: [../packaging/release-notes.md](../packaging/release-notes.md).
+
+## Normal launch: control window
+
+### Linux
+
+Extract the tar, install the included desktop entry if desired, and launch
+PALM from the desktop menu or by double-clicking `bin/palm`. The control window
+opens; no console is required. The window starts the existing server, waits for
+health, opens the browser once and offers **Open browser**, **View logs**,
+**Quit** and **Check for updates**. The server listens on
+loopback only and writes `run/server.json`, `logs/launcher.log` and
+`logs/server.log` below the data root.
+
+### Windows beta
+
+Extract the ZIP under your user profile and double-click **`PALM.exe`**. It is
+a GUI-subsystem launcher: no console window is required, and no administrator
+rights are used. `palm.cmd` is only the diagnostic fallback in the appendix.
+
+### macOS experimental
+
+Open the DMG and drag **`PALM.app`** onto the **Applications** shortcut, then
+double-click it. If Gatekeeper
+blocks the unsigned app, right-click **Open** or use System Settings > Privacy
+& Security > **Open Anyway**. Finder starts the control window directly, with no
+Terminal.app window.
+
+## Appendix: diagnostic console and recovery commands
+
+Normal users do not need this section. These options are recovery/diagnostics
+only, not part of installation or first run. From a terminal in a Linux
+extraction:
 
 | Option | Meaning |
 | --- | --- |
@@ -37,77 +75,131 @@ Launcher options:
 | `--status` | print the URL, data root and recorded pids without starting anything |
 | `--stop` | stop the recorded launcher/server, remove run state and report |
 
-`bin/uv` is included for the setup's environment installation; `bin/palm` uses
-the bundled `python/` tree, so no system Python or Node is required.
+`bin/uv` is included for setup's environment installation; `bin/palm` uses the
+bundled `python/` tree, so no system Python or Node is required.
 
-## Stop, status and terminal lifecycle
+Click **Quit** in the control window to stop the server cleanly; closing only
+the browser does **not** stop it. The window shows the URL, data root and logs.
 
-`palm --status` is read-only. It prints the URL recorded in
-`<data>/run/server.json`, the data root and the server/launcher pids, and exits
-1 for missing, stale or invalid state. It never starts a server.
+`palm --status` prints the recorded URL, data root and pids without starting
+anything. `palm --stop` validates the recorded pids against their command lines,
+terminates the launcher/server gracefully and removes `run/server.json`; stale
+or unrelated records are reported and never kill an arbitrary process. Use
+`--data-dir` if the instance is not on the default root.
 
-`palm --stop` validates the recorded pids against their command lines, sends
-SIGTERM to the launcher (which forwards it to the server), waits, and removes
-`run/server.json`. If a pid is gone, the command no longer matches, or the
-recorded data root is different, it reports the stale record and does not kill
-an unrelated process. Use `--data-dir` if the instance is not on the default
-root.
-
-Closing only the browser does **not** stop the server. The terminal stays open
-with live logs and Ctrl+C, or `palm --stop` stops it later. A file-manager
-double-click on `bin/palm` opens an attached terminal and leaves it open for the
-same reason; if no terminal emulator exists, it prints the log path and runs
-headless. Install the desktop entry and a `palm` symlink as described in
-[packaging/launcher/README.md](../packaging/launcher/README.md) so a desktop
-launch uses `Terminal=true` without typing commands.
-
-## Updating an installed copy
+## Updates and OS-level removal
 
 Your projects, models, tools and environments live in the data root, not the
-app folder. Replacing the app folder does not require downloading them again.
+app folder, so replacing the app does not download them again.
 
-1. Stop the old server with Ctrl+C, or `OLD_FOLDER/bin/palm --stop`.
-2. Download the new tar and `SHA256SUMS`; verify the checksum.
-3. Extract the new folder beside the old one.
-4. Start `NEW_FOLDER/bin/palm`. The default data root is unchanged, so setup,
-   models, tools and projects are reused.
-5. If the old run used `--data-dir` or `PALM_DATA_DIR`, pass the same value.
-6. Delete the old app folder after checking playback and analysis. Update any
-   `~/.local/bin/palm` symlink or desktop entry to the new folder.
+**Check for updates** reads `install.json`, identifies the installed channel
+and version, and opens the matching release/download page in the browser with
+manual instructions. It does not download, stage, swap or replace the app;
+there is no custom update helper and no automatic updater.
 
-Never delete `~/.local/share/palm` during an update; that is user data.
+To update, quit PALM, download the matching asset and `SHA256SUMS`, verify it,
+and replace the app folder/bundle. The data root is unchanged. There is no
+custom Uninstall button; remove the app with the OS tools and preserve the data
+root unless you explicitly choose to delete your projects.
+
+## Windows beta
+
+The unsigned x64 Windows build is available as an Inno Setup installer
+(`PALM-<version>-windows-x86_64-installer.exe`) and as a portable ZIP. The
+installer defaults to an all-users install under `C:\Program Files\PALM`
+(`{autopf}\PALM`) and requests elevation, so Windows shows the standard UAC
+consent prompt unless the user picks the per-user mode. The Inno install-mode
+dialog offers **Install for all users** (default) or **Install for me only**;
+`/CURRENTUSER` selects the same no-admin per-user install non-interactively,
+which uses `%LOCALAPPDATA%\Programs\PALM`. All-users installs register a
+per-machine uninstall entry and All Users Start Menu/desktop shortcuts; per-user
+installs register per-user ones. No service or machine-wide PATH change is
+made. The portable ZIP can be extracted under the user profile and launched
+with **`PALM.exe`**. Both paths start the GUI control window with no console.
+`PALM.exe` starts the control window, which starts the server, waits for health,
+opens the browser once and offers Open browser, View logs, Quit, Check for
+updates. `PALM_DATA_DIR` defaults to `%LOCALAPPDATA%\palm`; paths
+with spaces and non-ASCII characters are handled by the native launcher.
+
+FFmpeg/FFprobe, Sonic Annotator and the 64-bit Vamp plugins are bundled under
+`tools/` with licence/source archives. Setup detects them and does no tool
+download, no tool UAC prompt and no manual DLL install; Windows chord/key/BPM
+analysis is available from the bundled Sonic/Vamp payload. Windows
+setup offers **CPU only**; CUDA is hidden. The beta is unsigned, so SmartScreen
+may ask for confirmation. The installed uninstaller offers **Remove PALM only**
+(default, keeps data), **Remove PALM and all user data**, and **Cancel** (aborts);
+silent uninstall removes the app only and never deletes data. The data root
+stays per-user at `%LOCALAPPDATA%\palm` in both install modes; a custom
+`PALM_DATA_DIR`/`--data-dir` is not removed automatically. `palm.cmd` and
+terminal flags are diagnostic fallbacks in the appendix, not normal steps. Full
+install/UAC/per-user steps and evidence capture are in
+[docs/acceptance/windows-beta.md](acceptance/windows-beta.md). Stable Windows
+support is not claimed.
+
+## macOS experimental app
+
+`PALM.app` is an unsigned Apple Silicon arm64 app. Extract it under
+`~/Applications` and right-click **Open** the first time; macOS may require
+confirming **Open** or removing quarantine with
+`xattr -dr com.apple.quarantine ~/Applications/PALM.app`. It is not signed or
+notarized. The DMG contains `PALM.app` and an `Applications` symlink; the ZIP
+contains the same app. Place the app's payload at `Contents/Resources/app` if
+you assemble it manually; the packaged ZIP/DMG already contains it.
+
+The wrapper sets `PALM_MODE=packaged`, `PALM_APP_ROOT`, the native
+`PALM_DATA_DIR` (`~/Library/Application Support/palm` unless overridden) and
+`PYTHONPATH`, then executes `Contents/Resources/app/bin/palm --window`. Finder
+starts the control window directly, with no Terminal.app window. The control
+window starts the
+server, waits for health, opens the browser once and
+offers Open browser, View logs, Quit and Check for updates.
+`--status`, `--stop`, `--no-browser`, `--no-terminal` and `--data-dir` remain
+advanced recovery flags.
+
+FFmpeg/FFprobe, Sonic Annotator and the Vamp plugins are bundled in
+`PALM.app` with licence/source archives; setup detects them, so there is no
+tool download or UAC. `PALM_FFMPEG` and
+`PALM_FFPROBE` are advanced overrides only. Setup is CPU-first; CUDA is hidden
+on macOS. The app is experimental and has no stable support, GPU or
+notarization claim until
+[docs/acceptance/macos-experimental.md](acceptance/macos-experimental.md) is
+completed on Apple Silicon.
 
 ## First run: network, disk, ffmpeg
 
-The first-run wizard installs three independent pieces. Nothing is downloaded
-until you press Install and accept the relevant licence.
+The first-run wizard downloads only the inference runtime and selected model;
+bundled tools require no network.
 
-Installed tools live under `<data>/tools`; in packaged mode Piper and the Vamp
-plugin pack are resolved there, not from the read-only app tree.
+Bundled tools live under `<app>/tools`; in packaged mode FFmpeg, Sonic
+Annotator and the Vamp plugins are resolved from the read-only app payload.
 
-1. **Analysis tools** (optional for practice, required for analysis): Sonic
-   Visualiser/Piper (GPL-2.0-or-later) and the Vamp Plugin Pack (AGPL-3.0;
-   individual plugins GPL/AGPL). These are downloaded from their pinned
-   upstream releases.
-2. **One inference environment**: CPU (about **500 MB download**, works
+1. **FFmpeg/FFprobe** (required for import/decode): pinned 9.0.2 binaries are
+   bundled under `tools/ffmpeg`; no external install or override is needed.
+2. **Analysis tools** (required for analysis): Sonic Annotator 1.7 and the
+   required Vamp plugins are bundled under `tools/`; Windows, macOS and Linux
+   all use them without download or UAC.
+3. **One inference environment**: CPU (about **500 MB download**, works
    everywhere) or CUDA (about **3.5 GB download**, needs an NVIDIA GPU and
    driver). PyTorch wheels come from the pinned CPU or cu128 index.
-3. **At least one separation model**: all three are equal cards, with no
+4. **At least one separation model**: all three are equal cards, with no
    default and no bundled model:
    - `htdemucs_ft` — 321.0 MiB, four stems (drums, bass, other, vocals)
    - `scnet-xl-ihf` — 204.2 MiB, four stems
    - `bs-roformer-sw` — 667.0 MiB, six stems (bass, drums, other, vocals,
      guitar, piano)
 
-**FFmpeg and ffprobe must already be installed** (`ffmpeg -version`); they are
-used for import/decode and are not bundled. The setup page reports this check
-and links back here.
+**FFmpeg and FFprobe are bundled**, not external prerequisites and not a setup
+download. `PALM_FFMPEG` and `PALM_FFPROBE` remain advanced overrides for a
+custom binary.
+
+Windows is CPU-only. macOS Apple Silicon is CPU-first. CUDA is a Linux-only
+option and is hidden from setup on Windows/macOS.
 
 **Disk:** setup requires at least **5 GiB free** (it checks before downloading);
 the three models together are about 1.2 GiB, so choose only the model(s) you
 need. The CPU/CUDA environments and downloaded models live under the data root.
 
-**Network:** use a working connection for the first-run downloads. If the tools,
+**Network:** use a working connection for the runtime/model downloads. If the
 models and environment are already present (for example on a machine restored
 from a backup), setup recognises them and no download is needed. The app itself
 never uploads audio or contacts the network after setup.
@@ -130,7 +222,9 @@ UI falls back to requiring a new choice rather than guessing Demucs.
 | Mode | App root (read-only) | Data root (writable) |
 | --- | --- | --- |
 | Source checkout | repository checkout | `~/.local/share/basseparate` (or `PALM_DATA_DIR` / `BASSEPARATE_DATA_DIR`) |
-| Packaged tar | extracted directory | `~/.local/share/palm` (or `PALM_DATA_DIR` / `--data-dir`) |
+| Linux tar | extracted directory | `~/.local/share/palm` (or `PALM_DATA_DIR` / `--data-dir`) |
+| Windows ZIP | extracted `palm-*-windows-x86_64` | `%LOCALAPPDATA%\palm` (or `PALM_DATA_DIR` / `--data-dir`) |
+| macOS app | `PALM.app/Contents/Resources/app` | `~/Library/Application Support/palm` (or `PALM_DATA_DIR` / `--data-dir`) |
 
 The data root contains:
 
@@ -150,19 +244,19 @@ In packaged mode the app tree is read-only by contract; setup writes only below
 the data root. In source mode the checkout and data root are separate too, but
 `make models-*`/`make bootstrap` retain the preserved developer assets.
 
-**Two roots can duplicate downloads.** The packaged app defaults to
-`~/.local/share/palm`; a source checkout defaults to
+**Two roots can duplicate downloads.** Linux packaged builds default to
+`~/.local/share/palm`; Windows uses `%LOCALAPPDATA%\palm`; macOS uses
+`~/Library/Application Support/palm`; a source checkout defaults to
 `~/.local/share/basseparate`. Models, tools and environments live under
-whichever root is active. If both modes are used, the same model can be
-downloaded twice. Pick one root and pass `--data-dir "$HOME/.local/share/palm"`
-to source commands, or set `PALM_DATA_DIR` (packaged) and
-`BASSEPARATE_DATA_DIR` (source) to the same path. `palm --status` shows which
-root the running launcher uses. Do not run two servers against one data root;
-the launcher lock prevents it.
+whichever root is active. If both modes or platforms are used, the same model
+can be downloaded twice. Pick one root and pass `--data-dir` to source
+commands, or set `PALM_DATA_DIR` (packaged) and `BASSEPARATE_DATA_DIR` (source)
+to the same path. `palm --status` shows which root the running launcher uses.
+Do not run two servers against one data root; the launcher lock prevents it.
 
 ### Safe cleanup
 
-Stop PALM first (`palm --stop`, Ctrl+C, or close the terminal). Then:
+Stop PALM with **Quit** in the control window. Then:
 
 - Safe to delete: `<data>/cache/` (downloads, uv cache; rebuilt or re-downloaded
   on demand), `<data>/logs/` (diagnostics), stale `<data>/run/server.json`.
@@ -194,8 +288,10 @@ The downloaded size/SHA-256 must match the registry pins.
 
 ## Troubleshooting first-run failures
 
-- **ffmpeg missing / import fails**: install `ffmpeg` and `ffprobe` from your
-  distribution, then reload. The setup checks report the exact missing command.
+- **ffmpeg missing / import fails**: open **Setup** and install managed
+  media tools; setup downloads/verifies FFmpeg and FFprobe under the data root.
+  Do not install a system FFmpeg as the normal fix; `PALM_FFMPEG` overrides are
+  advanced only.
 - **Not enough disk / disk check fails**: free space under the data root; setup
   requires 5 GiB. Models are installed one at a time; remove unused models with
   `make models-*` only in source mode, or delete their directories in the data
@@ -207,9 +303,11 @@ The downloaded size/SHA-256 must match the registry pins.
   output. Check the data root is writable and the network reaches the pinned
   PyTorch index; CPU is the safe fallback. Cancelling stops the `uv` child and
   removes staging.
-- **Tools install fails**: the Sonic Visualiser/Vamp downloads are independent;
-  retry after checking network/disk. Tools are optional for playback but
-  required for chord/key/BPM analysis.
+- **Bundled analysis tools missing**: the Windows/macOS/Linux package contains
+  `tools/sonic-annotator` and `tools/vamp-plugins`; reinstall the package. Do
+  not run a GUI plugin installer or copy DLLs.
+- **Analysis fails**: check the bundled Sonic/Vamp paths and the selected CPU
+  environment. Import/playback/separation do not require analysis tools.
 - **Setup says ready but a feature is gated**: checks, environment, and at least
   one model are required; tools are required for analysis. Use the Setup button
   or `GET /api/setup/status` to see the exact reason.
@@ -218,18 +316,29 @@ The downloaded size/SHA-256 must match the registry pins.
 
 ## Upgrade and uninstall
 
-**Upgrade:** stop PALM with `palm --stop`, replace the extracted app directory
-with the new release, and keep the data root. Models, tools, environments, setup
-state and projects stay valid; if a pinned download changed, setup reports the
-affected item and offers a verified reinstall. Do not copy the old app tree over
-the new one.
+**Upgrade:** use **Check for updates** to open the release page, quit PALM,
+download and verify the asset, then replace the app folder/bundle. The data root
+is preserved.
 
-**Uninstall:** stop PALM first (`palm --stop` or Ctrl+C), then remove the app
-directory. To remove practice data as well, delete the data root
-(`~/.local/share/palm` for the packaged build,
-`~/.local/share/basseparate` for source). Back up `projects/`/`assets/` first;
-deletion is permanent. Nothing is installed system-wide. Removing only the app
-leaves the data untouched for a later reinstall.
+**Uninstall:** quit PALM and remove the app with the OS (Windows Installed
+apps/Explorer, macOS Trash, Linux file manager) or the commands below for a
+portable folder. Moving `PALM.app` to the Trash leaves
+`~/Library/Application Support/palm` (projects, models and tools) in place. Projects, models and tools remain in the data root; delete it
+only if you explicitly intend to remove practice data after backing up:
+
+```sh
+# Linux
+rm -rf ~/.local/share/palm
+# macOS
+rm -rf "$HOME/Library/Application Support/palm"
+# Windows PowerShell
+Remove-Item "$env:LOCALAPPDATA\palm" -Recurse -Force
+```
+
+Also remove any `--data-dir`/`PALM_DATA_DIR` environment override you added.
+Back up `projects/`, `assets/` and `uploads/` first; deletion is permanent.
+Nothing is installed system-wide. Removing only the app leaves the data
+untouched for a later reinstall.
 
 ## Licence boundaries
 

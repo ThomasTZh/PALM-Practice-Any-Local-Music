@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import shutil
+import subprocess
 from pathlib import Path
 from types import ModuleType
 
@@ -16,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[3]
 RUNTIME = runtime_paths()
 WORKER = RUNTIME.demucs_worker
 BUNDLE = RUNTIME.models_root / "models" / "htdemucs_ft"
+DEMUCS_ENV_PYTHON = os.environ.get("PALM_TEST_DEMUCS_PYTHON")
 
 
 def load_worker() -> ModuleType:
@@ -109,3 +112,46 @@ def test_worker_source_has_no_top_level_torch_import() -> None:
     assert "torch" not in os.environ.get("PYTEST_TORCH_GUARD", "")
     worker = load_worker()
     assert worker.PRESET == "htdemucs_ft"
+
+
+@pytest.mark.skipif(
+    DEMUCS_ENV_PYTHON is None or not BUNDLE.is_dir(),
+    reason="set PALM_TEST_DEMUCS_PYTHON to a managed CPU/CUDA environment python",
+)
+def test_managed_demucs_environment_starts_the_worker(tmp_path: Path) -> None:
+    """The managed environment imports demucs, then reaches input validation."""
+    python = Path(DEMUCS_ENV_PYTHON or "")
+    assert python.is_file(), python
+    pcm = tmp_path / "pcm.f32"
+    pcm.write_bytes(b"")
+    result = subprocess.run(
+        [
+            str(python),
+            str(WORKER),
+            "--input",
+            str(pcm),
+            "--out",
+            str(tmp_path / "stems"),
+            "--bundle-dir",
+            str(BUNDLE),
+            "--sample-rate",
+            "48000",
+            "--channels",
+            "2",
+            "--device",
+            "cpu",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+        env={**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
+    )
+    assert "ModuleNotFoundError" not in result.stderr
+    assert "No module named 'demucs'" not in result.stderr
+    events = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    kinds = [event.get("type") for event in events]
+    assert "verified" in kinds
+    assert "failed" in kinds
+    failure = next(event for event in events if event.get("type") == "failed")
+    assert "input PCM is empty" in str(failure.get("error"))

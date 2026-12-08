@@ -26,6 +26,16 @@ from basseparate.model_registry import (
     load_registry,
     verify_registry,
 )
+from basseparate.platform_support import (
+    MACOS,
+    WINDOWS,
+    ffmpeg_binary,
+    ffprobe_binary,
+    hidden_process_kwargs,
+    plugin_glob,
+    plugin_suffix,
+    venv_python,
+)
 
 DoctorStatus = Literal["ok", "missing"]
 ToolProbe = Callable[[str, Sequence[str], float], tuple[int, str]]
@@ -103,10 +113,15 @@ class DoctorLayout:
         return self.tools_root / "sv" / "squashfs-root" / "usr" / "bin" / "piper-vamp-simple-server"
 
     @property
+    def sonic_annotator(self) -> Path:
+        name = "sonic-annotator.exe" if WINDOWS else "sonic-annotator"
+        return self.tools_root / "sonic-annotator-1.7.0" / name
+
+    @property
     def analysis_python(self) -> Path:
         if self.runtime is not None:
             return self.runtime.demucs_python
-        return self.root / "analysis" / ".venv" / "bin" / "python"
+        return venv_python(self.root / "analysis" / ".venv")
 
     @property
     def recordings(self) -> Path:
@@ -172,6 +187,7 @@ def default_tool_probe(command: str, args: Sequence[str], timeout: float) -> tup
             text=True,
             check=False,
             timeout=timeout,
+            **hidden_process_kwargs(),
         )
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as error:
         return 1, str(error)
@@ -283,7 +299,7 @@ def _check_model_bundle(layout: DoctorLayout) -> DoctorCheck:
 
 
 def _check_plugin_pack(layout: DoctorLayout) -> DoctorCheck:
-    plugin = layout.vamp_plugins / "qm-vamp-plugins.so"
+    plugin = layout.vamp_plugins / f"qm-vamp-plugins{plugin_suffix()}"
     if not layout.vamp_plugins.is_dir():
         return _check(
             "vamp_plugins",
@@ -292,13 +308,13 @@ def _check_plugin_pack(layout: DoctorLayout) -> DoctorCheck:
             f"missing {layout.vamp_plugins}",
             path=layout.vamp_plugins,
         )
-    plugins = sorted(layout.vamp_plugins.glob("*.so"))
+    plugins = sorted(layout.vamp_plugins.glob(plugin_glob()))
     plugin_state = "present" if plugin.is_file() else "missing"
     return _check(
         "vamp_plugins",
         "Vamp plugin pack",
         plugin.is_file(),
-        f"{len(plugins)} plugin libraries; qm-vamp-plugins.so {plugin_state}",
+        f"{len(plugins)} plugin libraries; qm-vamp-plugins{plugin_suffix()} {plugin_state}",
         path=layout.vamp_plugins,
     )
 
@@ -326,6 +342,26 @@ def _check_native_host(layout: DoctorLayout) -> DoctorCheck:
         )
     return _check(
         "native_host", "Native Vamp host", False, f"missing {path}", required=False, path=path
+    )
+
+
+def _check_sonic_annotator(layout: DoctorLayout) -> DoctorCheck:
+    path = layout.sonic_annotator
+    if not path.is_file():
+        return _check(
+            "sonic_annotator",
+            "Sonic Annotator",
+            False,
+            f"missing {path}",
+            path=path,
+        )
+    executable = path.is_file() if WINDOWS else os.access(path, os.X_OK)
+    return _check(
+        "sonic_annotator",
+        "Sonic Annotator",
+        executable,
+        f"{path}{' executable' if executable else ' not executable'}",
+        path=path,
     )
 
 
@@ -400,14 +436,14 @@ def diagnose(
         _tool_check(
             check_id="ffmpeg",
             label="ffmpeg",
-            command="ffmpeg",
+            command=ffmpeg_binary(),
             args=("-version",),
             tool_probe=probe,
         ),
         _tool_check(
             check_id="ffprobe",
             label="ffprobe",
-            command="ffprobe",
+            command=ffprobe_binary(),
             args=("-version",),
             tool_probe=probe,
         ),
@@ -422,7 +458,7 @@ def diagnose(
         _directory_check(layout, "data_root", "Data directory", layout.data_root, required=True),
         _check_model_bundle(layout),
         _check_plugin_pack(layout),
-        _check_piper(layout),
+        _check_sonic_annotator(layout) if (WINDOWS or MACOS) else _check_piper(layout),
         _check_analysis(layout),
         _directory_check(layout, "vamp_sdk", "Vamp SDK", layout.vamp_sdk, required=False),
         _check_native_host(layout),

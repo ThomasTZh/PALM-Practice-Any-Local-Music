@@ -277,6 +277,87 @@ def test_terminal_command_selects_the_first_available_emulator() -> None:
     assert seen == ["x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "xterm"]
 
 
+def test_macos_terminal_command_quotes_paths_and_passes_environment() -> None:
+    command = terminal_command(
+        [
+            "/path with spaces/PALM/python/bin/python3.11",
+            "-m",
+            "basseparate.launcher",
+            "--no-terminal",
+        ],
+        which=lambda name: "/usr/bin/osascript" if name == "osascript" else None,
+        platform="darwin",
+        environment={
+            "PALM_MODE": "packaged",
+            "PALM_DATA_DIR": "/tmp/PALM data/ü",
+            "PYTHONPATH": "/tmp/PALM data/ü/src",
+        },
+    )
+    assert command is not None
+    assert command[:2] == ["/usr/bin/osascript", "-e"]
+    script = command[2]
+    assert 'tell application "Terminal" to do script' in script
+    assert "PALM data/ü" in script
+    assert "PALM_DATA_DIR=" in script
+    assert "--no-terminal" in script
+    assert terminal_command(["python"], platform="win32") is None
+
+
+def test_macos_open_terminal_keeps_args_and_recursion_guard() -> None:
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def popen(command: list[str], **kwargs: Any) -> object:
+        calls.append((command, kwargs))
+        return object()
+
+    def which(name: str) -> str | None:
+        return "/usr/bin/osascript" if name == "osascript" else None
+
+    assert open_terminal(
+        ["--data-dir", "/tmp/PALM Å root"],
+        which=which,
+        popen=popen,
+        environment={"PALM_MODE": "packaged", "PALM_DATA_DIR": "/tmp/PALM Å root"},
+        platform="darwin",
+    )
+    command, kwargs = calls[0]
+    assert command[:2] == ["/usr/bin/osascript", "-e"]
+    assert "/tmp/PALM Å root" in command[2]
+    assert kwargs["env"][launcher.TERMINAL_MARKER] == "1"
+    assert kwargs["start_new_session"] is True
+    assert not open_terminal(
+        [], which=which, popen=popen, environment={launcher.TERMINAL_MARKER: "1"}
+    )
+
+
+def test_windows_cmd_sets_embedded_runtime_and_utf8() -> None:
+    command = (Path(__file__).resolve().parents[3] / "palm.cmd").read_bytes().decode()
+    assert "%~dp0python\\python.exe" in command
+    assert "%~dp0python\\Scripts\\python.exe" in command
+    assert "PALM_MODE=packaged" in command
+    assert "PALM_APP_ROOT=%~dp0" in command
+    assert "PALM_DATA_DIR=%LOCALAPPDATA%\\palm" in command
+    assert "PYTHONPATH=%~dp0src" in command
+    assert "PYTHONUTF8=1" in command
+    assert "PYTHONIOENCODING=utf-8" in command
+    assert "%*" in command
+    assert "py " not in command.lower()
+    assert "start " not in command.lower()
+
+
+def test_macos_app_wrapper_and_info_plist() -> None:
+    root = Path(__file__).resolve().parents[3] / "packaging/macos/PALM.app/Contents"
+    wrapper = root / "MacOS/palm"
+    assert wrapper.is_file() and wrapper.stat().st_mode & 0o111
+    text = wrapper.read_text()
+    assert "Contents/Resources/app" in text
+    assert "PALM_MODE=packaged" in text
+    assert 'exec "$APP_ROOT/bin/palm" "$@"' in text
+    plist = (root / "Info.plist").read_text()
+    assert "<key>CFBundleExecutable</key><string>palm</string>" in plist
+    assert "<key>CFBundleIdentifier</key>" in plist
+
+
 def test_open_terminal_attaches_a_guarded_child_and_falls_back() -> None:
     calls: list[tuple[list[str], dict[str, Any]]] = []
 
@@ -552,10 +633,64 @@ def test_parser_defaults_and_flags() -> None:
     assert build_parser().parse_args(["--status"]).status is True
 
 
-def test_desktop_entry_is_terminal_first() -> None:
+def test_desktop_entry_uses_control_window_without_terminal() -> None:
     entry = (Path(__file__).resolve().parents[3] / "packaging/launcher/palm.desktop").read_text()
-    assert "Terminal=true" in entry
-    assert "Exec=palm" in entry
+    assert "Terminal=false" in entry
+    assert "Exec=palm --window" in entry
     readme = (Path(__file__).resolve().parents[3] / "packaging/launcher/README.md").read_text()
     assert "ln -sf" in readme
     assert ".local/share/applications" in readme
+
+
+def test_closed_socket_errors_are_handled_without_masking_other_errors() -> None:
+    from basseparate import cli
+
+    class ClosedSocket:
+        def close(self) -> None:
+            raise OSError(10038, "operation on something that is not a socket")
+
+    cli._safe_close(ClosedSocket(), "shutdown")  # type: ignore[arg-type]
+
+    class BrokenSocket:
+        def close(self) -> None:
+            raise OSError(5, "input/output error")
+
+    with pytest.raises(OSError, match="input/output"):
+        cli._safe_close(BrokenSocket(), "shutdown")  # type: ignore[arg-type]
+
+
+def test_browser_launch_oserror_is_logged_without_traceback(
+    runtime: RuntimePaths, tmp_path: Path
+) -> None:
+    paths = LauncherPaths.from_runtime(runtime)
+    paths.ensure()
+    log = paths.logs_root / "launcher.log"
+    instance = Launcher(
+        paths,
+        open_browser=True,
+        browser_open=lambda _url: (_ for _ in ()).throw(OSError(10038, "closed")),
+    )
+    instance._server_log = log.open("a", encoding="utf-8")
+    try:
+        assert instance._open_browser("http://127.0.0.1:1/") is False
+    finally:
+        instance._server_log.close()
+    assert "browser launch failed" in log.read_text()
+
+
+def test_uvicorn_owned_socket_is_not_closed_again() -> None:
+    from basseparate import cli
+
+    class Socket:
+        closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    owned = Socket()
+    cli._close_if_owned(owned, True, "server shutdown")  # type: ignore[arg-type]
+    assert owned.closed is False
+
+    unowned = Socket()
+    cli._close_if_owned(unowned, False, "server shutdown")  # type: ignore[arg-type]
+    assert unowned.closed is True

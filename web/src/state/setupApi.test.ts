@@ -105,11 +105,37 @@ describe("setup client", () => {
     expect(status.skipped).toBe(false);
     expect(status.readiness.checks_ok).toBe(false);
     expect(status.checks.ffmpeg.detail).toBe("ffmpeg is not on PATH");
+    // An installed environment without a completeness flag is treated as
+    // complete; a missing one stays incomplete.
+    expect(status.environments.cpu.complete).toBe(false);
+    expect(status.readiness.requires_environment_repair).toBe(false);
     expect(status.models[0]).toMatchObject({
       id: "htdemucs_ft",
       installed: false,
       status: "missing",
     });
+  });
+
+  it("parses environment completeness and repair readiness", async () => {
+    const payload = {
+      ...STATUS,
+      environments: {
+        cpu: { ...STATUS.environments.cpu, installed: true, complete: false },
+      },
+      readiness: {
+        ...STATUS.readiness,
+        ready: false,
+        environment_ready: false,
+        environment_installed: true,
+        requires_environment_repair: true,
+      },
+    };
+    const { fetchImpl } = server({ "/api/setup/status": response(payload) });
+    const status = await createSetupClient({ fetchImpl }).status();
+    expect(status.environments.cpu.complete).toBe(false);
+    expect(status.readiness.environment_ready).toBe(false);
+    expect(status.readiness.environment_installed).toBe(true);
+    expect(status.readiness.requires_environment_repair).toBe(true);
   });
 
   it("sends skip, consent, environment choice and model ids", async () => {

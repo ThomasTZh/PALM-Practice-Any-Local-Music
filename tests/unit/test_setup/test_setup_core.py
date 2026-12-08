@@ -219,6 +219,58 @@ def test_environment_failure_and_cancel_remove_staging(tmp_path: Path) -> None:
     assert not list((runtime.data_root / "environments").glob(".cpu.staging-*"))
 
 
+def write_fake_environment(root: Path, modules: tuple[str, ...]) -> None:
+    (root / "bin").mkdir(parents=True)
+    (root / "bin" / "python").write_text("python", encoding="utf-8")
+    site_packages = root / "lib" / "python3.11" / "site-packages"
+    for module in modules:
+        (site_packages / module).mkdir(parents=True)
+        (site_packages / module / "__init__.py").write_text("", encoding="utf-8")
+
+
+def test_incomplete_environment_is_rebuilt_by_setup(tmp_path: Path) -> None:
+    runtime = make_runtime(tmp_path)
+    target = runtime.data_path("environments", "cpu")
+    write_fake_environment(target, ("msst",))
+    calls: list[list[str]] = []
+
+    def run_uv(command: list[str], env: dict[str, str], cwd: Path) -> None:
+        calls.append(command)
+        write_fake_environment(Path(env["UV_PROJECT_ENVIRONMENT"]), ("demucs", "msst", "psutil"))
+
+    status = create_environment("cpu", runtime=runtime, run_uv=run_uv)
+    assert calls, "the environment without demucs was not rebuilt"
+    assert status["installed"] is True
+    assert status["modules"] == {"demucs": True, "msst": True, "psutil": True}
+
+
+def test_environment_missing_psutil_is_rebuilt(tmp_path: Path) -> None:
+    runtime = make_runtime(tmp_path)
+    target = runtime.data_path("environments", "cpu")
+    write_fake_environment(target, ("demucs", "msst"))
+    calls: list[list[str]] = []
+
+    def run_uv(command: list[str], env: dict[str, str], cwd: Path) -> None:
+        calls.append(command)
+        write_fake_environment(Path(env["UV_PROJECT_ENVIRONMENT"]), ("demucs", "msst", "psutil"))
+
+    status = create_environment("cpu", runtime=runtime, run_uv=run_uv)
+    assert calls, "the environment without psutil was not rebuilt"
+    assert status["modules"] == {"demucs": True, "msst": True, "psutil": True}
+
+
+def test_complete_environment_is_not_rebuilt(tmp_path: Path) -> None:
+    runtime = make_runtime(tmp_path)
+    write_fake_environment(runtime.data_path("environments", "cpu"), ("demucs", "msst", "psutil"))
+
+    def run_uv(command: list[str], env: dict[str, str], cwd: Path) -> None:
+        raise AssertionError("a complete environment must not be rebuilt")
+
+    status = create_environment("cpu", runtime=runtime, run_uv=run_uv)
+    assert status["installed"] is True
+    assert status["modules"] == {"demucs": True, "msst": True, "psutil": True}
+
+
 def test_tools_create_the_tools_root_on_a_fresh_data_root(tmp_path: Path) -> None:
     runtime = make_runtime(tmp_path)
     assert not runtime.tools_root.exists()
@@ -273,6 +325,64 @@ def test_setup_service_reports_models_environments_and_readiness(tmp_path: Path)
     assert status["readiness"]["requires_model_choice"] is True
     assert status["readiness"]["ready"] is False
     assert status["skipped"] is False
+
+
+def test_setup_status_recognizes_the_installed_shared_runtime(tmp_path: Path) -> None:
+    runtime = make_runtime(tmp_path)
+    write_fake_environment(runtime.data_path("environments", "cpu"), ("demucs", "msst", "psutil"))
+    service = SetupService(
+        runtime,
+        which=lambda name: None,
+        disk_probe=lambda _root: type("Usage", (), {"free": 10 * 1024**3})(),
+    )
+    status = service.status()
+    cpu = status["environments"]["cpu"]
+    assert cpu["installed"] is True
+    assert cpu["complete"] is True
+    assert cpu["modules"] == {"demucs": True, "msst": True, "psutil": True}
+    assert status["readiness"]["environment_ready"] is True
+    assert status["readiness"]["requires_environment_repair"] is False
+
+
+def test_stale_legacy_environment_is_not_ready_and_requires_repair(tmp_path: Path) -> None:
+    runtime = make_runtime(tmp_path)
+    write_registry(runtime)
+    # The v0.1.0-dev managed environment had MSST but neither Demucs nor psutil.
+    write_fake_environment(runtime.data_path("environments", "cpu"), ("msst",))
+    state = SetupStateStore(runtime)
+    state.record("environments", installed={"cpu": {"installed": True}})
+    state.record("models", installed=[])
+    service = SetupService(
+        runtime,
+        which=lambda name: None,
+        disk_probe=lambda _root: type("Usage", (), {"free": 10 * 1024**3})(),
+    )
+    status = service.status()
+    cpu = status["environments"]["cpu"]
+    assert cpu["installed"] is True
+    assert cpu["complete"] is False
+    assert status["readiness"]["environment_ready"] is False
+    assert status["readiness"]["environment_installed"] is True
+    assert status["readiness"]["requires_environment_repair"] is True
+    assert status["ready"] is False
+    assert status["setup_complete"] is False
+
+
+def test_complete_environment_keeps_setup_complete(tmp_path: Path) -> None:
+    runtime = make_runtime(tmp_path)
+    write_fake_environment(runtime.data_path("environments", "cpu"), ("demucs", "msst", "psutil"))
+    state = SetupStateStore(runtime)
+    state.record("environments", installed={"cpu": {"installed": True}})
+    state.record("models", installed=[])
+    service = SetupService(
+        runtime,
+        which=lambda name: None,
+        disk_probe=lambda _root: type("Usage", (), {"free": 10 * 1024**3})(),
+    )
+    status = service.status()
+    assert status["readiness"]["environment_ready"] is True
+    assert status["readiness"]["requires_environment_repair"] is False
+    assert status["setup_complete"] is True
 
 
 def test_environment_cancel_after_uv_removes_staging(tmp_path: Path) -> None:
@@ -441,3 +551,81 @@ def test_model_retry_resumes_stable_part(tmp_path: Path) -> None:
     assert install_model(entry, runtime=runtime, fetch=fetch).installed
     assert attempts == [0, 4]
     assert not (runtime.models_root / "models/.fake-model.parts").exists()
+
+
+def test_default_run_uv_hides_windows_console_and_keeps_failure_output(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from basseparate.setup import environments
+
+    captured: dict[str, object] = {}
+
+    class FakeProcess:
+        returncode = 1
+
+        def __init__(self, *_args: object, **kwargs: object) -> None:
+            captured.update(kwargs)
+            stdout = kwargs["stdout"]
+            stderr = kwargs["stderr"]
+            stdout.write("uv stdout\n")  # type: ignore[union-attr]
+            stderr.write("uv stderr\n")  # type: ignore[union-attr]
+            stdout.flush()  # type: ignore[union-attr]
+            stderr.flush()  # type: ignore[union-attr]
+
+        def poll(self) -> int:
+            return 1
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 1
+
+    sentinel = object()
+    monkeypatch.setattr(
+        environments,
+        "hidden_process_kwargs",
+        lambda: {
+            "creationflags": 0x08000000,
+            "startupinfo": sentinel,
+        },
+    )
+    monkeypatch.setattr(environments.subprocess, "Popen", FakeProcess)
+    with pytest.raises(Exception, match="uv stderr"):
+        environments._default_run_uv(["uv", "sync"], {}, tmp_path, cancel=None, progress=None)
+    assert captured["creationflags"] == 0x08000000
+    assert captured["startupinfo"] is sentinel
+
+
+def test_default_run_uv_cancel_terminates_child(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from basseparate.setup import environments
+
+    class FakeProcess:
+        returncode = 0
+        terminated = False
+
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def poll(self) -> None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            if not self.terminated:
+                raise environments.subprocess.TimeoutExpired("uv", 0.1)
+            return 0
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def kill(self) -> None:
+            self.terminated = True
+
+    state = {"cancel": False}
+
+    def cancel() -> bool:
+        state["cancel"] = True
+        return True
+
+    monkeypatch.setattr(environments.subprocess, "Popen", FakeProcess)
+    with pytest.raises(SetupCancelled):
+        environments._default_run_uv(["uv", "sync"], {}, tmp_path, cancel=cancel)

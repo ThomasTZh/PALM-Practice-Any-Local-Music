@@ -24,10 +24,11 @@ import contextlib
 import hashlib
 import json
 import os
-import select
+import queue
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
@@ -63,6 +64,7 @@ from basseparate.peaks import (
     decode_peaks,
     encode_peaks,
 )
+from basseparate.platform_support import fsync_directory, hidden_process_kwargs
 from basseparate.projects import Project, ProjectStore, RevisionConflict
 
 DEFAULT_MODEL_ID = "htdemucs_ft"
@@ -114,6 +116,10 @@ CancelCallback = Callable[[], bool]
 
 class StemError(RuntimeError):
     """Stem separation failed; the message is safe for the UI."""
+
+
+class SeparationSetupError(StemError):
+    """Separation cannot start until setup supplies its managed runtime."""
 
 
 class StemsCancelled(StemError):
@@ -459,19 +465,11 @@ def _publish(paths: DataPaths, key: str, stage: Path, *, force: bool) -> StemsSe
                 return cached
         shutil.rmtree(final, ignore_errors=True)
     stage.rename(final)
-    _fsync_directory(final.parent)
+    fsync_directory(final.parent)
     return None
 
 
 StemsSetOrNone = StemSet | None
-
-
-def _fsync_directory(directory: Path) -> None:
-    descriptor = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
 
 
 def _stderr_tail(stream: IO[bytes] | None) -> str:
@@ -543,10 +541,9 @@ def resolve_model(model_id: str, *, registry: Registry | None = None) -> ModelEn
 def require_model_installed(entry: ModelEntry) -> ModelState:
     state = verify_model(entry)
     if not state.installed:
-        raise StemError(
-            f"model {entry.id} is not installed ({state.status}: {state.detail}); "
-            f"install it from the setup screen (POST /api/setup/models) or run "
-            f"{entry.install_command}"
+        raise SeparationSetupError(
+            f"Stem separation needs the {entry.name} model ({state.detail}). "
+            "Open Setup and install a separation model, then retry."
         )
     return state
 
@@ -629,21 +626,38 @@ def worker_command(
     raise StemError(f"model {model.id} uses unsupported engine {model.engine!r}")
 
 
+def _start_worker_reader(stdout: IO[bytes]) -> queue.Queue[bytes | None]:
+    """Drain the worker stdout pipe on a daemon thread.
+
+    ``select()`` only accepts sockets on Windows, so anonymous pipes must be
+    read from a thread rather than polled with select.
+    """
+
+    lines: queue.Queue[bytes | None] = queue.Queue()
+
+    def read_lines() -> None:
+        try:
+            for line in iter(stdout.readline, b""):
+                lines.put(line)
+        finally:
+            lines.put(None)
+
+    threading.Thread(target=read_lines, name="palm-stem-stdout", daemon=True).start()
+    return lines
+
+
 def _read_worker_line(
-    process: subprocess.Popen[bytes], deadline: float
+    lines: queue.Queue[bytes | None], deadline: float
 ) -> tuple[dict[str, Any] | None, bool]:
     """Read one JSON line, returning (event, eof) without blocking forever."""
-    stdout = process.stdout
-    if stdout is None:
-        return None, True
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise StemError("separation timed out")
-    ready, _, _ = select.select([stdout], [], [], min(READ_POLL_SECONDS, remaining))
-    if not ready:
+    try:
+        line = lines.get(timeout=min(READ_POLL_SECONDS, remaining))
+    except queue.Empty:
         return None, False
-    line = stdout.readline()
-    if not line:
+    if line is None:
         return None, True
     text = line.decode("utf-8", "replace").strip()
     if not text:
@@ -655,6 +669,49 @@ def _read_worker_line(
     if not isinstance(payload, Mapping):
         return None, False
     return dict(payload), False
+
+
+def _separation_analysis(runtime: RuntimePaths, engine: str) -> Path:
+    analysis = runtime.environment_python(engine)
+    if analysis.is_file():
+        return analysis
+    if engine == "demucs":
+        # The managed CPU/CUDA environment installs the shared worker runtime;
+        # the legacy per-engine demucs directory is not recreated by setup.
+        return runtime.msst_python
+    return analysis
+
+
+def separation_setup_problem(runtime: RuntimePaths, entry: ModelEntry) -> str | None:
+    """Return actionable setup guidance when separation cannot run yet."""
+    analysis = _separation_analysis(runtime, entry.engine)
+    if not analysis.is_file() or not os.access(analysis, os.X_OK):
+        return (
+            "Stem separation needs the managed CPU environment. "
+            "Open Setup and install the CPU environment, then retry."
+        )
+    worker = runtime.worker(entry.engine)
+    if not worker.is_file():
+        return (
+            f"Stem separation is missing its worker at {worker}. "
+            "Open Setup and repair the application installation."
+        )
+    if entry.engine == "demucs":
+        bundle = runtime.models_root / entry.install_dir
+        if not bundle.is_dir():
+            return (
+                f"Stem separation needs the {entry.name} model. "
+                "Open Setup and install a separation model, then retry."
+            )
+    if runtime.packaged:
+        from basseparate.setup.media_tools import media_tools_ready
+
+        if not media_tools_ready(runtime):
+            return (
+                "Stem separation needs the managed FFmpeg and FFprobe media tools. "
+                "Open Setup and install them, then retry."
+            )
+    return None
 
 
 def separate_asset(
@@ -721,14 +778,14 @@ def separate_asset(
     analysis = (
         Path(analysis_python)
         if analysis_python is not None
-        else runtime.environment_python(entry.engine)
+        else _separation_analysis(runtime, entry.engine)
     )
     worker = Path(worker_script) if worker_script is not None else runtime.worker(entry.engine)
     bundle = Path(bundle_dir) if bundle_dir is not None else runtime.models_root / entry.install_dir
     if not analysis.is_file() or not os.access(analysis, os.X_OK):
-        raise StemError(
-            f"separation interpreter is missing or not executable: {analysis}. "
-            f"Run {entry.install_command}."
+        raise SeparationSetupError(
+            "Stem separation needs the managed CPU environment. "
+            "Open Setup and install the CPU environment, then retry."
         )
     if not worker.is_file():
         raise StemError(f"separation worker is missing: {worker}")
@@ -780,9 +837,11 @@ def separate_asset(
             stderr=stderr_stream,
             env=environment,
             bufsize=0,
+            **hidden_process_kwargs(),
         )
         if process.stdout is None:
             raise StemError("separation worker exposed no stdout")
+        lines = _start_worker_reader(process.stdout)
         eof = False
         while not eof:
             if is_cancelled is not None and is_cancelled():
@@ -792,7 +851,7 @@ def separate_asset(
                 process.kill()
                 process.wait()
                 raise StemError("separation timed out" + _stderr_tail(stderr_stream))
-            event, eof = _read_worker_line(process, deadline)
+            event, eof = _read_worker_line(lines, deadline)
             if event is None:
                 if process.poll() is not None and eof:
                     break
@@ -1074,7 +1133,11 @@ def start_separation(
             status_code=400,
             detail=f"{error}; install or choose a model from the setup screen",
         ) from error
-    store.get(body.project_id)  # 404 before the job is queued
+    project = store.get(body.project_id)  # 404 before the job is queued
+    del project
+    problem = separation_setup_problem(runtime_paths(), entry)
+    if problem is not None:
+        raise HTTPException(status_code=409, detail=problem)
     try:
         job = jobs.submit("separate", body.model_dump())
     except KeyError as error:
@@ -1228,6 +1291,7 @@ __all__ = [
     "SeparateRequest",
     "StemError",
     "StemFile",
+    "SeparationSetupError",
     "StemSet",
     "StemsCancelled",
     "cache_entry",

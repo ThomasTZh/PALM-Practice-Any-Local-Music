@@ -40,7 +40,7 @@ records the URL in `run/server.json`, opens the browser (unless
 `--no-browser`), forwards SIGINT/SIGTERM and removes the run state on exit. A
 second launch prints the running URL instead of starting another server.
 
-Supported options: `--no-browser`, `--no-terminal` (also `--detach`),
+Supported options: `--window`, `--console`, `--no-browser`, `--no-terminal` (also `--detach`),
 `--port N`, `--data-dir DIR`, `--setup`, `--doctor`, `--status` and `--stop`;
 no writes are made under the read-only app root.
 
@@ -50,9 +50,28 @@ still match the launcher/server commands, sends SIGTERM, waits and removes the
 state. Stale pids or a state file from another data root are reported and never
 used to kill an unrelated process. Use `--data-dir` for a non-default root.
 
-## Terminal-first launch
+## Windows and macOS
 
-When `bin/palm` runs in an interactive terminal it streams the server log
+On Windows, the Inno Setup installer defaults to an elevated all-users install
+under `C:\Program Files\PALM` (UAC consent); the install-mode dialog's
+**Install for me only** option or `/CURRENTUSER` selects a per-user, no-admin
+install under `%LOCALAPPDATA%\Programs\PALM`. The portable ZIP can also be
+extracted under the user profile. Double-click **`PALM.exe`**, the native GUI
+launcher; it starts `pythonw.exe --window` with the packaged roots. `palm.cmd` is only a diagnostic
+console fallback, not the normal entry point. `--status`/`--stop` are recovery
+commands.
+
+`packaging/macos/PALM.app` is a Finder wrapper. Install by dragging it from the
+DMG onto Applications; `Contents/MacOS/palm` sets the packaged roots and execs
+`bin/palm --window`. Finder opens the graphical control window without
+Terminal. If Tk/display is unavailable the launcher falls back to headless mode
+and prints the log path.
+starts it without a tty, and passes `--status`/`--stop` through. No native
+package is produced by this task.
+
+## Launch modes
+
+An interactive terminal runs `bin/palm` in console mode and streams the server log
 lines to that terminal as they arrive and keeps writing `logs/server.log`;
 Ctrl+C forwards SIGINT and stops the launcher and server cleanly.
 
@@ -64,9 +83,9 @@ same launcher invocation. The child carries `PALM_TERMINAL_ACTIVE=1` and
 If no emulator is available, PALM prints the log path and continues headless;
 `--no-terminal` / `--detach` skip the terminal attempt explicitly.
 
-The desktop entry uses `Terminal=true`, so a desktop launcher also shows the
-log stream and supports Ctrl+C. Install the launcher on `PATH` first, for
-example:
+The Linux desktop entry uses `Terminal=false` and starts `palm --window`, so a
+desktop launch opens the control window. Install the launcher on `PATH` first,
+for example:
 
 ```sh
 mkdir -p ~/.local/bin ~/.local/share/applications
@@ -74,10 +93,11 @@ ln -sf "$PWD/bin/palm" ~/.local/bin/palm
 install -m644 palm.desktop ~/.local/share/applications/palm.desktop
 ```
 
-The entry's `Exec=palm` resolves through that symlink. If you keep the tar
+The entry's `Exec=palm --window` resolves through that symlink. If you keep the tar
 somewhere else, use an absolute symlink or update `Exec` to the launcher path.
-On a desktop whose file manager ignores `Terminal=true`, run `bin/palm` from a
-terminal or add a desktop launcher whose command is `bin/palm`.
+On a desktop whose file manager cannot launch the control window, run
+`bin/palm --console` from a terminal; `--window` explicitly requests the window
+and `--console` explicitly requests the diagnostic console.
 
 ### Data roots and cleanup
 
@@ -89,6 +109,7 @@ root with `--data-dir` or `PALM_DATA_DIR`/`BASSEPARATE_DATA_DIR`.
 Stop PALM before cleanup. `<data>/cache/` is safe to delete (downloads/uv cache
 is rebuilt); `<data>/models/`, `<data>/tools/` and `<data>/environments/`
 require setup again; `projects/`, `assets/` and `uploads/` are user data and
-must be backed up. Uninstall by stopping PALM, removing the app directory and,
-only if you accept losing practice data, the data root. Never delete a data
-root while PALM is running.
+must be backed up. Uninstall is OS-level and keep-data by default: stop PALM,
+remove the app directory with the file manager or OS uninstaller, and leave the
+data root in place. Delete the data root only if you accept losing practice
+data. Never delete a data root while PALM is running.

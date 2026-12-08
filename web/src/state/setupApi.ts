@@ -5,6 +5,7 @@ import type {
   SetupClient,
   SetupEnvironment,
   SetupJobState,
+  SetupMediaTool,
   SetupJobStatus,
   SetupStatus,
   SetupTool,
@@ -101,6 +102,7 @@ function parseCheck(value: RawRecord): SetupCheck {
 
 function parseTool(value: RawRecord): SetupTool {
   return {
+    name: firstText(value, ["name"]) ?? undefined,
     installed: bool(value.installed),
     path: firstText(value, ["path"]) ?? "",
     license: firstText(value, ["license"]) ?? "",
@@ -109,13 +111,28 @@ function parseTool(value: RawRecord): SetupTool {
 
 function parseEnvironment(value: RawRecord): SetupEnvironment {
   const variant = value.variant === "cuda" ? "cuda" : "cpu";
+  const installed = bool(value.installed);
   return {
     variant,
-    installed: bool(value.installed),
+    installed,
+    // Older status payloads have no completeness flag; an installed
+    // environment is treated as complete then.
+    complete: typeof value.complete === "boolean" ? value.complete : installed,
     path: firstText(value, ["path"]) ?? "",
     python: firstText(value, ["python"]) ?? "",
     project: firstText(value, ["project"]) ?? "",
     uv: firstText(value, ["uv"]) ?? "",
+  };
+}
+
+function parseMediaTool(value: RawRecord): SetupMediaTool {
+  return {
+    installed: bool(value.installed),
+    path: firstText(value, ["path"]) ?? "",
+    version: firstText(value, ["version"]) ?? undefined,
+    build: firstText(value, ["build"]) ?? undefined,
+    license: firstText(value, ["license"]) ?? undefined,
+    source_url: firstText(value, ["source_url"]) ?? undefined,
   };
 }
 
@@ -185,6 +202,17 @@ export function parseSetupStatus(value: unknown): SetupStatus {
       parseEnvironment(entry),
     ]),
   );
+  const mediaTools = Object.fromEntries(
+    Object.entries(recordMap(raw.media_tools)).map(([key, entry]) => [
+      key,
+      parseMediaTool(entry),
+    ]),
+  );
+  const environmentVariants = Array.isArray(raw.environment_variants)
+    ? raw.environment_variants.filter(
+        (item): item is "cpu" | "cuda" => item === "cpu" || item === "cuda",
+      )
+    : (Object.keys(environments) as Array<"cpu" | "cuda">);
   const models = Array.isArray(raw.models)
     ? raw.models
         .map((entry) => recordOrNull(entry))
@@ -198,17 +226,35 @@ export function parseSetupStatus(value: unknown): SetupStatus {
   const toolsReady =
     firstBoolean(readinessRaw, "tools_ready") ??
     Object.values(tools).every((tool) => tool.installed);
+  const mediaToolsReady =
+    firstBoolean(readinessRaw, "media_tools_ready") ??
+    Object.values(mediaTools).every((tool) => tool.installed);
   const environmentReady =
     firstBoolean(readinessRaw, "environment_ready") ??
-    Object.values(environments).some((environment) => environment.installed);
+    Object.values(environments).some(
+      (environment) => environment.installed && environment.complete,
+    );
+  const environmentInstalled = Object.values(environments).some(
+    (environment) => environment.installed,
+  );
+  const environmentRepair =
+    firstBoolean(readinessRaw, "requires_environment_repair") ??
+    Object.values(environments).some(
+      (environment) => environment.installed && !environment.complete,
+    );
   const modelReady =
     firstBoolean(readinessRaw, "model_ready") ??
     models.some((model) => model.installed);
   return {
     mode: firstText(raw, ["mode"]) ?? "source",
+    platform: firstText(raw, ["platform"]) ?? "unknown",
     ready:
       firstBoolean(raw, "ready") ??
-      (checksOk && environmentReady && modelReady && !bool(raw.skipped)),
+      (checksOk &&
+        mediaToolsReady &&
+        environmentReady &&
+        modelReady &&
+        !bool(raw.skipped)),
     skipped: bool(raw.skipped) || bool(raw.skip),
     requiresModelChoice:
       firstBoolean(raw, "requires_model_choice") ?? !modelReady,
@@ -219,15 +265,27 @@ export function parseSetupStatus(value: unknown): SetupStatus {
     ),
     checks,
     tools,
+    mediaTools,
+    mediaToolsReady,
+    environmentVariants,
     environments,
     models,
     readiness: {
       ready:
         firstBoolean(readinessRaw, "ready") ??
-        (checksOk && environmentReady && modelReady && !bool(raw.skipped)),
+        (checksOk &&
+          mediaToolsReady &&
+          environmentReady &&
+          modelReady &&
+          !bool(raw.skipped)),
       checks_ok: checksOk,
       tools_ready: toolsReady,
+      media_tools_ready: mediaToolsReady,
       environment_ready: environmentReady,
+      environment_installed:
+        firstBoolean(readinessRaw, "environment_installed") ??
+        environmentInstalled,
+      requires_environment_repair: environmentRepair,
       model_ready: modelReady,
       requires_model_choice:
         firstBoolean(readinessRaw, "requires_model_choice") ?? !modelReady,
@@ -342,6 +400,13 @@ export function createSetupClient(options: SetupApiOptions = {}): SetupClient {
     async startTools(consent) {
       return parseJob(
         await post("/api/setup/tools", { accept_licenses: consent }),
+      );
+    },
+    async startMediaTools(consent) {
+      return parseJob(
+        await post("/api/setup/media-tools", {
+          accept_licenses: consent,
+        }),
       );
     },
     async startEnvironment(variant, consent = true) {

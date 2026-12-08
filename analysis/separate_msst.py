@@ -16,7 +16,10 @@ Contract:
 * write interleaved f32 stems atomically and write ``meta.json`` last;
 * emit JSONL progress on stdout; library chatter goes to stderr;
 * cancellation is by killing this child; a SIGTERM handler removes the
-  staging directory so no partial final stem set appears;
+  staging directory so no partial final stem set appears (installed where the
+  platform supports those signals);
+* peak memory is reported where the Unix ``resource`` module exists and
+  omitted on Windows;
 * failures exit non-zero with the reason on stderr (the parent keeps a tail).
 
 Progress is deliberately stage-based when MSST does not expose callbacks:
@@ -31,7 +34,6 @@ import argparse
 import contextlib
 import json
 import os
-import resource
 import signal
 import sys
 import time
@@ -40,6 +42,11 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+try:  # Unix-only; Windows has no ``resource`` module, so memory reporting is optional.
+    import resource
+except ImportError:  # pragma: no cover - exercised by the packaged Windows worker
+    resource = None  # type: ignore[assignment]
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -66,6 +73,41 @@ class MsstError(RuntimeError):
 
 class Terminated(Exception):
     """SIGTERM/SIGINT arrived while the model was running."""
+
+
+def peak_rss_kb() -> int | None:
+    """Peak resident set in KiB where the platform reports it; None on Windows."""
+    if resource is None:
+        return None
+    try:
+        return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    except (OSError, ValueError):  # pragma: no cover - defensive
+        return None
+
+
+def install_termination_handlers(handler: Any) -> list[tuple[int, Any]]:
+    """Install SIGTERM/SIGINT handlers where the platform supports them.
+
+    Windows defines both signals, but ``signal.signal`` refuses to run outside
+    the main thread; unsupported signals are skipped so startup still works.
+    """
+    installed: list[tuple[int, Any]] = []
+    for name in ("SIGTERM", "SIGINT"):
+        signum = getattr(signal, name, None)
+        if signum is None:
+            continue
+        try:
+            previous = signal.signal(signum, handler)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        installed.append((signum, previous))
+    return installed
+
+
+def restore_termination_handlers(installed: list[tuple[int, Any]]) -> None:
+    for signum, previous in installed:
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            signal.signal(signum, previous)
 
 
 def emit(event: dict[str, Any]) -> None:
@@ -215,8 +257,7 @@ def main(argv: list[str] | None = None) -> int:
     def _terminate(signum: int, frame: object) -> None:
         raise Terminated(f"signal {signum}")
 
-    old_term = signal.signal(signal.SIGTERM, _terminate)
-    old_int = signal.signal(signal.SIGINT, _terminate)
+    handlers = install_termination_handlers(_terminate)
     try:
         entry = _entry(args.model_id, args.registry)
         model_type = MSST_MODEL_TYPES.get(entry.id)
@@ -293,7 +334,7 @@ def main(argv: list[str] | None = None) -> int:
             for label, stem in stems.items():
                 _write_stem(stage / f"{label}.f32", stem)
             elapsed = time.monotonic() - started
-            peak_rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            peak_rss = peak_rss_kb()
             meta = {
                 "status": "complete",
                 "model_id": entry.id,
@@ -303,7 +344,7 @@ def main(argv: list[str] | None = None) -> int:
                 "channels": 2,
                 "device": device,
                 "elapsed_seconds": round(elapsed, 3),
-                "peak_rss_kb": peak_rss_kb,
+                "peak_rss_kb": peak_rss,
                 "engine": "msst",
                 "model_type": model_type,
             }
@@ -335,8 +376,7 @@ def main(argv: list[str] | None = None) -> int:
         emit({"type": "failed", "error": f"{type(error).__name__}: {error}"})
         return EXIT_ERROR
     finally:
-        signal.signal(signal.SIGTERM, old_term)
-        signal.signal(signal.SIGINT, old_int)
+        restore_termination_handlers(handlers)
 
 
 if __name__ == "__main__":

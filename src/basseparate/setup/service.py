@@ -11,14 +11,20 @@ from basseparate.model_registry import ModelRegistryError, load_registry, verify
 from basseparate.setup.checks import system_checks
 from basseparate.setup.download import Fetch
 from basseparate.setup.environments import (
-    ENV_VARIANTS,
     RunUv,
+    available_env_variants,
     create_environment,
     environments_status,
 )
 from basseparate.setup.errors import SetupCancelled, SetupError
+from basseparate.setup.media_tools import (
+    install_media_tools,
+    media_tools_ready,
+    media_tools_status,
+)
 from basseparate.setup.models import install_models
 from basseparate.setup.state import SetupStateStore
+from basseparate.setup.tool_assets import platform_name
 from basseparate.setup.tools import ToolInstaller, install_tools, tools_status
 
 Progress = Callable[[float, str], None]
@@ -51,6 +57,7 @@ class SetupService:
             which=self.which,
         )
         tools = tools_status(self.runtime)
+        media_tools = media_tools_status(self.runtime)
         environments = environments_status(self.runtime)
         registry_error: str | None = None
         models: list[dict[str, Any]] = []
@@ -67,12 +74,26 @@ class SetupService:
         state = self.state.load()
         skipped = state.get("skipped") is True
         checks_ok = all(bool(check.get("ok")) for check in checks.values())
-        env_ready = any(bool(item.get("installed")) for item in environments.values())
+        env_installed = any(bool(item.get("installed")) for item in environments.values())
+        env_complete = any(
+            bool(item.get("installed")) and bool(item.get("complete"))
+            for item in environments.values()
+        )
+        env_repair = any(
+            bool(item.get("installed")) and not bool(item.get("complete"))
+            for item in environments.values()
+        )
+        env_ready = env_complete
         model_ready = any(item.get("status") == "installed" for item in models)
         tools_ready = all(bool(item.get("installed")) for item in tools.values())
-        ready = checks_ok and env_ready and model_ready and not skipped
+        media_ready = media_tools_ready(self.runtime) or (
+            bool(checks.get("ffmpeg", {}).get("ok")) and bool(checks.get("ffprobe", {}).get("ok"))
+        )
+        ready = checks_ok and env_ready and model_ready and media_ready and not skipped
         return {
             "mode": self.runtime.mode,
+            "platform": platform_name(),
+            "environment_variants": list(available_env_variants()),
             "ready": ready,
             "skipped": skipped,
             "skip": skipped,
@@ -89,6 +110,8 @@ class SetupService:
             },
             "checks": checks,
             "tools": tools,
+            "media_tools": media_tools,
+            "media_tools_ready": media_ready,
             "environments": environments,
             "models": models,
             "registry_error": registry_error,
@@ -96,12 +119,17 @@ class SetupService:
                 "ready": ready,
                 "checks_ok": checks_ok,
                 "tools_ready": tools_ready,
+                "media_tools_ready": media_ready,
                 "environment_ready": env_ready,
+                "environment_installed": env_installed,
+                "requires_environment_repair": env_repair,
                 "model_ready": model_ready,
                 "requires_model_choice": not model_ready,
             },
             "setup_complete": bool(
-                state.get("models_completed") and state.get("environments_completed")
+                state.get("models_completed")
+                and state.get("environments_completed")
+                and env_complete
             ),
             "state": state,
         }
@@ -132,8 +160,22 @@ class SetupService:
         self.state.record("tools", installed=result)
         return {"tools": result}
 
+    def install_media_tools_job(self, context: JobContext, params: Mapping[str, Any]) -> object:
+        if not params.get("accept_licenses"):
+            raise SetupError("licence acceptance is required before installing media tools")
+        try:
+            result = install_media_tools(
+                self.runtime,
+                progress=self._job_progress(context),
+                cancel=lambda: context.cancelled,
+            )
+        except SetupCancelled as error:
+            raise JobCancelled(context.job_id) from error
+        self.state.record("media_tools", installed=result)
+        return {"media_tools": result}
+
     def install_environments_job(self, context: JobContext, params: Mapping[str, Any]) -> object:
-        variants = params.get("variants") or list(ENV_VARIANTS)
+        variants = params.get("variants") or list(available_env_variants())
         results: dict[str, object] = {}
         count = len(variants)
         try:
@@ -181,5 +223,6 @@ class SetupService:
 
     def register(self, manager: JobManager) -> None:
         manager.register("setup_tools", self.install_tools_job)
+        manager.register("setup_media_tools", self.install_media_tools_job)
         manager.register("setup_environments", self.install_environments_job)
         manager.register("setup_models", self.install_models_job)

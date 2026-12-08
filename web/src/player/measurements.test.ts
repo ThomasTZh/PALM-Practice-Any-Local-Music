@@ -2,7 +2,7 @@
 /**
  * Committed measurement harness (t9, closes t12 finding 1).
  *
- * Run this file to reproduce every number quoted in docs/progress.md and the
+ * Run this file to reproduce every number quoted in the project acceptance notes and the
  * t9 report:
  *
  *   pnpm --dir web exec vitest run src/player/measurements.test.ts

@@ -1,7 +1,7 @@
 [project]
 name = "basseparate-analysis-models"
 version = "0.1.0-dev"
-description = "Isolated MSST/SCNet/RoFormer inference environment for basseparate."
+description = "Isolated MSST/SCNet/RoFormer and Demucs inference environment for basseparate."
 requires-python = ">=3.11,<3.12"
 license = { text = "MIT" }
 authors = [{ name = "basseparate" }]
@@ -13,17 +13,24 @@ classifiers = [
 ]
 # Pinned inference environment. msst 0.1.0 is installed with the bs-roformer
 # extra because its model module imports beartype/einops/rotary embeddings;
-# SCNet itself only needs the base dependencies. The lock is committed.
+# SCNet itself only needs the base dependencies. demucs 4.1.0 is required
+# because the packaged runtime runs Demucs separation in this managed
+# environment (the legacy per-engine demucs environment is not created).
+# psutil 7.2.2 is required because the MSST worker imports the application's
+# model registry, whose config layer depends on it. The lock is committed.
 dependencies = [
     "torch==2.9.1",
+    "demucs==4.1.0",
     "msst[bs-roformer]==0.1.0",
     "pydantic==2.13.5",
     "pydantic-settings==2.15.0",
     "platformdirs==4.12.1",
+    "psutil==7.2.2",
 ]
 
 # No build-system: this is a virtual environment project, not a package. The
-# application never imports from it; the MSST worker is launched explicitly.
+# application never imports from it; the MSST and Demucs workers are launched
+# explicitly.
 
 [tool.uv]
 environments = ["sys_platform == 'linux'"]

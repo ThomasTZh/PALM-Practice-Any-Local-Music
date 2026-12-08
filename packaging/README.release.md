@@ -13,52 +13,37 @@ edges, especially around setup and less common audio devices.
 
 ## Start it
 
-1. Extract the folder next to this README.
-2. Double-click `bin/palm`. If your file manager asks, choose **Run**.
-3. A terminal window opens with the server log. The setup page opens in your
-   browser.
+1. Extract the tar folder.
+2. Launch the included desktop entry, or double-click `bin/palm`.
+3. The PALM control window opens; it starts the server, opens the browser once
+   and offers **Open browser**, **View logs**, **Quit** and **Check for updates**.
 
-If double-clicking does not run it, open a terminal in this folder and run:
-
-```sh
-./bin/palm
-```
-
-The launcher starts the server, prints the web address, and opens the browser.
-Closing the browser leaves the server running. Press **Ctrl+C** in the terminal
-to stop it.
+Quit stops the server. Closing only the browser leaves it running. Check for
+updates opens the matching release page with manual instructions; PALM does not
+update itself. Remove the app with the file manager or desktop uninstaller;
+your data root is preserved.
 
 Press Space anywhere outside a text field to start or pause playback.
 
-Useful commands:
-
-```sh
-./bin/palm --status          # show the running address and process IDs
-./bin/palm --stop            # stop a server left by a closed terminal
-./bin/palm --data-dir DIR    # keep user data somewhere else
-./bin/palm --no-browser      # do not open a browser
-```
-
-If no terminal program is available, PALM prints the log location and keeps
-running without a terminal window. Use `./bin/palm --stop` later.
+Recovery options are in `docs/portable.md`; normal use does not need a terminal.
 
 ## First time: what setup asks for
 
-The app is small. The parts that cannot legally be bundled are downloaded only
-after you choose them and accept their licences:
+FFmpeg/FFprobe 9.0.2, Sonic Annotator 1.7 and the required Vamp plugins are
+bundled in the app payload with licence/source archives. Setup detects them;
+there is no tool download, UAC or manual plugin install. Only these pieces are
+downloaded after you choose them and accept their licences:
 
-1. **Analysis tools** (optional; needed for chords, key, tempo and bars).
-   Sonic Visualiser/Piper and the Vamp plugin pack, from their upstream
-   releases.
-2. **One analysis runtime**: CPU (about 500 MB download, works everywhere) or
+1. **One analysis runtime**: CPU (about 500 MB download, works everywhere) or
    CUDA (about 3.5 GB, needs an NVIDIA card and driver).
-3. **At least one separation model**, with no default:
+2. **At least one separation model**, with no default:
    - Demucs (about 321 MB, four parts)
    - SCNet XL IHF (about 204 MB, four parts)
    - BS-RoFormer-SW (about 667 MB, six parts, including guitar and piano)
 
-You need a network connection for whichever pieces you choose. `ffmpeg` and
-`ffprobe` must already be installed. Setup checks for about 5 GiB free space
+You need a network connection only for the runtime/model you choose. Bundled
+FFmpeg/FFprobe, Sonic Annotator and Vamp plugins need no download and are not
+external prerequisites. Setup checks for about 5 GiB free space
 before downloading. You can skip setup and use playback, importing, sections
 and the spectrogram without the optional pieces; the Analyse and Separate
 buttons will explain what is missing and link back to setup.
@@ -78,7 +63,7 @@ By default the app keeps user data in `~/.local/share/palm`:
 | `assets/` | imported audio |
 | `stems/` | generated stems (can be regenerated) |
 | `models/` | downloaded separation models |
-| `tools/` | Sonic Visualiser, Piper and Vamp plugins |
+| `tools/` | writable overrides for bundled FFmpeg/Sonic/Vamp |
 | `environments/` | CPU or CUDA analysis runtime |
 | `cache/` | download and build cache |
 | `logs/` | launcher and server logs |
@@ -98,40 +83,48 @@ in `~/.local/share/applications`.
 Your projects, downloaded models, tools and environments live in the data root,
 not in the app folder. Updating replaces only the app folder.
 
-1. Stop the old server: press Ctrl+C in its terminal. If that terminal is gone,
-   run `OLD_FOLDER/bin/palm --stop`.
+1. Quit the old PALM control window (or use the recovery `--stop` option).
 2. Download the new tar and `SHA256SUMS`, then check the archive.
 3. Extract the new folder next to the old one. Do not extract over the old
    folder, and do not delete the data root.
-4. Start `NEW_FOLDER/bin/palm`. It uses the same default data root, so setup is
-   not repeated and models/tools/projects stay available.
+4. Launch the new folder's desktop entry or `bin/palm`. It uses the same default
+   data root, so setup is not repeated and models/tools/projects stay available.
 5. If the old launch used `--data-dir` or `PALM_DATA_DIR`, pass the same value
    to the new launcher.
 6. After checking playback and analysis, delete the old app folder. If you
    installed the desktop entry or `~/.local/bin/palm` symlink, point it at the
    new folder.
 
+An inference environment created by an older build can be missing the Demucs or
+psutil runtime. PALM detects that on start, opens setup, marks the card
+**Repair needed** and keeps readiness false. Select the CPU/CUDA card, accept
+its licence and click **Repair CPU environment**; the environment is rebuilt
+from the shipped lock and projects, models and tools are kept. Deleting the
+environment directory by hand is not required.
+
 Do not remove `~/.local/share/palm` during an update. That directory is your
 data, not the application.
 
 ## Close, clean up, uninstall
 
-- Closing the browser does not stop the server. Press **Ctrl+C** in the
-  terminal, or run `./bin/palm --stop`.
+- Closing the browser does not stop the server. Click **Quit** in the control
+  window. Recovery: run `./bin/palm --stop`.
 - Deleting `cache/` is safe; setup downloads again if needed.
 - Deleting `models/`, `tools/` or `environments/` means running setup again.
 - Do not delete `projects/`, `assets/` or `uploads/` unless you mean to lose
   those projects. Back them up first.
 
-To uninstall, stop the server, then remove:
+To remove the application, quit PALM, delete the app folder and remove the
+desktop entry/symlink. The data root is separate and is kept by default:
 
 ```sh
-rm -rf ~/.local/share/palm
 rm -rf /path/to/palm-0.1.0-dev-linux-x86_64
 rm -f ~/.local/bin/palm ~/.local/share/applications/palm.desktop
 ```
 
-That deletes all PALM data, including projects. Back up `projects/` and
+Only if you intend to remove practice data, delete
+`~/.local/share/palm` (or your custom `--data-dir`) after backing up
+`projects/`, `assets/` and `uploads/`. Back up `projects/` and
 `assets/` first if you need them.
 
 ## What it does
@@ -146,7 +139,7 @@ That deletes all PALM data, including projects. Back up `projects/` and
 
 ## Known limitations
 
-- Linux x86_64 only in this build. Windows and macOS are not packaged.
+- Linux x86_64 is the supported build. Windows has a separate unsigned CPU-only beta installer/ZIP; macOS has a separate unsigned experimental Apple Silicon app/DMG.
 - The server listens only on the local machine. There are no accounts, cloud
   processing or multi-user features.
 - Pitch shifting is not offered; speed changes keep the pitch.
@@ -168,10 +161,10 @@ That deletes all PALM data, including projects. Back up `projects/` and
 
 The folder contains the app, the built web page, analysis workers, setup code,
 the launcher, desktop entry/icon, licence notices and a bundled Python runtime.
-It does not contain model weights, Sonic Visualiser/Piper, Vamp plugins,
+It does not contain model weights, inference environments,
 analysis runtimes, ffmpeg, recordings or tests.
 
 Licences: the PALM source is MIT (`licenses/LICENSE`). Third-party components
-and their terms are listed in `licenses/NOTICES.md`; downloaded tools and
+and their terms are listed in `licenses/NOTICES.md`; bundled tools and
 weights keep their own terms. The full portable guide is in
 `docs/portable.md`.

@@ -126,8 +126,9 @@ covers the launcher, assets, setup API, upgrade/uninstall and licences in full.
 
 ### First run: ffmpeg, disk, network or setup gating
 
-`ffmpeg` and `ffprobe` are prerequisites and are not bundled. Setup also checks
-for at least 5 GiB free under the data root and for glibc. If a feature is
+FFmpeg/FFprobe, Sonic Annotator and the Vamp plugins are bundled in the app
+payload with licence/source archives; setup detects them without download or
+UAC. Setup also checks for at least 5 GiB free under the data root and glibc. If a feature is
 gated, `GET /api/setup/status` lists the exact check/tool/environment/model that
 is missing; use the Setup button or `Skip setup` (skip never hides the reason,
 it returns to the library and leaves the Open setup links visible).
@@ -192,11 +193,25 @@ or restore the preserved `models/<id>` directory. Do not edit weights in place
 and do not commit them. The cache key includes the declared model hashes, so a
 repaired/replaced checkpoint cannot reuse stale stems.
 
-### MSST model fails to start (torch/msst import error)
+### MSST/SCNet model fails to start (torch/msst/psutil import error)
 
-The optional models run in the isolated `analysis-models/.venv`, never in the
-application or Demucs environment. Rebuild it offline from the preserved uv
-cache:
+Packaged builds run every separation worker in the managed inference
+environment under `<data>/environments/cpu` (or `cuda` when installed). Demucs
+and MSST/SCNet both use that environment; only a source checkout keeps the
+separate `analysis/.venv` (Demucs) and `analysis-models/.venv` (MSST).
+
+That environment must contain `demucs`, `msst` and `psutil`. Setup reports the
+modules in `GET /api/setup/status` (`environments.<variant>.modules` and
+`readiness.requires_environment_repair`). If setup shows **Repair needed**,
+select the CPU/CUDA card, accept its licence and click
+**Repair CPU environment**. PALM rebuilds the environment from the shipped
+`uv.lock`; projects, models and tools are kept and no manual delete is needed.
+This is the supported upgrade path for environments created by `v0.1.0-dev`,
+which predate the Demucs and psutil pins.
+
+Deleting `<data>/environments/<variant>` (or the source environments) and
+installing again is only a fallback. In a source checkout rebuild the isolated
+MSST environment offline from the preserved uv cache:
 
 ```sh
 make models-env
@@ -246,7 +261,7 @@ stick at 0. If the position is frozen, check the network response headers for
 `/api/projects/{id}/pcm` and `/stem/.../pcm`. The current commit answers ranges;
 older builds ignored them. Headless runs never claim audible verification, and
 the browser result recorded by the final `make e2e` is the only browser claim
-this documentation makes (see [progress.md](progress.md)).
+this documentation makes (see the release notes).
 
 ### `Stems unavailable; playing the mix.`
 
@@ -308,7 +323,7 @@ Chromium is required for the full transport assertions.
 
 ### A test result changed between runs
 
-Times in `docs/acceptance/report.md` are wall-clock measurements and vary with
+Times in the acceptance runs are wall-clock measurements and vary with
 load; musical values (BPM, key, bars, chords) are stable. No document quotes a
 result that was not produced by the committed command; consult the final gate
-and acceptance entries in [progress.md](progress.md).
+and acceptance entries in the release notes.

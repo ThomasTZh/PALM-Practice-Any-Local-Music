@@ -49,7 +49,7 @@ def test_job_reports_progress_and_result() -> None:
     assert len(seen) == 4
 
 
-def test_job_failure_is_captured() -> None:
+def test_job_failure_is_captured_and_traceback_is_logged(caplog: pytest.LogCaptureFixture) -> None:
     manager = JobManager(poll_seconds=0.01)
 
     def runner(ctx: JobContext, params: dict) -> None:
@@ -60,8 +60,18 @@ def test_job_failure_is_captured() -> None:
     job = manager.submit("boom")
     assert wait_terminal(manager, job.id) == "failed"
     done = manager.get(job.id)
-    assert done.error is not None and "decoder exploded" in done.error
     assert done.state == "failed"
+    assert done.error == "RuntimeError: decoder exploded"
+    assert "Traceback" not in done.error
+    logged = [
+        record
+        for record in caplog.records
+        if record.name == "basseparate.jobs" and record.exc_info is not None
+    ]
+    assert logged, "the failed job did not log a traceback"
+    assert job.id in logged[0].message
+    assert "boom" in logged[0].message
+    assert "decoder exploded" in caplog.text
 
 
 def test_cancel_stops_a_cooperative_job_within_two_seconds() -> None:

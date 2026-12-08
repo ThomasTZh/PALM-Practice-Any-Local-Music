@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import threading
 import time
 import uuid
@@ -21,6 +22,8 @@ from typing import Any, Literal
 
 from basseparate.events import SSEEvent, encode_sse, heartbeat
 from basseparate.projects import utc_now
+
+logger = logging.getLogger(__name__)
 
 JobState = Literal["queued", "running", "succeeded", "failed", "cancelled"]
 TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled"})
@@ -197,6 +200,7 @@ class JobManager:
         except JobCancelled:
             self._update(job_id, state="cancelled", message="cancelled")
         except Exception as error:  # noqa: BLE001 - job boundary must capture everything
+            logger.exception("job %s (%s) failed", job_id, kind)
             self._update(
                 job_id,
                 state="failed",

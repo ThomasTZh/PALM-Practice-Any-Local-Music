@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
 import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import ValidationError
@@ -21,7 +23,7 @@ from basseparate.api.models import (
 from basseparate.api.uploads import parse_multipart_upload
 from basseparate.config import DataPaths, Settings
 from basseparate.jobs import Job, JobContext, JobManager
-from basseparate.media import import_media
+from basseparate.media import MediaError, MediaInternalError, import_media
 from basseparate.projects import (
     Project,
     ProjectStore,
@@ -30,7 +32,20 @@ from basseparate.projects import (
     project_response,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["library"])
+
+
+def decode_upload_text(value: str | None) -> str | None:
+    """Recover UTF-8 or percent-encoded multipart names from Latin-1 headers."""
+    if value is None:
+        return None
+    decoded = unquote(value)
+    try:
+        return decoded.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return decoded
+
 
 ProgressCallback = Callable[[float, str], None]
 CancelCallback = Callable[[], bool]
@@ -60,7 +75,39 @@ def import_source(
     progress: ProgressCallback | None = None,
     is_cancelled: CancelCallback | None = None,
 ) -> Project:
-    """One import path shared by the synchronous route and the background job."""
+    """Import one source, preserving actionable media errors and logging the rest."""
+    try:
+        return _import_source(
+            settings=settings,
+            paths=paths,
+            store=store,
+            source=source,
+            name=name,
+            sample_rate=sample_rate,
+            progress=progress,
+            is_cancelled=is_cancelled,
+        )
+    except MediaError:
+        raise
+    except Exception as error:  # noqa: BLE001 - unexpected import boundary
+        logger.exception("unexpected import failure for %s", source)
+        raise MediaInternalError(
+            "Import failed unexpectedly. Try again; if it keeps failing, open Setup "
+            "and check the application logs."
+        ) from error
+
+
+def _import_source(
+    *,
+    settings: Settings,
+    paths: DataPaths,
+    store: ProjectStore,
+    source: Path,
+    name: str | None = None,
+    sample_rate: int | None = None,
+    progress: ProgressCallback | None = None,
+    is_cancelled: CancelCallback | None = None,
+) -> Project:
     asset = import_media(
         source,
         assets_root=paths.assets,
@@ -145,7 +192,9 @@ async def _import_upload(
                 status_code=400, detail="multipart upload must include a 'file' part"
             )
         uploaded = form.files.get("file") or next(iter(form.files.values()))
-        display_name = name or form.fields.get("name") or Path(uploaded.filename).stem
+        display_name = decode_upload_text(
+            name or form.fields.get("name") or Path(uploaded.filename).stem
+        )
         effective_rate = validate_sample_rate_value(sample_rate)
         if effective_rate is None:
             effective_rate = parse_sample_rate_text(form.fields.get("sample_rate"))
