@@ -511,12 +511,7 @@ jobs:
           if [ "${{ matrix.model }}" = "htdemucs_ft" ]; then
             # Verify --doctor and /api/doctor report ok on a healthy packaged macOS install (M1).
             "$app/Contents/MacOS/palm" --doctor --data-dir "$data_dir"
-            DOCTOR_JSON=$(curl -fsS "${url%/}/api/doctor") python - <<'PY'
-            import json, os
-            doc = json.loads(os.environ["DOCTOR_JSON"])
-            assert doc["status"] == "ok" and doc["ok"] is True, doc
-            print("packaged macOS /api/doctor ok")
-            PY
+            DOCTOR_JSON=$(curl -fsS "${url%/}/api/doctor") python -c 'import json, os; doc = json.loads(os.environ["DOCTOR_JSON"]); assert doc["status"] == "ok" and doc["ok"] is True, doc; print("packaged macOS /api/doctor ok")'
 
             # Relocate read-only PALM.app after setup and verify dangling venv symlinks auto-heal (H1).
             "$app/Contents/MacOS/palm" --stop --data-dir "$data_dir"
@@ -525,17 +520,13 @@ jobs:
             mv "$app" "$moved_dir/PALM.app"
             moved_app="$moved_dir/PALM.app"
             chmod a-w "$moved_app"
+            test ! -e "$data_dir/environments/cpu/bin/python"
             "$moved_app/Contents/MacOS/palm" --console --no-browser --no-terminal --port 0 --data-dir "$data_dir" >/tmp/palm-moved.out 2>&1 &
             for _ in $(seq 1 120); do [ -f "$data_dir/run/server.json" ] && break; sleep 0.5; done
             test -f "$data_dir/run/server.json"
             moved_url=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["url"])' "$data_dir/run/server.json")
-            SETUP_JSON=$(curl -fsS "${moved_url%/}/api/setup/status") python - <<'PY'
-            import json, os
-            setup = json.loads(os.environ["SETUP_JSON"])
-            assert setup["readiness"]["environment_ready"] is True, setup["environments"]
-            assert setup["environments"]["cpu"]["complete"] is True, setup["environments"]
-            print("relocated PALM.app venv auto-repair ok")
-            PY
+            SETUP_JSON=$(curl -fsS "${moved_url%/}/api/setup/status") python -c 'import json, os; setup = json.loads(os.environ["SETUP_JSON"]); assert setup["readiness"]["environment_ready"] is True, setup["environments"]; assert setup["environments"]["cpu"]["complete"] is True, setup["environments"]; print("relocated PALM.app venv auto-repair ok")'
+            "$data_dir/environments/cpu/bin/python" -c 'import torch, demucs, msst, psutil; print("relocated venv imports ok")'
             "$moved_app/Contents/MacOS/palm" --doctor --data-dir "$data_dir"
           fi
 
