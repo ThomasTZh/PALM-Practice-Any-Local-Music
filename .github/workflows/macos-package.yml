@@ -68,7 +68,13 @@ jobs:
 
           unzip -q "$zip" -d "$unzip_root"
           ditto -x -k "$zip" "$ditto_root"
-          hdiutil attach -nobrowse -readonly -mountpoint "$dmg_mnt" "$dmg" >/dev/null
+          for attempt in 1 2 3 4 5; do
+            if hdiutil attach -nobrowse -readonly -mountpoint "$dmg_mnt" "$dmg" >/dev/null; then
+              break
+            fi
+            [ "$attempt" -eq 5 ] && exit 1
+            sleep "$attempt"
+          done
 
           app="$unzip_root/PALM.app"
           app_root="$app/Contents/Resources/app"
@@ -118,7 +124,9 @@ jobs:
           "$PALM_APP_ROOT/python/bin/python3.11" - <<'PY'
           import _tkinter
           import tkinter
+          from pathlib import Path
           from tkinter import ttk
+          from types import SimpleNamespace
 
           from basseparate import control
 
@@ -127,78 +135,12 @@ jobs:
           assert patchlevel, "Tcl patchlevel was empty"
           print(f"bundled Tcl/Tk ok: patchlevel={patchlevel} _tkinter={_tkinter.__file__}")
 
-          try:
-              root = tkinter.Tk()
-              root.withdraw()
-              root.update_idletasks()
-              root.destroy()
-              print("bundled Tk() window creation succeeded")
-          except tkinter.TclError as exc:
-              message = str(exc).lower()
-              if any(token in message for token in ("init.tcl", "tk.tcl", "can't find a usable")):
-                  raise
-              print(f"bundled Tk() skipped in headless session: {exc}")
-
-          class FakeRoot:
-              def __init__(self) -> None:
-                  self.commands: dict[str, object] = {}
-                  self.destroyed = False
-                  self.after_callbacks: list[object] = []
-
-              def title(self, *_args) -> None:
-                  pass
-
-              def resizable(self, *_args) -> None:
-                  pass
-
-              def protocol(self, *_args) -> None:
-                  pass
-
-              def createcommand(self, name: str, callback: object) -> None:
-                  self.commands[name] = callback
-
-              def after(self, _delay: int, callback: object) -> str:
-                  self.after_callbacks.append(callback)
-                  return "after-1"
-
-              def destroy(self) -> None:
-                  self.destroyed = True
-
-          class FakeWidget:
-              def __init__(self, *_args, **_kwargs) -> None:
-                  pass
-
-              def pack(self, *_args, **_kwargs) -> None:
-                  pass
-
-              def grid(self, *_args, **_kwargs) -> None:
-                  pass
-
-              def configure(self, *_args, **_kwargs) -> None:
-                  pass
-
-              def columnconfigure(self, *_args, **_kwargs) -> None:
-                  pass
-
-          class FakeTkModule:
-              class StringVar:
-                  def __init__(self, value: str = "") -> None:
-                      self._value = value
-
-                  def set(self, value: str) -> None:
-                      self._value = value
-
-                  def get(self) -> str:
-                      return self._value
-
-          class FakeTtkModule:
-              Frame = FakeWidget
-              Label = FakeWidget
-              Button = FakeWidget
-
           class FakeController:
               def __init__(self) -> None:
                   self.stopped = 0
+                  self.paths = SimpleNamespace(
+                      runtime=SimpleNamespace(data_root=Path("/tmp/palm-tk-check"))
+                  )
 
               def start(self) -> str:
                   return "http://127.0.0.1:8765"
@@ -209,8 +151,7 @@ jobs:
               def open_browser(self) -> bool:
                   return True
 
-              def open_logs(self):
-                  from pathlib import Path
+              def open_logs(self) -> Path:
                   return Path("/tmp")
 
               def status(self) -> str:
@@ -219,20 +160,113 @@ jobs:
               def log_tail(self, _lines: int = 40) -> str:
                   return ""
 
-          fake_root = FakeRoot()
-          fake_controller = FakeController()
-          window = control.ControlWindow(
-              fake_root,
-              fake_controller,
-              ttk=FakeTtkModule,
-              tk=FakeTkModule,
-          )
-          assert "tk::mac::Quit" in fake_root.commands, "tk::mac::Quit not registered on macOS"
-          fake_root.commands["tk::mac::Quit"]()
-          window.quit()
-          assert fake_controller.stopped == 1, f"expected idempotent stop=1, got {fake_controller.stopped}"
-          assert fake_root.destroyed
-          print("bundled ControlWindow tk::mac::Quit contract ok")
+          try:
+              real_root = tkinter.Tk()
+              real_root.withdraw()
+              fake_controller = FakeController()
+              window = control.ControlWindow(
+                  real_root,
+                  fake_controller,
+                  ttk=ttk,
+                  tk=tkinter,
+              )
+              real_root.update_idletasks()
+              real_root.tk.call("tk::mac::Quit")
+              window.quit()
+              assert fake_controller.stopped == 1, f"expected idempotent stop=1, got {fake_controller.stopped}"
+              print("bundled real Tk() ControlWindow and tk::mac::Quit contract ok")
+          except tkinter.TclError as exc:
+              message = str(exc).lower()
+              if any(token in message for token in ("init.tcl", "tk.tcl", "can't find a usable")):
+                  raise
+              print(f"bundled Tk() skipped in headless session: {exc}")
+
+              class FakeRoot:
+                  def __init__(self) -> None:
+                      self.commands: dict[str, object] = {}
+                      self.destroyed = False
+
+                  def title(self, *_args) -> None:
+                      pass
+
+                  def minsize(self, *_args) -> None:
+                      pass
+
+                  def protocol(self, *_args) -> None:
+                      pass
+
+                  def columnconfigure(self, *_args, **_kwargs) -> None:
+                      pass
+
+                  def rowconfigure(self, *_args, **_kwargs) -> None:
+                      pass
+
+                  def createcommand(self, name: str, callback: object) -> None:
+                      self.commands[name] = callback
+
+                  def after(self, _delay: int, _callback: object) -> str:
+                      return "after-1"
+
+                  def destroy(self) -> None:
+                      self.destroyed = True
+
+              class FakeWidget:
+                  def __init__(self, *_args, **_kwargs) -> None:
+                      pass
+
+                  def pack(self, *_args, **_kwargs) -> None:
+                      pass
+
+                  def grid(self, *_args, **_kwargs) -> None:
+                      pass
+
+                  def configure(self, *_args, **_kwargs) -> None:
+                      pass
+
+                  def columnconfigure(self, *_args, **_kwargs) -> None:
+                      pass
+
+                  def rowconfigure(self, *_args, **_kwargs) -> None:
+                      pass
+
+                  def delete(self, *_args) -> None:
+                      pass
+
+                  def insert(self, *_args) -> None:
+                      pass
+
+              class FakeTkModule:
+                  Text = FakeWidget
+
+                  class StringVar:
+                      def __init__(self, _root=None, value: str = "") -> None:
+                          self._value = value
+
+                      def set(self, value: str) -> None:
+                          self._value = value
+
+                      def get(self) -> str:
+                          return self._value
+
+              class FakeTtkModule:
+                  Frame = FakeWidget
+                  Label = FakeWidget
+                  Button = FakeWidget
+
+              fake_root = FakeRoot()
+              fake_controller = FakeController()
+              window = control.ControlWindow(
+                  fake_root,
+                  fake_controller,
+                  ttk=FakeTtkModule,
+                  tk=FakeTkModule,
+              )
+              assert "tk::mac::Quit" in fake_root.commands, "tk::mac::Quit not registered on macOS"
+              fake_root.commands["tk::mac::Quit"]()
+              window.quit()
+              assert fake_controller.stopped == 1, f"expected idempotent stop=1, got {fake_controller.stopped}"
+              assert fake_root.destroyed
+              print("bundled fallback ControlWindow tk::mac::Quit contract ok")
           PY
       - name: Native bundled Sonic analysis
         shell: bash
@@ -331,7 +365,13 @@ jobs:
           test "$terminals_after" -le "$terminals_before"
 
           # Launch directly from read-only mounted DMG (models App Translocation read-only contract).
-          hdiutil attach -nobrowse -readonly -mountpoint "$dmg_mnt" "$dmg" >/dev/null
+          for attempt in 1 2 3 4 5; do
+            if hdiutil attach -nobrowse -readonly -mountpoint "$dmg_mnt" "$dmg" >/dev/null; then
+              break
+            fi
+            [ "$attempt" -eq 5 ] && exit 1
+            sleep "$attempt"
+          done
           open -n "$dmg_mnt/PALM.app" --args --console --no-browser --no-terminal --port 0 --data-dir "$dmg_data"
           for _ in $(seq 1 120); do [ -f "$dmg_data/run/server.json" ] && break; sleep 0.5; done
           test -f "$dmg_data/run/server.json"

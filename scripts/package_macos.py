@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 import urllib.request
 import zipfile
@@ -627,23 +628,31 @@ def build_dmg(bundle: Path, output: Path) -> Path | None:
         root.mkdir()
         shutil.copytree(bundle, root / bundle.name, symlinks=True)
         (root / "Applications").symlink_to("/Applications", target_is_directory=True)
-        result = subprocess.run(
-            [
-                "hdiutil",
-                "create",
-                "-volname",
-                "PALM",
-                "-srcfolder",
-                str(root),
-                "-ov",
-                "-format",
-                "UDZO",
-                str(output),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        result: subprocess.CompletedProcess[str] | None = None
+        for attempt in range(1, 5):
+            result = subprocess.run(
+                [
+                    "hdiutil",
+                    "create",
+                    "-volname",
+                    "PALM",
+                    "-srcfolder",
+                    str(root),
+                    "-ov",
+                    "-format",
+                    "UDZO",
+                    str(output),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if result.returncode == 0:
+                break
+            if "Resource temporarily unavailable" not in result.stderr or attempt == 4:
+                break
+            time.sleep(attempt)
+    assert result is not None
     if result.returncode != 0:
         raise PackageError(f"hdiutil failed: {result.stderr.strip()}")
     return output

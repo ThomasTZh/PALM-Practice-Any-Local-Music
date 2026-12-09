@@ -484,12 +484,22 @@ def test_native_dmg_mounts_with_applications_link(tmp_path: Path) -> None:
     assert dmg is not None and dmg.is_file()
     mount = tmp_path / "mount"
     mount.mkdir()
-    attach = subprocess.run(
-        ["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", str(mount), str(dmg)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    attach: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(1, 6):
+        attach = subprocess.run(
+            ["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", str(mount), str(dmg)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if attach.returncode == 0:
+            break
+        if "Resource temporarily unavailable" not in attach.stderr or attempt == 5:
+            break
+        import time
+
+        time.sleep(attempt)
+    assert attach is not None
     assert attach.returncode == 0, attach.stderr
     try:
         link = mount / "Applications"
