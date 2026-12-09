@@ -63,11 +63,10 @@ commands.
 
 `packaging/macos/PALM.app` is a Finder wrapper. Install by dragging it from the
 DMG onto Applications; `Contents/MacOS/palm` sets the packaged roots and execs
-`bin/palm --window`. Finder opens the graphical control window without
-Terminal. If Tk/display is unavailable the launcher falls back to headless mode
-and prints the log path.
-starts it without a tty, and passes `--status`/`--stop` through. No native
-package is produced by this task.
+`bin/palm --window` without a tty, passing `--status` and `--stop` through.
+Finder opens the graphical control window without Terminal; if Tk or a display
+is unavailable, the launcher falls back to headless mode and prints the log
+path.
 
 ## Launch modes
 

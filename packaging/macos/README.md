@@ -17,9 +17,10 @@ The DMG is a conventional drag-to-Applications disk image: it contains
 `PALM.app` and an `Applications` symlink. Drag the app onto the link, then
 eject the disk image. The ZIP contains the same `PALM.app` with `Contents/MacOS/palm`, `Info.plist`,
 `Contents/Resources/app` (embedded Python, `bin/palm`, `bin/uv`, web UI,
-analysis workers/registry, `cpu-macos`/`msst-macos` definitions, scripts and
-licences), and the hashed runtime requirements. It contains no FFmpeg, Sonic
-Annotator, Vamp plugins, models, inference environments or test/audio sources.
+analysis workers/registry, `cpu-macos`/`msst-macos` definitions, scripts,
+licences, hashed runtime requirements, and the bundled tools under `tools/`
+described below). It contains no model weights, PyTorch inference environments,
+or test/audio sources.
 No signing, notarization, `.pkg` installer or notarization claim is part of
 this build.
 

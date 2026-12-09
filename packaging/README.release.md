@@ -160,9 +160,10 @@ Only if you intend to remove practice data, delete
 ## What is inside
 
 The folder contains the app, the built web page, analysis workers, setup code,
-the launcher, desktop entry/icon, licence notices and a bundled Python runtime.
-It does not contain model weights, inference environments,
-analysis runtimes, ffmpeg, recordings or tests.
+the launcher, desktop entry/icon, licence notices, bundled Python runtime, and
+(when staged for a release build) the bundled media and analysis tools with
+their source archives. It does not contain model weights, PyTorch inference
+environments, recordings, or tests.
 
 Licences: the PALM source is MIT (`licenses/LICENSE`). Third-party components
 and their terms are listed in `licenses/NOTICES.md`; bundled tools and

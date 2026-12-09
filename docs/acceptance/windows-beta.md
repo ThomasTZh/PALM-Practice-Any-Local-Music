@@ -323,7 +323,6 @@ For every failure record:
 4. Windows edition/build, CPU, RAM, browser versions and artifact SHA-256.
 5. Whether SmartScreen, a network retry or any workaround appeared.
 
-Send the evidence to the maintainer through the agreed channel. Keep this
-document Status **NOT RUN** and do not claim Windows support until the owner
-has run it and supplied the evidence. Wine/CI results are build evidence only,
-not Windows laptop acceptance.
+Send failure evidence to the maintainer through the repository issue tracker.
+Owner-laptop acceptance has been exercised for this unsigned CPU-only beta;
+Windows remains a beta channel, and Wine/CI results are build evidence only.
