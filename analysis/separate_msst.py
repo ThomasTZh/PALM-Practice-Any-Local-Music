@@ -80,9 +80,10 @@ def peak_rss_kb() -> int | None:
     if resource is None:
         return None
     try:
-        return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        raw = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     except (OSError, ValueError):  # pragma: no cover - defensive
         return None
+    return raw // 1024 if sys.platform == "darwin" else raw
 
 
 def install_termination_handlers(handler: Any) -> list[tuple[int, Any]]:

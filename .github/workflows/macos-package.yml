@@ -32,8 +32,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install build uv
-        run: python -m pip install uv==0.12.0
+      - name: Install icon rendering tool (librsvg)
+        run: brew install librsvg
       - name: Install pinned Python environment
         run: |
           python -m pip install uv==0.12.0
@@ -44,14 +44,203 @@ jobs:
         run: python scripts/package_macos.py --check
       - name: Verify checksums
         run: cd dist && shasum -a 256 -c SHA256SUMS
-      - name: Native package and DMG tests
-        run: .venv/bin/python -m pytest -q tests/integration/test_package_macos
+      - name: Native package, launcher, control, and RSS tests
+        run: |
+          .venv/bin/python -m pytest -q \
+            tests/integration/test_package_macos \
+            tests/unit/test_control \
+            tests/unit/test_launcher \
+            tests/unit/test_analysis_models/test_msst_worker_portability.py
+      - name: Verify arm64 Mach-O slices, icon, plist, symlinks, and codesign
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip=$(ls dist/PALM-*-macos-arm64.zip | head -1)
+          dmg=$(ls dist/PALM-*-macos-arm64.dmg | head -1)
+          unzip_root=$(mktemp -d)
+          ditto_root=$(mktemp -d)
+          dmg_mnt=$(mktemp -d)
+          cleanup() {
+            hdiutil detach "$dmg_mnt" -quiet || true
+            rm -rf "$unzip_root" "$ditto_root" "$dmg_mnt"
+          }
+          trap cleanup EXIT
+
+          unzip -q "$zip" -d "$unzip_root"
+          ditto -x -k "$zip" "$ditto_root"
+          hdiutil attach -nobrowse -readonly -mountpoint "$dmg_mnt" "$dmg" >/dev/null
+
+          app="$unzip_root/PALM.app"
+          app_root="$app/Contents/Resources/app"
+
+          launcher_info=$(file "$app/Contents/MacOS/palm")
+          echo "launcher: $launcher_info"
+          echo "$launcher_info" | grep -q "Mach-O 64-bit executable arm64"
+          if echo "$launcher_info" | grep -qi "shell script"; then
+            echo "ERROR: PALM launcher is still a shell script" >&2
+            exit 1
+          fi
+
+          for bin in \
+            "$app_root/tools/ffmpeg/ffmpeg" \
+            "$app_root/tools/ffmpeg/ffprobe" \
+            "$app_root/tools/sonic-annotator/sonic-annotator" \
+            "$app_root/tools/vamp-plugins/qm-vamp-plugins.dylib" \
+            "$app_root/tools/vamp-plugins/nnls-chroma.dylib" \
+            "$app_root/python/bin/python3.11" \
+            "$app_root/bin/uv"; do
+            info=$(file "$bin")
+            echo "$info"
+            echo "$info" | grep -q "arm64"
+          done
+
+          test -s "$app/Contents/Resources/PALM.icns"
+          plutil -lint "$app/Contents/Info.plist"
+          test -L "$app_root/python/bin/python3"
+
+          codesign --verify --deep --strict --verbose=2 "$unzip_root/PALM.app"
+          codesign --verify --deep --strict --verbose=2 "$ditto_root/PALM.app"
+          codesign --verify --deep --strict --verbose=2 "$dmg_mnt/PALM.app"
+      - name: Verify bundled Python tkinter and ControlWindow
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip=$(ls dist/PALM-*-macos-arm64.zip | head -1)
+          root=$(mktemp -d)
+          trap 'rm -rf "$root"' EXIT
+          unzip -q "$zip" -d "$root"
+          app="$root/PALM.app"
+          export PALM_MODE=packaged
+          export PALM_APP_ROOT="$app/Contents/Resources/app"
+          export PALM_DATA_DIR="$root/data"
+          export PYTHONPATH="$PALM_APP_ROOT/src"
+          unset TCL_LIBRARY TK_LIBRARY
+          "$PALM_APP_ROOT/python/bin/python3.11" - <<'PY'
+          import _tkinter
+          import tkinter
+          from tkinter import ttk
+
+          from basseparate import control
+
+          tcl = tkinter.Tcl()
+          patchlevel = tcl.eval("info patchlevel")
+          assert patchlevel, "Tcl patchlevel was empty"
+          print(f"bundled Tcl/Tk ok: patchlevel={patchlevel} _tkinter={_tkinter.__file__}")
+
+          try:
+              root = tkinter.Tk()
+              root.withdraw()
+              root.update_idletasks()
+              root.destroy()
+              print("bundled Tk() window creation succeeded")
+          except tkinter.TclError as exc:
+              message = str(exc).lower()
+              if any(token in message for token in ("init.tcl", "tk.tcl", "can't find a usable")):
+                  raise
+              print(f"bundled Tk() skipped in headless session: {exc}")
+
+          class FakeRoot:
+              def __init__(self) -> None:
+                  self.commands: dict[str, object] = {}
+                  self.destroyed = False
+                  self.after_callbacks: list[object] = []
+
+              def title(self, *_args) -> None:
+                  pass
+
+              def resizable(self, *_args) -> None:
+                  pass
+
+              def protocol(self, *_args) -> None:
+                  pass
+
+              def createcommand(self, name: str, callback: object) -> None:
+                  self.commands[name] = callback
+
+              def after(self, _delay: int, callback: object) -> str:
+                  self.after_callbacks.append(callback)
+                  return "after-1"
+
+              def destroy(self) -> None:
+                  self.destroyed = True
+
+          class FakeWidget:
+              def __init__(self, *_args, **_kwargs) -> None:
+                  pass
+
+              def pack(self, *_args, **_kwargs) -> None:
+                  pass
+
+              def grid(self, *_args, **_kwargs) -> None:
+                  pass
+
+              def configure(self, *_args, **_kwargs) -> None:
+                  pass
+
+              def columnconfigure(self, *_args, **_kwargs) -> None:
+                  pass
+
+          class FakeTkModule:
+              class StringVar:
+                  def __init__(self, value: str = "") -> None:
+                      self._value = value
+
+                  def set(self, value: str) -> None:
+                      self._value = value
+
+                  def get(self) -> str:
+                      return self._value
+
+          class FakeTtkModule:
+              Frame = FakeWidget
+              Label = FakeWidget
+              Button = FakeWidget
+
+          class FakeController:
+              def __init__(self) -> None:
+                  self.stopped = 0
+
+              def start(self) -> str:
+                  return "http://127.0.0.1:8765"
+
+              def stop(self) -> None:
+                  self.stopped += 1
+
+              def open_browser(self) -> bool:
+                  return True
+
+              def open_logs(self):
+                  from pathlib import Path
+                  return Path("/tmp")
+
+              def status(self) -> str:
+                  return "running"
+
+              def log_tail(self, _lines: int = 40) -> str:
+                  return ""
+
+          fake_root = FakeRoot()
+          fake_controller = FakeController()
+          window = control.ControlWindow(
+              fake_root,
+              fake_controller,
+              ttk=FakeTtkModule,
+              tk=FakeTkModule,
+          )
+          assert "tk::mac::Quit" in fake_root.commands, "tk::mac::Quit not registered on macOS"
+          fake_root.commands["tk::mac::Quit"]()
+          window.quit()
+          assert fake_controller.stopped == 1, f"expected idempotent stop=1, got {fake_controller.stopped}"
+          assert fake_root.destroyed
+          print("bundled ControlWindow tk::mac::Quit contract ok")
+          PY
       - name: Native bundled Sonic analysis
         shell: bash
         run: |
           set -euo pipefail
           zip=$(ls dist/PALM-*-macos-arm64.zip | head -1)
           root=$(mktemp -d)
+          trap 'rm -rf "$root"' EXIT
           unzip -q "$zip" -d "$root"
           app="$root/PALM.app"
           export PALM_MODE=packaged
@@ -62,34 +251,96 @@ jobs:
           export SONIC_CACHE="$root/cache"
           "$PALM_APP_ROOT/python/bin/python3.11" - <<'PY'
           import os
-          import sys
           from pathlib import Path
           from basseparate.analysis_backend import default_backend
           from basseparate.features import analyze_file
-          result = analyze_file(Path(os.environ["SONIC_FIXTURE"]), cache_dir=Path(os.environ["SONIC_CACHE"]), backend=default_backend())
+
+          result = analyze_file(
+              Path(os.environ["SONIC_FIXTURE"]),
+              cache_dir=Path(os.environ["SONIC_CACHE"]),
+              backend=default_backend(),
+          )
           assert result.bpm > 0 and result.key.label and len(result.chords) >= 2
           print("bundled Sonic analysis ok", result.bpm, result.key.label, len(result.chords), len(result.grid.beats))
           PY
-      - name: Native app smoke
+      - name: LaunchServices, space-in-path, -psn_*, and read-only DMG smoke
         shell: bash
         run: |
           set -euo pipefail
           zip=$(ls dist/PALM-*-macos-arm64.zip | head -1)
-          root=$(mktemp -d)
-          unzip -q "$zip" -d "$root"
-          app="$root/PALM.app"
-          "$app/Contents/MacOS/palm" --help
-          data=$(mktemp -d)
-          "$app/Contents/MacOS/palm" --no-browser --no-terminal --port 0 --data-dir "$data" >/tmp/palm-macos.out 2>&1 &
-          pid=$!
-          for _ in $(seq 1 120); do [ -f "$data/run/server.json" ] && break; sleep 0.5; done
-          test -f "$data/run/server.json"
-          url=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["url"])' "$data/run/server.json")
-          curl -fsS "${url%/}/api/health"
-          "$app/Contents/MacOS/palm" --status --data-dir "$data"
-          "$app/Contents/MacOS/palm" --stop --data-dir "$data"
-          wait "$pid" || true
-          test ! -f "$data/run/server.json"
+          dmg=$(ls dist/PALM-*-macos-arm64.dmg | head -1)
+          spaced_root=$(mktemp -d)/"PALM Test Dir"
+          dmg_mnt=$(mktemp -d)
+          dmg_data=$(mktemp -d)
+          default_data="$HOME/Library/Application Support/palm"
+          mkdir -p "$spaced_root"
+          rm -rf "$default_data"
+          cleanup() {
+            if [ -x "$spaced_root/PALM.app/Contents/MacOS/palm" ]; then
+              "$spaced_root/PALM.app/Contents/MacOS/palm" --stop --data-dir "$default_data" >/dev/null 2>&1 || true
+            fi
+            if [ -x "$dmg_mnt/PALM.app/Contents/MacOS/palm" ]; then
+              "$dmg_mnt/PALM.app/Contents/MacOS/palm" --stop --data-dir "$dmg_data" >/dev/null 2>&1 || true
+            fi
+            hdiutil detach "$dmg_mnt" -quiet || true
+            rm -rf "$(dirname "$spaced_root")" "$dmg_mnt" "$dmg_data" "$default_data"
+          }
+          trap cleanup EXIT
+
+          unzip -q "$zip" -d "$spaced_root"
+          app="$spaced_root/PALM.app"
+
+          # Verify LaunchServices -psn_* argument stripping.
+          "$app/Contents/MacOS/palm" -psn_0_12345 --help >/dev/null
+
+          # Launch from space-containing app path with default space-containing PALM_DATA_DIR.
+          terminals_before=$(pgrep -x Terminal | wc -l | tr -d ' ' || true)
+          env -u PALM_DATA_DIR open -n "$app" --args --console --no-browser --no-terminal --port 0
+          for _ in $(seq 1 120); do [ -f "$default_data/run/server.json" ] && break; sleep 0.5; done
+          test -f "$default_data/run/server.json"
+
+          url=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["url"])' "$default_data/run/server.json")
+          health=$(curl -fsS "${url%/}/api/health")
+          setup=$(curl -fsS "${url%/}/api/setup/status")
+          HEALTH_JSON="$health" SETUP_JSON="$setup" APP_PATH="$app" python - <<'PY'
+          import json
+          import os
+
+          health = json.loads(os.environ["HEALTH_JSON"])
+          assert health["status"] == "ok", health
+          assert health["ui"] is True, health
+          assert health["mode"] == "packaged", health
+
+          setup = json.loads(os.environ["SETUP_JSON"])
+          assert setup["platform"] == "macos", setup
+          assert setup["environment_variants"] == ["cpu"], setup
+          assert setup["checks"]["ffmpeg"]["ok"] is True, setup["checks"]["ffmpeg"]
+          assert setup["checks"]["ffprobe"]["ok"] is True, setup["checks"]["ffprobe"]
+          assert "PALM.app/Contents/Resources/app/tools/ffmpeg" in setup["checks"]["ffmpeg"]["detail"], setup["checks"]["ffmpeg"]
+          assert setup["tools"]["sonic_visualiser"]["installed"] is True, setup["tools"]
+          assert setup["tools"]["vamp_plugin_pack"]["installed"] is True, setup["tools"]
+          print("LaunchServices + space-in-path health & setup ok")
+          PY
+
+          "$app/Contents/MacOS/palm" --status --data-dir "$default_data"
+          "$app/Contents/MacOS/palm" --stop --data-dir "$default_data"
+          for _ in $(seq 1 40); do [ ! -f "$default_data/run/server.json" ] && break; sleep 0.25; done
+          test ! -f "$default_data/run/server.json"
+
+          terminals_after=$(pgrep -x Terminal | wc -l | tr -d ' ' || true)
+          test "$terminals_after" -le "$terminals_before"
+
+          # Launch directly from read-only mounted DMG (models App Translocation read-only contract).
+          hdiutil attach -nobrowse -readonly -mountpoint "$dmg_mnt" "$dmg" >/dev/null
+          open -n "$dmg_mnt/PALM.app" --args --console --no-browser --no-terminal --port 0 --data-dir "$dmg_data"
+          for _ in $(seq 1 120); do [ -f "$dmg_data/run/server.json" ] && break; sleep 0.5; done
+          test -f "$dmg_data/run/server.json"
+          dmg_url=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["url"])' "$dmg_data/run/server.json")
+          curl -fsS "${dmg_url%/}/api/health" | grep -q '"status":"ok"'
+          "$dmg_mnt/PALM.app/Contents/MacOS/palm" --stop --data-dir "$dmg_data"
+          for _ in $(seq 1 40); do [ ! -f "$dmg_data/run/server.json" ] && break; sleep 0.25; done
+          test ! -f "$dmg_data/run/server.json"
+          echo "Read-only DMG LaunchServices smoke ok"
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -99,3 +350,135 @@ jobs:
             dist/PALM-*-macos-arm64.dmg
             dist/SHA256SUMS
           if-no-files-found: error
+
+  macos-pipeline:
+    needs: macos
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        model:
+          - htdemucs_ft
+          - scnet-xl-ihf
+          - bs-roformer-sw
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download built macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: palm-macos-experimental
+          path: dist
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run full packaged pipeline (${{ matrix.model }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip=$(ls dist/PALM-*-macos-arm64.zip | head -1)
+          app_dir="${RUNNER_TEMP}/PALM Pipeline Dir"
+          data_dir="${RUNNER_TEMP}/PALM Data Dir"
+          rm -rf "$app_dir" "$data_dir"
+          mkdir -p "$app_dir" "$data_dir"
+          unzip -q "$zip" -d "$app_dir"
+          app="$app_dir/PALM.app"
+
+          cleanup() {
+            rc=$?
+            if [ $rc -ne 0 ]; then
+              echo "=== launcher.log ==="
+              cat "$data_dir/logs/launcher.log" 2>/dev/null || true
+              echo "=== server.log (tail) ==="
+              tail -n 120 "$data_dir/logs/server.log" 2>/dev/null || true
+            fi
+            "$app/Contents/MacOS/palm" --stop --data-dir "$data_dir" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          "$app/Contents/MacOS/palm" --console --no-browser --no-terminal --port 0 --data-dir "$data_dir" >/tmp/palm-pipeline.out 2>&1 &
+          for _ in $(seq 1 120); do [ -f "$data_dir/run/server.json" ] && break; sleep 0.5; done
+          test -f "$data_dir/run/server.json"
+          url=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["url"])' "$data_dir/run/server.json")
+
+          python scripts/verify_macos_pipeline.py \
+            --base-url "$url" \
+            --data-dir "$data_dir" \
+            --fixture tests/fixtures/audio/progression_120.wav \
+            --model "${{ matrix.model }}"
+
+  macos-e2e:
+    needs: macos
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download built macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: palm-macos-experimental
+          path: dist
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install web dependencies and Playwright WebKit + Chromium
+        run: |
+          corepack enable
+          corepack prepare pnpm@12.15.0 --activate
+          pnpm install --no-frozen-lockfile
+          pnpm --dir web exec playwright install webkit chromium
+      - name: Run Playwright WebKit and Chromium E2E against packaged PALM.app
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip=$(ls dist/PALM-*-macos-arm64.zip | head -1)
+          app_dir="${RUNNER_TEMP}/PALM E2E Dir"
+          data_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/basseparate-e2e-XXXXXX")
+          rm -rf "$app_dir"
+          mkdir -p "$app_dir"
+          unzip -q "$zip" -d "$app_dir"
+          app="$app_dir/PALM.app"
+
+          cleanup() {
+            rc=$?
+            if [ $rc -ne 0 ]; then
+              echo "=== launcher.log ==="
+              cat "$data_dir/logs/launcher.log" 2>/dev/null || true
+              echo "=== server.log (tail) ==="
+              tail -n 120 "$data_dir/logs/server.log" 2>/dev/null || true
+            fi
+            "$app/Contents/MacOS/palm" --stop --data-dir "$data_dir" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          "$app/Contents/MacOS/palm" --console --no-browser --no-terminal --port 0 --data-dir "$data_dir" >/tmp/palm-e2e.out 2>&1 &
+          for _ in $(seq 1 120); do [ -f "$data_dir/run/server.json" ] && break; sleep 0.5; done
+          test -f "$data_dir/run/server.json"
+          url=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["url"])' "$data_dir/run/server.json")
+
+          BASSEPARATE_E2E_PACKAGED=1 \
+          BASSEPARATE_E2E_BASE_URL="$url" \
+          PLAYWRIGHT_USE_BUNDLED_CHROMIUM=1 \
+            pnpm --dir web exec playwright test \
+              --config e2e/playwright.config.ts \
+              packaged-setup.spec.ts \
+              --project=webkit --project=chromium
+
+          BASSEPARATE_E2E_BASE_URL="$url" \
+          PLAYWRIGHT_USE_BUNDLED_CHROMIUM=1 \
+            pnpm --dir web exec playwright test \
+              --config e2e/playwright.config.ts \
+              golden-path.spec.ts layout.spec.ts \
+              --project=webkit --project=chromium
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-playwright-report
+          path: |
+            web/playwright-report
+            web/test-results
+          if-no-files-found: ignore

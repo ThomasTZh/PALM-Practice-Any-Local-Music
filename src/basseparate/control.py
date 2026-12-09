@@ -50,11 +50,14 @@ class ControlWindow:
         self._ttk = ttk
         self._tk = tk
         self._started = False
+        self._quitting = False
         self._log_window: Any | None = None
         self._update_action = update_action
         root.title("PALM — Practice Any Local Music")
         root.minsize(520, 340)
         root.protocol("WM_DELETE_WINDOW", self.quit)
+        if sys.platform == "darwin" and hasattr(root, "createcommand"):
+            root.createcommand("tk::mac::Quit", self.quit)
         self.status = tk.StringVar(root, value="Starting…")
         self.detail = tk.StringVar(root, value="Preparing the local server")
         self._build()
@@ -151,6 +154,9 @@ class ControlWindow:
         self.log.configure(state="disabled")
 
     def quit(self) -> None:
+        if self._quitting:
+            return
+        self._quitting = True
         try:
             self.controller.stop()
         finally:
@@ -210,18 +216,20 @@ def run_control(
         tk, ttk = _load_tk()
         root = root_factory() if root_factory is not None else tk.Tk()
     except (ImportError, OSError) as error:
-        print(
+        message = (
             f"palm: control window unavailable ({error}); using headless/terminal mode. "
-            f"Logs: {paths.server_log}",
-            file=sys.stderr,
+            f"Logs: {paths.server_log}"
         )
+        print(message, file=sys.stderr)
+        _log_control_error(paths, message)
         return None
     except Exception as error:  # tkinter.TclError without a display
-        print(
+        message = (
             f"palm: no graphical display for the control window ({error}); "
-            f"using headless/terminal mode. Logs: {paths.server_log}",
-            file=sys.stderr,
+            f"using headless/terminal mode. Logs: {paths.server_log}"
         )
+        print(message, file=sys.stderr)
+        _log_control_error(paths, message)
         return None
     try:
         controller = (
@@ -243,5 +251,16 @@ def run_control(
         root.mainloop()
         return 0
     except Exception as error:
-        print(f"palm: control window failed: {error}; Logs: {paths.server_log}", file=sys.stderr)
+        message = f"palm: control window failed: {error}; Logs: {paths.server_log}"
+        print(message, file=sys.stderr)
+        _log_control_error(paths, message)
         return None
+
+
+def _log_control_error(paths: LauncherPaths, message: str) -> None:
+    try:
+        paths.ensure()
+        with paths.launcher_log.open("a", encoding="utf-8") as handle:
+            handle.write(f"{message}\n")
+    except OSError:
+        pass

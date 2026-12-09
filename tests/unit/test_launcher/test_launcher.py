@@ -694,3 +694,30 @@ def test_uvicorn_owned_socket_is_not_closed_again() -> None:
     unowned = Socket()
     cli._close_if_owned(unowned, False, "server shutdown")  # type: ignore[arg-type]
     assert unowned.closed is True
+
+
+def test_explicit_window_failure_never_opens_terminal_and_notifies_on_macos(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from basseparate import control
+
+    opened_terminal: list[object] = []
+    alerts: list[Path] = []
+
+    monkeypatch.setattr(control, "run_control", lambda _paths: None)
+    monkeypatch.setattr(
+        launcher, "open_terminal", lambda argv: opened_terminal.append(argv) or True
+    )
+    monkeypatch.setattr(launcher, "_show_macos_window_error", lambda log: alerts.append(log))
+    monkeypatch.setattr(launcher.sys, "platform", "darwin")
+    monkeypatch.setattr(launcher.sys, "stdin", io.StringIO())
+
+    code = main(["--window", "--data-dir", str(tmp_path)])
+    assert code == 1
+    assert opened_terminal == []
+    assert alerts == [tmp_path / "logs" / "launcher.log"]
+    assert (
+        "control window unavailable under --window"
+        in (tmp_path / "logs" / "launcher.log").read_text()
+    )
+    assert "could not open the control window" in capsys.readouterr().err

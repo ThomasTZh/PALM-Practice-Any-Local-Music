@@ -26,23 +26,32 @@ this build.
 
 ## First launch
 
-The app is unsigned. Right-click `PALM.app` and choose **Open**, then confirm
-**Open** in the dialog. If macOS blocks it, remove the quarantine attribute
-from the app bundle you extracted:
+The app is unsigned (ad-hoc signed only) and not notarized. On macOS 15
+(Sequoia) and newer:
+
+1. Open the DMG and drag `PALM.app` onto **Applications** (or `~/Applications`).
+2. Double-click `PALM.app`. When macOS shows the unidentified-developer dialog,
+   click **Done**.
+3. Open **System Settings > Privacy & Security**, scroll to **Security**, click
+   **Open Anyway** next to PALM, authenticate, and click **Open**.
+4. After this one-time approval, `PALM.app` launches normally on double-click.
+
+Troubleshooting appendix (optional terminal alternative only if needed):
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/PALM.app
 open /Applications/PALM.app
 ```
 
-To remove PALM, quit it and move `PALM.app` to the Trash; projects, models and
-tools remain in `~/Library/Application Support/palm` unless you delete that
-data root separately. Do not claim the app is signed or notarized. The wrapper sets
+To remove PALM, quit it (click **Quit** or press `Cmd+Q`) and move `PALM.app`
+to the Trash; projects, models and tools remain in
+`~/Library/Application Support/palm` unless you delete that data root
+separately. Do not claim the app is Developer ID signed or notarized. The
+native Mach-O launcher (`palm_launcher.c`) sets
 `PALM_DATA_DIR="$HOME/Library/Application Support/palm"` unless it is already
-set, so data stays in the native macOS root rather than the XDG
-`~/.local/share/palm` path. Finder starts the app without a tty; the launcher opens the PALM control
-window and browser, with no Terminal.app window. `--status` and `--stop` pass
-through the wrapper for recovery only.
+set, strips LaunchServices `-psn_*` flags, clears host Tcl/Tk overrides, and
+starts the control window with no Terminal.app window. `--status` and `--stop`
+pass through for recovery only.
 
 FFmpeg/FFprobe 9.0.2, Sonic Annotator 1.7 and the required Vamp dylibs are
 bundled under `tools/` with licence/source archives; setup detects them with no

@@ -139,6 +139,19 @@ def test_native_wrapper_sources_and_desktop_entry() -> None:
     mac = (root / "packaging/macos/PALM.app/Contents/MacOS/palm").read_text()
     assert "set -- --window" in mac
     assert 'exec "$APP_ROOT/bin/palm" "$@"' in mac
+    mac_c = (root / "packaging/macos/palm_launcher.c").read_text()
+    for marker in (
+        "_NSGetExecutablePath",
+        "realpath",
+        "Library/Application Support/palm",
+        "-psn_",
+        "CFUserNotificationDisplayAlert",
+        "TCL_LIBRARY",
+        "TK_LIBRARY",
+        "--window",
+        "execv",
+    ):
+        assert marker in mac_c, marker
 
 
 def test_control_window_starts_and_quits_with_shared_controller() -> None:
@@ -266,6 +279,93 @@ def test_control_window_starts_and_quits_with_shared_controller() -> None:
     window.quit()
     assert controller.stopped == 1
     assert root.destroyed
+
+
+def test_control_window_registers_macos_quit_and_is_idempotent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    class Var:
+        def __init__(self, _root: Any, value: str = "") -> None:
+            self.value = value
+
+        def set(self, value: str) -> None:
+            self.value = value
+
+    class Widget:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def grid(self, **_kwargs: Any) -> None:
+            pass
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+    class Root:
+        def __init__(self) -> None:
+            self.destroyed = 0
+            self.commands: dict[str, Any] = {}
+            self.protocols: dict[str, Any] = {}
+
+        def title(self, _value: str) -> None:
+            pass
+
+        def minsize(self, *_args: Any) -> None:
+            pass
+
+        def protocol(self, name: str, callback: Any) -> None:
+            self.protocols[name] = callback
+
+        def createcommand(self, name: str, callback: Any) -> None:
+            self.commands[name] = callback
+
+        def after(self, _delay: int, _callback: Any) -> None:
+            pass
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def destroy(self) -> None:
+            self.destroyed += 1
+
+    class Ttk:
+        Frame = Widget
+        Label = Widget
+        Button = Widget
+
+    class Tk:
+        StringVar = Var
+        Toplevel = Widget
+        Text = Widget
+
+    class Controller:
+        paths = SimpleNamespace(runtime=SimpleNamespace(data_root=Path("/data")))
+
+        def __init__(self) -> None:
+            self.stopped = 0
+
+        def stop(self) -> None:
+            self.stopped += 1
+
+    monkeypatch.setattr(control.sys, "platform", "darwin")
+    root = Root()
+    controller = Controller()
+    window = control.ControlWindow(root, controller, ttk=Ttk, tk=Tk)  # type: ignore[arg-type]
+    assert "tk::mac::Quit" in root.commands
+    assert root.commands["tk::mac::Quit"] == window.quit
+    assert root.protocols["WM_DELETE_WINDOW"] == window.quit
+    root.commands["tk::mac::Quit"]()
+    window.quit()
+    assert controller.stopped == 1
+    assert root.destroyed == 1
 
 
 def test_window_and_console_are_explicit_modes(

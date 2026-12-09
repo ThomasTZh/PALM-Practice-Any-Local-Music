@@ -56,6 +56,22 @@ def test_peak_rss_is_reported_where_resource_exists() -> None:
     assert peak > 0
 
 
+def test_peak_rss_converts_macos_bytes_to_kib(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    worker = load_worker()
+    fake_resource = SimpleNamespace(
+        RUSAGE_SELF=0,
+        getrusage=lambda _who: SimpleNamespace(ru_maxrss=3 * 1024 * 1024 * 1024),
+    )
+    monkeypatch.setattr(worker, "resource", fake_resource)
+    monkeypatch.setattr(worker.sys, "platform", "darwin")
+    assert worker.peak_rss_kb() == 3 * 1024 * 1024
+
+    monkeypatch.setattr(worker.sys, "platform", "linux")
+    assert worker.peak_rss_kb() == 3 * 1024 * 1024 * 1024
+
+
 def test_termination_handlers_are_skipped_when_signals_are_unsupported(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

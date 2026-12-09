@@ -85,6 +85,76 @@ def test_app_wrapper_uses_library_data_root_not_xdg(tmp_path: Path) -> None:
     assert f"PALM_APP_ROOT={app}" in result.stdout
     assert "ARGS=--status" in result.stdout
 
+    # LaunchServices -psn_* flags are stripped so default launch passes --window.
+    psn_result = subprocess.run(
+        [str(wrapper), "-psn_0_12345"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert psn_result.returncode == 0
+    assert "ARGS=--window" in psn_result.stdout
+    assert "-psn_" not in psn_result.stdout
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Mach-O launcher requires macOS clang")
+def test_native_macho_launcher_contract(tmp_path: Path) -> None:
+    module = load_script()
+    bundle = tmp_path / "PALM Café Test" / "PALM.app"
+    exe = bundle / "Contents/MacOS/palm"
+    app = bundle / "Contents/Resources/app"
+    fake = app / "bin/palm"
+    fake.parent.mkdir(parents=True)
+    fake.write_text(
+        "#!/bin/sh\n"
+        "printf 'PALM_MODE=%s\\n' \"${PALM_MODE:-}\"\n"
+        "printf 'PALM_DATA_DIR=%s\\n' \"${PALM_DATA_DIR:-}\"\n"
+        "printf 'PALM_APP_ROOT=%s\\n' \"${PALM_APP_ROOT:-}\"\n"
+        "printf 'TCL_LIBRARY=%s\\n' \"${TCL_LIBRARY:-}\"\n"
+        "printf 'TK_LIBRARY=%s\\n' \"${TK_LIBRARY:-}\"\n"
+        "printf 'ARGS=%s\\n' \"$*\"\n"
+    )
+    fake.chmod(0o755)
+    module.compile_launcher(exe)
+
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"PALM_DATA_DIR", "PALM_APP_ROOT"}
+    }
+    env.update(
+        {
+            "HOME": str(home),
+            "XDG_DATA_HOME": str(tmp_path / "xdg"),
+            "TCL_LIBRARY": "/bad/tcl",
+            "TK_LIBRARY": "/bad/tk",
+            "PALM_NO_GUI_ALERT": "1",
+        }
+    )
+
+    psn = subprocess.run(
+        [str(exe), "-psn_0_98765"], capture_output=True, text=True, check=False, env=env
+    )
+    assert psn.returncode == 0, psn.stderr
+    expected_data = str(home / "Library" / "Application Support" / "palm")
+    assert "PALM_MODE=packaged" in psn.stdout
+    assert f"PALM_DATA_DIR={expected_data}" in psn.stdout
+    assert "xdg" not in psn.stdout
+    assert f"PALM_APP_ROOT={app.resolve()}" in psn.stdout
+    assert "TCL_LIBRARY=\n" in psn.stdout
+    assert "TK_LIBRARY=\n" in psn.stdout
+    assert "ARGS=--window" in psn.stdout
+    assert "-psn_" not in psn.stdout
+
+    status = subprocess.run(
+        [str(exe), "--status"], capture_output=True, text=True, check=False, env=env
+    )
+    assert status.returncode == 0, status.stderr
+    assert "ARGS=--status" in status.stdout
+
 
 def test_check_zip_accepts_required_content(tmp_path: Path) -> None:
     module = load_script()
@@ -92,6 +162,7 @@ def test_check_zip_accepts_required_content(tmp_path: Path) -> None:
     required = [
         "PALM.app/Contents/MacOS/palm",
         "PALM.app/Contents/Info.plist",
+        "PALM.app/Contents/Resources/PALM.icns",
         "PALM.app/Contents/Resources/app/bin/palm",
         "PALM.app/Contents/Resources/app/python/bin/python3.11",
         "PALM.app/Contents/Resources/app/bin/uv",
@@ -109,6 +180,7 @@ def test_check_zip_accepts_required_content(tmp_path: Path) -> None:
         "PALM.app/Contents/Resources/app/tools/ffmpeg/ffprobe",
         "PALM.app/Contents/Resources/app/tools/sonic-annotator/sonic-annotator",
         "PALM.app/Contents/Resources/app/tools/vamp-plugins/qm-vamp-plugins.dylib",
+        "PALM.app/Contents/Resources/app/tools/vamp-plugins/nnls-chroma.dylib",
         "PALM.app/Contents/Resources/app/licenses/bundled-tools/sources/ffmpeg-9.0.2.tar.xz",
         "PALM.app/Contents/Resources/app/RELEASE-NOTES.md",
         "PALM.app/Contents/Resources/app/runtime-requirements.txt",
@@ -144,6 +216,111 @@ def test_zip_writer_records_unix_executable_modes(tmp_path: Path) -> None:
         plain_info = bundle.getinfo("PALM.app/Contents/Resources/app/README.md")
         assert plain_info.create_system == 3
         assert (plain_info.external_attr >> 16) & 0o777 == 0o644
+
+
+def test_zip_writer_preserves_symlinks_and_roundtrips(tmp_path: Path) -> None:
+    import shutil
+    import stat
+
+    module = load_script()
+    stage = tmp_path / "stage"
+    pybin = stage / "PALM.app/Contents/Resources/app/python/bin"
+    pybin.mkdir(parents=True)
+    real = pybin / "python3.11"
+    real.write_bytes(b"binary")
+    real.chmod(0o755)
+    link = pybin / "python3"
+    link.symlink_to("python3.11")
+
+    archive = tmp_path / "PALM-symlink.zip"
+    module.build_zip(stage, archive)
+    with zipfile.ZipFile(archive) as bundle:
+        link_info = bundle.getinfo("PALM.app/Contents/Resources/app/python/bin/python3")
+        assert link_info.create_system == 3
+        assert link_info.compress_type == zipfile.ZIP_STORED
+        assert stat.S_ISLNK(link_info.external_attr >> 16)
+        assert bundle.read(link_info).decode("utf-8") == "python3.11"
+
+    unzip = shutil.which("unzip")
+    if unzip is not None:
+        extracted = tmp_path / "extracted"
+        extracted.mkdir()
+        subprocess.run([unzip, "-q", str(archive), "-d", str(extracted)], check=True)
+        restored = extracted / "PALM.app/Contents/Resources/app/python/bin/python3"
+        assert restored.is_symlink()
+        assert str(restored.readlink()) == "python3.11"
+
+
+def test_info_plist_and_manifest_macos_pins(tmp_path: Path) -> None:
+    import json
+    import plistlib
+
+    module = load_script()
+    source_plist = ROOT / "packaging/macos/PALM.app/Contents/Info.plist"
+    data = plistlib.loads(source_plist.read_bytes())
+    assert data["CFBundleDisplayName"] == "PALM"
+    assert data["CFBundleIconFile"] == "PALM"
+    assert data["LSApplicationCategoryType"] == "public.app-category.music"
+    assert data["LSMinimumSystemVersion"] == "11.0"
+
+    copied = tmp_path / "Info.plist"
+    copied.write_bytes(source_plist.read_bytes())
+    module.sync_info_plist(copied, "0.2.0")
+    assert plistlib.loads(copied.read_bytes())["CFBundleShortVersionString"] == "0.2.0"
+
+    pinned = json.loads((ROOT / "packaging/bundled-tools/manifest-macos.json").read_text())
+    assert pinned["platform"] == "macos-arm64"
+    for key in ("ffmpeg", "ffprobe", "sonic_annotator"):
+        entry = pinned["assets"][key]
+        assert len(entry["sha256"]) == 64
+        assert entry["url"].startswith("https://")
+    for name, entry in pinned["sources"].items():
+        assert len(entry["sha256"]) == 64, name
+        assert "refs/heads/master" not in entry["url"], name
+
+
+def test_sign_bundle_signs_macho_bottom_up_then_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = load_script()
+    bundle = tmp_path / "PALM.app"
+    app = bundle / "Contents/Resources/app"
+    dylib = app / "tools/vamp-plugins/qm-vamp-plugins.dylib"
+    exe = app / "tools/ffmpeg/ffmpeg"
+    script = app / "bin/palm"
+    symlink = app / "tools/vamp-plugins/link.dylib"
+    for path in (dylib, exe, script):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    dylib.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 16)
+    exe.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 16)
+    script.write_text("#!/bin/sh\nexit 0\n")
+    symlink.symlink_to("qm-vamp-plugins.dylib")
+
+    commands: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(module.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        module.shutil, "which", lambda name: "/usr/bin/codesign" if name == "codesign" else None
+    )
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+
+    module.sign_bundle(bundle)
+    signed = [cmd[-1] for cmd in commands if "--sign" in cmd]
+    assert signed == [str(dylib), str(exe), str(bundle)]
+    assert str(script) not in signed
+    assert str(symlink) not in signed
+    assert commands[-1][:5] == [
+        "/usr/bin/codesign",
+        "--verify",
+        "--deep",
+        "--strict",
+        "--verbose=2",
+    ]
+    assert commands[-1][-1] == str(bundle)
 
 
 def test_checksum_file_uses_flat_basenames(tmp_path: Path) -> None:

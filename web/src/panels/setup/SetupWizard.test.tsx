@@ -622,4 +622,88 @@ describe("SetupWizard", () => {
       ),
     );
   });
+
+  it("treats bundled macOS tools as ready and installs only CPU + Demucs in recommended setup", async () => {
+    const base = incompleteSetupStatus();
+    const macStatus: SetupStatus = {
+      ...base,
+      mode: "packaged",
+      platform: "macos",
+      environments: { cpu: base.environments.cpu },
+      mediaTools: {
+        ffmpeg: {
+          installed: true,
+          path: "/Applications/PALM.app/Contents/Resources/app/tools/ffmpeg/ffmpeg",
+          version: "9.0.2",
+          license: "GPL-3.0-or-later",
+        },
+        ffprobe: {
+          installed: true,
+          path: "/Applications/PALM.app/Contents/Resources/app/tools/ffmpeg/ffprobe",
+          version: "9.0.2",
+          license: "GPL-3.0-or-later",
+        },
+      },
+      tools: {
+        sonic_visualiser: {
+          installed: true,
+          name: "Sonic Annotator",
+          path: "/Applications/PALM.app/Contents/Resources/app/tools/sonic-annotator/sonic-annotator",
+          license: "GPL-2.0-or-later",
+        },
+        vamp_plugin_pack: {
+          installed: true,
+          name: "Vamp Plugin Pack",
+          path: "/Applications/PALM.app/Contents/Resources/app/tools/vamp-plugins",
+          license: "AGPL-3.0",
+        },
+      },
+      readiness: {
+        ...base.readiness,
+        tools_ready: true,
+        media_tools_ready: true,
+      },
+    };
+    const client = createFakeSetupClient(macStatus);
+    const installOrder: string[] = [];
+    client.startMediaTools = vi.fn(async () => {
+      installOrder.push("media");
+      return job("queued", 0);
+    });
+    client.startTools = vi.fn(async () => {
+      installOrder.push("tools");
+      return job("queued", 0);
+    });
+    client.startEnvironment = vi.fn(async () => {
+      installOrder.push("environment");
+      return job("queued", 0);
+    });
+    client.startModels = vi.fn(async () => {
+      installOrder.push("models");
+      return job("queued", 0);
+    });
+
+    renderWizard(client);
+    expect(screen.queryByTestId("setup-media-install")).toBeNull();
+    expect(screen.queryByTestId("setup-tools-install")).toBeNull();
+    expect(screen.queryByLabelText("CUDA environment")).toBeNull();
+    expect(screen.getByTestId("setup-tools")).toHaveTextContent(
+      "Bundled analysis tools",
+    );
+    expect(screen.getByTestId("setup-recommended-install")).toBeDisabled();
+
+    fireEvent.click(screen.getByLabelText("CPU environment"));
+    fireEvent.click(screen.getByLabelText("Accept CPU environment licence"));
+    fireEvent.click(screen.getByLabelText("Accept Demucs htdemucs_ft licence"));
+
+    const recommended = screen.getByTestId("setup-recommended-install");
+    expect(recommended).toBeEnabled();
+    fireEvent.click(recommended);
+
+    await waitFor(() =>
+      expect(installOrder).toEqual(["environment", "models"]),
+    );
+    expect(client.startMediaTools).not.toHaveBeenCalled();
+    expect(client.startTools).not.toHaveBeenCalled();
+  });
 });

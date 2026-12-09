@@ -1136,6 +1136,22 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _show_macos_window_error(log_path: Path) -> None:
+    """Show a native macOS modal alert without opening Terminal.app."""
+    if os.environ.get("PALM_NO_GUI_ALERT"):
+        return
+    osascript = shutil.which("osascript")
+    if osascript is None:
+        return
+    safe_path = str(log_path).replace("\\", "\\\\").replace('"', '\\"')
+    script = (
+        'display alert "PALM could not open its control window" '
+        f'message "See {safe_path} for details." as critical'
+    )
+    with contextlib.suppress(OSError):
+        subprocess.run([osascript, "-e", script], check=False, timeout=30)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
@@ -1169,7 +1185,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = run_control(paths)
         if result is not None:
             return result
-        # Tk/display unavailable: fall through to terminal/headless fallback.
+        if args.window:
+            paths.ensure()
+            with (
+                contextlib.suppress(OSError),
+                paths.launcher_log.open("a", encoding="utf-8") as handle,
+            ):
+                handle.write(f"{utc_now()} control window unavailable under --window\n")
+            print(
+                f"palm: could not open the control window; see {paths.launcher_log} for details.",
+                file=sys.stderr,
+            )
+            if sys.platform == "darwin":
+                _show_macos_window_error(paths.launcher_log)
+            return 1
+        # Tk/display unavailable on implicit launch: fall through to terminal/headless fallback.
     if (
         not args.console
         and not args.no_terminal

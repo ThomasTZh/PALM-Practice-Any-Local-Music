@@ -172,13 +172,21 @@ export function SetupWizard({
   }
 
   async function installRecommended(): Promise<void> {
+    const mediaReady =
+      status.mediaTools.ffmpeg?.installed === true &&
+      status.mediaTools.ffprobe?.installed === true;
+    const toolsReady = Object.values(status.tools).every(
+      (tool) => tool.installed,
+    );
+    const cpuReady = status.environments.cpu?.complete === true;
+    const demucsInstalled =
+      status.models.find((model) => model.id === "htdemucs_ft")?.installed ===
+      true;
     if (
-      !mediaConsent ||
-      !toolsConsent ||
-      environmentConsent !== "cpu" ||
-      (!modelConsents.includes("htdemucs_ft") &&
-        status.models.find((model) => model.id === "htdemucs_ft")?.installed !==
-          true)
+      (!mediaReady && !mediaConsent) ||
+      (!toolsReady && !toolsConsent) ||
+      (!cpuReady && environmentConsent !== "cpu") ||
+      (!demucsInstalled && !modelConsents.includes("htdemucs_ft"))
     ) {
       return;
     }
@@ -190,34 +198,43 @@ export function SetupWizard({
     setModelConsents((current) =>
       current.includes("htdemucs_ft") ? current : [...current, "htdemucs_ft"],
     );
-    const steps: Array<{
+    const pending: Array<{
       kind: SetupOperation;
-      label: string;
+      title: string;
       start: () => Promise<SetupJobState>;
-    }> = [
-      {
+    }> = [];
+    if (!mediaReady) {
+      pending.push({
         kind: "media",
-        label: "Recommended 1/4 · Media tools",
+        title: "Media tools",
         start: () => client.startMediaTools(true),
-      },
-      {
+      });
+    }
+    if (!toolsReady) {
+      pending.push({
         kind: "tools",
-        label: "Recommended 2/4 · Analysis tools",
+        title: "Analysis tools",
         start: () => client.startTools(true),
-      },
-      {
+      });
+    }
+    if (!cpuReady) {
+      pending.push({
         kind: "environment",
-        label: "Recommended 3/4 · CPU environment",
+        title: "CPU environment",
         start: () => client.startEnvironment("cpu", true),
-      },
-      {
+      });
+    }
+    if (!demucsInstalled) {
+      pending.push({
         kind: "models",
-        label: "Recommended 4/4 · Demucs model",
+        title: "Demucs model",
         start: () => client.startModels(["htdemucs_ft"], ["htdemucs_ft"]),
-      },
-    ];
-    for (const step of steps) {
-      const ok = await runJob(step.kind, step.label, step.start, () => {
+      });
+    }
+    for (let index = 0; index < pending.length; index += 1) {
+      const step = pending[index];
+      const label = `Recommended ${index + 1}/${pending.length} · ${step.title}`;
+      const ok = await runJob(step.kind, label, step.start, () => {
         void installRecommended();
       });
       if (!ok || !mountedRef.current) return;
@@ -290,6 +307,11 @@ export function SetupWizard({
   const mediaToolsInstalled =
     status.mediaTools.ffmpeg?.installed === true &&
     status.mediaTools.ffprobe?.installed === true;
+  const bundledMediaTools = status.mode === "packaged" && mediaToolsInstalled;
+  const bundledAnalysisTools =
+    Object.keys(status.tools).length > 0 &&
+    (status.platform === "windows" ||
+      (status.mode === "packaged" && toolsInstalled));
   const demucs = status.models.find((model) => model.id === "htdemucs_ft");
   const demucsConsent =
     demucs?.installed === true || modelConsents.includes("htdemucs_ft");
@@ -704,10 +726,11 @@ export function SetupWizard({
         </section>
 
         <section className="setup-section" data-testid="setup-media-tools">
-          <h2>Media tools</h2>
+          <h2>{bundledMediaTools ? "Bundled media tools" : "Media tools"}</h2>
           <p className="setup-note">
-            FFmpeg and FFprobe are downloaded by this setup. They are not a
-            system prerequisite and do not need to be installed beforehand.
+            {bundledMediaTools
+              ? "FFmpeg and FFprobe are bundled with PALM and ready to use. They are not a system prerequisite."
+              : "FFmpeg and FFprobe are downloaded by this setup. They are not a system prerequisite and do not need to be installed beforehand."}
           </p>
           <ul className="setup-tool-list">
             {Object.entries(status.mediaTools).map(([name, tool]) => (
@@ -723,25 +746,29 @@ export function SetupWizard({
               </li>
             ))}
           </ul>
-          <label className="setup-consent">
-            <input
-              type="checkbox"
-              aria-label="Accept media tools licences"
-              checked={mediaConsent}
-              onChange={(event) => setMediaConsent(event.target.checked)}
-            />
-            I accept the FFmpeg/FFprobe GPL-3.0 licences.
-          </label>
-          <button
-            type="button"
-            data-testid="setup-media-install"
-            disabled={busy || mediaToolsInstalled || !mediaConsent}
-            onClick={installMediaTools}
-          >
-            {mediaToolsInstalled
-              ? "Media tools installed"
-              : "Install media tools"}
-          </button>
+          {!bundledMediaTools && (
+            <>
+              <label className="setup-consent">
+                <input
+                  type="checkbox"
+                  aria-label="Accept media tools licences"
+                  checked={mediaConsent}
+                  onChange={(event) => setMediaConsent(event.target.checked)}
+                />
+                I accept the FFmpeg/FFprobe GPL-3.0 licences.
+              </label>
+              <button
+                type="button"
+                data-testid="setup-media-install"
+                disabled={busy || mediaToolsInstalled || !mediaConsent}
+                onClick={installMediaTools}
+              >
+                {mediaToolsInstalled
+                  ? "Media tools installed"
+                  : "Install media tools"}
+              </button>
+            </>
+          )}
           {mediaLicence && (
             <div className="setup-action-links" data-testid="setup-media-links">
               <a
@@ -786,15 +813,14 @@ export function SetupWizard({
 
         <section className="setup-section" data-testid="setup-tools">
           <h2>
-            {status.platform === "windows" &&
-            Object.keys(status.tools).length > 0
+            {bundledAnalysisTools
               ? "Bundled analysis tools"
               : "Optional GPL tools"}
           </h2>
           <p className="setup-note">
             Sonic Annotator and the Vamp plugin pack provide chord, key and
-            tempo analysis. On Windows they are bundled with PALM and need no
-            download or administrator install.
+            tempo analysis. In packaged builds they are bundled with PALM and
+            need no download or administrator install.
           </p>
           <ul className="setup-tool-list">
             {Object.entries(status.tools).map(([name, tool]) => (
@@ -825,10 +851,7 @@ export function SetupWizard({
               </li>
             ))}
           </ul>
-          {!(
-            status.platform === "windows" &&
-            Object.keys(status.tools).length > 0
-          ) && (
+          {!bundledAnalysisTools && (
             <>
               <label className="setup-consent">
                 <input

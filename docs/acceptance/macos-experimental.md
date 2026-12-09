@@ -48,13 +48,17 @@ command is required for this kit.
 
 ## 1. Unsigned launch and control window
 
-1. In Finder, open the downloaded ZIP (or mount the DMG) and drag `PALM.app`
-   to `~/Applications`. Do not use `sudo`.
-2. Double-click `PALM.app`. If Gatekeeper blocks the first launch, right-click
-   the app, choose **Open**, then confirm **Open**. If macOS still blocks it,
-   open System Settings > Privacy & Security and use **Open Anyway**.
+1. In Finder, open the downloaded DMG (or extract the ZIP) and drag `PALM.app`
+   onto **Applications** (or `~/Applications`). Do not use `sudo`.
+2. Double-click `PALM.app`. On macOS 15 (Sequoia) and newer, Gatekeeper shows
+   an unidentified-developer warning without a right-click bypass: click
+   **Done**, open **System Settings > Privacy & Security**, scroll to
+   **Security**, click **Open Anyway** next to PALM, authenticate, and click
+   **Open**.
 3. Do not remove quarantine with a terminal command; record the exact
-   Gatekeeper/Privacy message if the graphical Open flow cannot proceed.
+   Gatekeeper/Privacy dialogs if the graphical approval flow cannot proceed.
+   After this one-time approval, subsequent double-clicks must open `PALM.app`
+   directly.
 
 Expected:
 
@@ -180,8 +184,10 @@ Use **`PALM.app`**, not Terminal.
 
 Click **Quit** in the control window. Expected: the window closes, the server
 stops, and the browser URL no longer responds. The data folder and logs remain.
-Relaunch `PALM.app` and confirm the library reopens with the same data root;
-quit again before the update check.
+Relaunch `PALM.app` and confirm the library reopens with the same data root.
+Next, press **`Cmd+Q`** (or choose **PALM > Quit** from the top menu bar) and
+confirm the control window closes, the server stops, `run/server.json` is
+removed, and the browser URL stops responding.
 
 Save `evidence/08-control/quit.txt` and screenshots.
 
@@ -253,7 +259,8 @@ Mark PASS, FAIL or BLOCKED with the evidence filename:
 - [ ] Safari playback passes play/speed/metronome/loop.
 - [ ] Chrome playback passes play/speed/metronome/loop.
 - [ ] Closing the browser alone leaves the control window/server running.
-- [ ] Control-window Quit stops the server and preserves data.
+- [ ] Control-window Quit and `Cmd+Q` / **PALM > Quit** both stop the server,
+      remove `run/server.json`, and preserve data.
 - [ ] Check for updates opens the release/download page with instructions.
 - [ ] OS-level removal (Trash) removes PALM.app and keeps the data root; no
       custom Uninstall button is expected.

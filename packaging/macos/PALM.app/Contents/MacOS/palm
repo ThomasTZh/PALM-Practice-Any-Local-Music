@@ -1,5 +1,5 @@
 #!/bin/sh
-# PALM.app launcher. The portable tar payload lives in Contents/Resources/app.
+# PALM.app fallback shell launcher (replaced by compiled palm_launcher.c on macOS).
 set -eu
 CONTENTS=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 APP_ROOT=${PALM_APP_ROOT:-"$CONTENTS/Resources/app"}
@@ -16,6 +16,18 @@ if [ -z "${PALM_DATA_DIR:-}" ]; then
 fi
 export PYTHONPATH="$APP_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
+unset TCL_LIBRARY TK_LIBRARY || true
+count=$#
+i=0
+while [ "$i" -lt "$count" ]; do
+    arg=$1
+    shift
+    case "$arg" in
+        -psn_*) ;;
+        *) set -- "$@" "$arg" ;;
+    esac
+    i=$((i + 1))
+done
 if [ "$#" -eq 0 ]; then
     set -- --window
 fi
