@@ -354,7 +354,7 @@ export function SetupWizard({
 
   const progress = job === null ? 0 : Math.round(job.progress * 100);
   const licenceComponents = setupLicenceComponents(status);
-  const bundledComponents = setupBundledComponents();
+  const bundledComponents = setupBundledComponents(status);
   const licenceTextKeys = Array.from(
     new Set(
       licenceComponents.flatMap((component) => component.licenceTextKeys),
@@ -526,11 +526,13 @@ export function SetupWizard({
               ))}
             </ul>
             <div className="setup-caveat" data-testid="setup-ffmpeg-nonfree">
-              <strong>FFmpeg build licence:</strong> GPL-3.0-or-later. Linux x64
-              and macOS arm64 use Martin Riedl 9.0.2; the Linux build is
-              configured with <code>--enable-nonfree</code> and is not legally
-              redistributable. PALM downloads it at setup time and does not
-              bundle or redistribute it. Windows uses gyan.dev 8.1.2 essentials.
+              <strong>FFmpeg build licence:</strong> GPL-3.0-or-later. The Linux
+              x64 Martin Riedl 9.0.2 build is configured with{" "}
+              <code>--enable-nonfree</code> and is not legally redistributable,
+              so PALM downloads it at setup time and does not bundle it in Linux
+              packages. Packaged macOS arm64 (Martin Riedl 9.0.2 GPL) and
+              Windows x64 (gyan.dev 9.0.2 essentials) releases bundle
+              redistributable GPL builds with corresponding source offers.
             </div>
             <details
               className="setup-licence-texts"

@@ -182,13 +182,22 @@ def test_macos_dmg_uses_hdiutil_and_pkgutil(
     def runner(command: list[str]):
         commands.append(command)
         if command[0] == "hdiutil" and command[1] == "attach":
+            if sum(1 for c in commands if c[:2] == ["hdiutil", "attach"]) == 1:
+                return tool_assets.subprocess.CompletedProcess(
+                    command, 1, "", "hdiutil: attach failed - Resource temporarily unavailable"
+                )
             mount = Path(command[command.index("-mountpoint") + 1])
             (mount / "Vamp.pkg").write_bytes(b"pkg")
         elif command[0] == "pkgutil":
             expanded = Path(command[-1])
-            expanded.mkdir(parents=True, exist_ok=True)
+            assert not expanded.exists(), (
+                "pkgutil --expand-full requires a non-existent destination"
+            )
+            expanded.mkdir(parents=True, exist_ok=False)
             (expanded / "qm-vamp-plugins.dylib").write_bytes(b"dylib")
+        return None
 
+    monkeypatch.setattr(tool_assets.time, "sleep", lambda _s: None)
     target = install_vamp_plugin_pack(
         runtime,
         platform="macos",
@@ -196,7 +205,10 @@ def test_macos_dmg_uses_hdiutil_and_pkgutil(
         runner=runner,
     )
     assert (target / "qm-vamp-plugins.dylib").is_file()
-    assert commands[0][0] == "hdiutil"
+    assert commands[0][:2] == ["hdiutil", "attach"]
+    assert "-noverify" in commands[0]
+    assert "-noautoopen" in commands[0]
+    assert sum(1 for c in commands if c[:2] == ["hdiutil", "attach"]) == 2
     assert any(command[0] == "pkgutil" for command in commands)
 
 

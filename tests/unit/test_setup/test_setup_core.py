@@ -192,6 +192,8 @@ def test_environment_uses_uv_project_environment_under_data_root(tmp_path: Path)
     assert result["installed"] is True
     command, env, cwd = calls[0]
     assert command[0] == str(runtime.uv)
+    assert "--frozen" in command
+    assert "--no-install-project" in command
     assert "--offline" not in command
     assert "--index-url" not in command
     assert "UV_INDEX_URL" not in env
@@ -629,3 +631,55 @@ def test_default_run_uv_cancel_terminates_child(
     monkeypatch.setattr(environments.subprocess, "Popen", FakeProcess)
     with pytest.raises(SetupCancelled):
         environments._default_run_uv(["uv", "sync"], {}, tmp_path, cancel=cancel)
+
+
+def test_environment_status_repairs_dangling_symlink_after_relocation(tmp_path: Path) -> None:
+    from basseparate.setup import environments
+
+    runtime = make_runtime(tmp_path)
+    bundled = runtime.app_root / "python" / "bin" / "python3.11"
+    bundled.parent.mkdir(parents=True, exist_ok=True)
+    bundled.write_text("#!/bin/sh\n", encoding="utf-8")
+    bundled.chmod(0o755)
+
+    target = runtime.data_path("environments", "cpu")
+    (target / "bin").mkdir(parents=True)
+    gone = tmp_path / "Volumes" / "PALM" / "python" / "bin" / "python3.11"
+    (target / "bin" / "python").symlink_to(gone)
+    (target / "bin" / "python3").symlink_to(gone)
+    (target / "pyvenv.cfg").write_text(
+        f"home = {gone.parent}\nversion_info = 3.11.15\n", encoding="utf-8"
+    )
+    site_packages = target / "lib" / "python3.11" / "site-packages"
+    for mod in ("demucs", "msst", "psutil"):
+        (site_packages / mod).mkdir(parents=True)
+        (site_packages / mod / "__init__.py").write_text("", encoding="utf-8")
+
+    status = environments.environment_status("cpu", runtime)
+    assert status["installed"] is True
+    assert status["complete"] is True
+    assert (target / "bin" / "python").resolve() == bundled.resolve()
+    assert f"home = {bundled.parent}" in (target / "pyvenv.cfg").read_text(encoding="utf-8")
+
+
+def test_environment_status_marks_unrepairable_dangling_symlink_incomplete(
+    tmp_path: Path,
+) -> None:
+    from basseparate.setup import environments
+
+    runtime = make_runtime(tmp_path)
+    bundled = runtime.app_root / "python" / "bin" / "python3.11"
+    bundled.parent.mkdir(parents=True, exist_ok=True)
+    bundled.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    target = runtime.data_path("environments", "cpu")
+    (target / "bin").mkdir(parents=True)
+    gone = tmp_path / "old-app" / "python" / "bin" / "python3.10"
+    (target / "bin" / "python").symlink_to(gone)
+    (target / "pyvenv.cfg").write_text(
+        f"home = {gone.parent}\nversion_info = 3.10.14\n", encoding="utf-8"
+    )
+
+    status = environments.environment_status("cpu", runtime)
+    assert status["installed"] is True
+    assert status["complete"] is False

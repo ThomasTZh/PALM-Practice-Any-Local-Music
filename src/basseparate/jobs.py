@@ -11,6 +11,7 @@ under the two-second requirement.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import threading
@@ -172,6 +173,32 @@ class JobManager:
         if event is not None:
             event.set()
         return self._update(job_id, message="cancellation requested")
+
+    def cancel_all(self, *, wait_timeout: float = 5.0) -> int:
+        """Cancel every active job and wait briefly for worker threads to clean up."""
+        with self._lock:
+            active_ids = [
+                job_id for job_id, job in self._jobs.items() if job.state not in TERMINAL_STATES
+            ]
+            events = [
+                self._cancel_events[job_id]
+                for job_id in active_ids
+                if job_id in self._cancel_events
+            ]
+            threads = [self._threads[job_id] for job_id in active_ids if job_id in self._threads]
+        for event in events:
+            event.set()
+        for job_id in active_ids:
+            with contextlib.suppress(JobNotFound):
+                self._update(job_id, message="cancellation requested")
+        deadline = time.monotonic() + max(0.0, wait_timeout)
+        for thread in threads:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if thread.is_alive():
+                thread.join(timeout=remaining)
+        return len(active_ids)
 
     def _update(self, job_id: str, **changes: object) -> Job:
         with self._lock:

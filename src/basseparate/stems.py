@@ -672,6 +672,11 @@ def _read_worker_line(
 
 
 def _separation_analysis(runtime: RuntimePaths, engine: str) -> Path:
+    if runtime.packaged:
+        from basseparate.setup.environments import repair_relocated_venv
+
+        for variant in ("cuda", "cpu", "demucs"):
+            repair_relocated_venv(runtime.environments_root / variant, runtime.bundled_python)
     analysis = runtime.environment_python(engine)
     if analysis.is_file():
         return analysis
@@ -812,6 +817,8 @@ def separate_asset(
         cancel_path=cancel_path,
     )
     environment = dict(os.environ)
+    environment.pop("PYTHONHOME", None)
+    environment.pop("PYTHONEXECUTABLE", None)
     environment.update(
         {
             "HF_HUB_OFFLINE": "1",
@@ -879,6 +886,13 @@ def separate_asset(
         if cancelled:
             with contextlib.suppress(OSError):
                 cancel_path.write_text("cancel\n", encoding="utf-8")
+            # Send SIGTERM in addition to cancel.flag so workers that trap
+            # SIGTERM (such as MSST, which does not poll cancel.flag) exit
+            # cleanly within the 2 s cancellation budget instead of waiting
+            # for CANCEL_GRACE_SECONDS before SIGKILL.
+            if process.poll() is None:
+                with contextlib.suppress(OSError):
+                    process.terminate()
             try:
                 process.wait(timeout=CANCEL_GRACE_SECONDS)
             except subprocess.TimeoutExpired:

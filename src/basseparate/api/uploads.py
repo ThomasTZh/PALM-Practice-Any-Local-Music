@@ -13,6 +13,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO
+from urllib.parse import unquote_to_bytes
 
 from fastapi import Request
 
@@ -53,6 +54,21 @@ def parse_boundary(content_type: str) -> bytes:
             return value.encode("latin-1")
         break
     raise UploadError("multipart boundary is missing")
+
+
+def decode_rfc5987_value(raw: str) -> str:
+    """Decode an RFC 5987 ``charset'lang'value`` header parameter."""
+    charset, sep1, rest = raw.partition("'")
+    if not sep1:
+        return raw
+    _lang, sep2, encoded = rest.partition("'")
+    if not sep2:
+        return raw
+    encoding = charset.strip() or "utf-8"
+    try:
+        return unquote_to_bytes(encoded).decode(encoding, "replace")
+    except LookupError:
+        return unquote_to_bytes(encoded).decode("utf-8", "replace")
 
 
 def header_parameter(header_value: str, parameter: str) -> str | None:
@@ -190,7 +206,12 @@ async def parse_multipart_upload(
             headers = await reader.read_headers()
             disposition = headers.get("content-disposition", "")
             name = header_parameter(disposition, "name")
-            filename = header_parameter(disposition, "filename")
+            filename_star = header_parameter(disposition, "filename*")
+            filename = (
+                decode_rfc5987_value(filename_star)
+                if filename_star is not None
+                else header_parameter(disposition, "filename")
+            )
             if filename is not None:
                 if name is None:
                     raise UploadError("file part has no form field name")

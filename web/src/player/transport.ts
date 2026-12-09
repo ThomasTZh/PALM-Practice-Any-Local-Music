@@ -151,6 +151,7 @@ export interface WorkletNodeLike {
 export interface AudioContextLike {
   currentTime: number;
   sampleRate: number;
+  state?: AudioContextState | "interrupted";
   destination?: unknown;
   audioWorklet?: { addModule(url: string): Promise<void> };
   resume?(): Promise<void>;
@@ -560,6 +561,7 @@ export class PcmTransport {
       );
       const processorOptions: Record<string, unknown> = {
         sampleRate: source.sampleRate,
+        outputSampleRate: context.sampleRate,
         frameCount: source.frameCount,
         sources: specs.map((spec) => ({ channelCount: spec.channelCount })),
         capacityFrames: capacity,
@@ -668,6 +670,9 @@ export class PcmTransport {
       this.fail(new Error("no source loaded"));
       return;
     }
+    // Unlock suspended/interrupted browser AudioContexts synchronously inside
+    // the user gesture before any async boundary or state early-return.
+    this.resumeContext();
     if (this.stateValue === "playing") return;
     this.desiredPlaying = true;
     if (this.stateValue === "buffering") return;
@@ -686,6 +691,23 @@ export class PcmTransport {
     this.node?.port.postMessage({ type: "resume" });
     this.setState("playing");
     void this.fill(this.lookahead());
+  }
+
+  private resumeContext(): void {
+    const context = this.context;
+    if (!context?.resume) return;
+    if (context.state === "running") return;
+    try {
+      const pending = context.resume();
+      if (pending && typeof pending.catch === "function") {
+        void pending.catch(() => {
+          // Keep transport alive so the next explicit Play gesture can unlock
+          // audio if the browser rejected an earlier resume attempt.
+        });
+      }
+    } catch {
+      // Ignore synchronous rejection from a locked AudioContext.
+    }
   }
 
   pause(): void {

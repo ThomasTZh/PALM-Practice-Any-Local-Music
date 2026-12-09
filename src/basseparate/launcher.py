@@ -233,6 +233,7 @@ def inspect_run_state(
             "basseparate.launcher" in launcher_command
             or "basseparate/launcher.py" in launcher_command
             or "/bin/palm" in launcher_command
+            or "/Contents/MacOS/palm" in launcher_command
         )
     )
     return RunStateHealth(
@@ -490,6 +491,31 @@ class InstanceLock:
         self.release()
 
 
+def open_url_in_browser(url: str) -> bool:
+    """Open ``url`` in the default browser.
+
+    On macOS, invoke ``/usr/bin/open`` directly rather than Python 3.11's
+    ``webbrowser`` AppleScript (``osascript``) backend, which can trigger
+    MDM/TCC blocks on macOS Sonoma and Sequoia.
+    """
+    if sys.platform == "darwin":
+        open_bin = "/usr/bin/open" if Path("/usr/bin/open").is_file() else shutil.which("open")
+        if open_bin:
+            try:
+                completed = subprocess.run(
+                    [open_bin, url],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                    timeout=15,
+                )
+                return completed.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                return False
+    return bool(webbrowser.open(url))
+
+
 def launcher_environment(
     runtime: RuntimePaths,
     *,
@@ -497,6 +523,7 @@ def launcher_environment(
 ) -> dict[str, str]:
     """Environment the server child must inherit, including packaged roots."""
     environment = dict(os.environ if base is None else base)
+    environment.pop("PYTHONEXECUTABLE", None)
     environment["PALM_MODE"] = runtime.mode
     environment["PALM_APP_ROOT"] = str(runtime.app_root)
     environment["PALM_DATA_DIR"] = str(runtime.data_root)
@@ -520,7 +547,12 @@ def build_server_command(
     python: Path | None = None,
 ) -> list[str]:
     """The existing CLI server command; no server logic is reimplemented here."""
-    executable = Path(python) if python is not None else Path(sys.executable)
+    if python is not None:
+        executable = Path(python)
+    elif runtime.packaged and runtime.bundled_python.is_file():
+        executable = runtime.bundled_python
+    else:
+        executable = Path(sys.executable)
     return [
         str(executable),
         "-m",
@@ -709,7 +741,7 @@ class Launcher:
         self._should_open_browser = open_browser
         self.startup_timeout = startup_timeout
         self.state_timeout = state_timeout
-        self._browser_open = browser_open if browser_open is not None else webbrowser.open
+        self._browser_open = browser_open if browser_open is not None else open_url_in_browser
         self._popen_factory = popen_factory if popen_factory is not None else subprocess.Popen
         self._sleep = sleep
         self._stream = stream
@@ -961,6 +993,8 @@ class LauncherController:
         self,
         paths: LauncherPaths,
         *,
+        port: int = DEFAULT_PORT,
+        open_browser: bool = True,
         launcher_factory: Callable[..., Launcher] = Launcher,
         health_check: Callable[[str], bool] | None = None,
         browser_open: Callable[[str], bool] | None = None,
@@ -968,9 +1002,11 @@ class LauncherController:
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.paths = paths
-        self._launcher = launcher_factory(paths, open_browser=False)
+        self.port = port
+        self._should_open_browser = open_browser
+        self._launcher = launcher_factory(paths, port=port, open_browser=False)
         self._health_check = health_check or health_url
-        self._browser_open = browser_open or webbrowser.open
+        self._browser_open = browser_open or open_url_in_browser
         self._health_timeout = health_timeout
         self._sleep = sleep
         self._url: str | None = None
@@ -980,6 +1016,10 @@ class LauncherController:
     @property
     def url(self) -> str | None:
         return self._url
+
+    @property
+    def owns_instance(self) -> bool:
+        return bool(getattr(self._launcher, "owns_instance", True))
 
     @property
     def log_path(self) -> Path:
@@ -1007,7 +1047,7 @@ class LauncherController:
                 f"see {self.paths.server_log}"
             )
         self._started = True
-        if not self._browser_opened:
+        if self._should_open_browser and not self._browser_opened:
             try:
                 self._browser_open(self._url)
             except OSError as error:
@@ -1153,6 +1193,8 @@ def _show_macos_window_error(log_path: Path) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    # Clear embedded-launcher bootstrap hint so child virtualenvs never inherit it.
+    os.environ.pop("PYTHONEXECUTABLE", None)
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     args = parser.parse_args(raw_argv)
@@ -1182,7 +1224,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if want_window:
         from basseparate.control import run_control
 
-        result = run_control(paths)
+        result = run_control(paths, port=args.port, open_browser=not args.no_browser)
         if result is not None:
             return result
         if args.window:

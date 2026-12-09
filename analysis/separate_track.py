@@ -136,7 +136,11 @@ def verify_bundle(bundle: Path, manifest: dict[str, Any]) -> dict[str, Any]:
                 f"expected {spec['sha256']} ({spec['size_bytes']} bytes), "
                 f"got {actual} ({size} bytes)"
             )
-    unexpected = sorted(path.name for path in bundle.glob("*.th") if path.name not in expected)
+    unexpected = sorted(
+        path.name
+        for path in bundle.glob("*.th")
+        if path.name not in expected and not path.name.startswith("._")
+    )
     if unexpected:
         problems.append(f"unexpected checkpoint files: {', '.join(unexpected)}")
     config_name = f"{manifest.get('preset', PRESET)}.yaml"

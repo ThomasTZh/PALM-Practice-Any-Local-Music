@@ -171,7 +171,12 @@ describe("SetupWizard", () => {
     expect(screen.queryByLabelText("Accept GPL tool licences")).toBeNull();
     expect(screen.queryByTestId("setup-tools-install")).toBeNull();
     expect(screen.getByText("Vamp Plugin Pack")).toBeInTheDocument();
-    expect(screen.getByText("Sonic Annotator")).toBeInTheDocument();
+    expect(
+      screen.getByTestId("licence-component-tool-sonic"),
+    ).toHaveTextContent("Sonic Annotator");
+    expect(
+      screen.getByTestId("bundled-component-bundled-sonic-annotator"),
+    ).toHaveTextContent("Sonic Annotator");
     expect(screen.getByTestId("setup-media-install")).toBeDisabled();
     expect(screen.getByTestId("setup-recommended-install")).toBeDisabled();
   });

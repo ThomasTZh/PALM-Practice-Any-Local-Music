@@ -119,3 +119,26 @@ def test_unknown_model_id_and_engine_are_rejected(tmp_path: Path) -> None:
     )
     with pytest.raises(worker.MsstError, match="not msst"):
         worker._entry("fake", registry)
+
+
+def test_cpu_window_schedule_and_unity_crossfade() -> None:
+    worker = load_worker()
+    total = 1000
+    window = 400
+    overlap = 100
+    windows = worker.window_schedule(total, window, overlap)
+    assert windows == [(0, 400), (300, 700), (600, 1000)]
+    accum = np.zeros(total, dtype=np.float32)
+    weights = np.zeros(total, dtype=np.float32)
+    signal = np.sin(np.linspace(0.0, 20.0, total, dtype=np.float32))
+    for start, end in windows:
+        w = worker._window_weights(
+            end - start,
+            overlap,
+            fade_in=start > 0,
+            fade_out=end < total,
+        )
+        accum[start:end] += signal[start:end] * w
+        weights[start:end] += w
+    np.testing.assert_allclose(weights, np.ones(total, dtype=np.float32), atol=1e-5)
+    np.testing.assert_allclose(accum / weights, signal, atol=1e-5)

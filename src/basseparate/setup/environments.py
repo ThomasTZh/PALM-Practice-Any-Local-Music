@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import uuid
 from collections.abc import Callable
@@ -114,18 +115,106 @@ def environment_modules(variant: EnvVariant, root: Path) -> dict[str, bool]:
     }
 
 
+def _venv_minor_version(target: Path) -> str | None:
+    """Return the ``X.Y`` minor version recorded by a virtualenv, if detectable."""
+    cfg = target / "pyvenv.cfg"
+    if cfg.is_file():
+        try:
+            for line in cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+                key, sep, value = line.partition("=")
+                if sep and key.strip() == "version_info":
+                    parts = value.strip().split(".")
+                    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                        return f"{parts[0]}.{parts[1]}"
+        except OSError:
+            pass
+    lib = target / "lib"
+    if lib.is_dir():
+        for candidate in sorted(lib.glob("python*.*")):
+            if candidate.is_dir() and (candidate / "site-packages").is_dir():
+                return candidate.name.removeprefix("python")
+    return None
+
+
+def _python_minor_version(python: Path) -> str:
+    """Infer ``X.Y`` for ``bundled_python`` from its filename or current interpreter."""
+    name = python.name
+    if name.startswith("python") and "." in name:
+        suffix = name.removeprefix("python")
+        parts = suffix.split(".")
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            return f"{parts[0]}.{parts[1]}"
+    return f"{sys.version_info.major}.{sys.version_info.minor}"
+
+
+def repair_relocated_venv(target: Path, bundled_python: Path) -> bool:
+    """Repoint dangling POSIX venv symlinks when a portable app bundle moves.
+
+    Running Setup from a mounted DMG or macOS App Translocation path records
+    that temporary path inside ``environments/<variant>/bin/python*`` symlinks
+    and ``pyvenv.cfg``. Once the user drags ``PALM.app`` to ``/Applications``,
+    those symlinks dangle. When the bundled Python minor version matches the
+    existing site-packages, repointing the symlinks and ``pyvenv.cfg`` recovers
+    the environment immediately without re-downloading ~500 MB.
+    """
+    python = venv_python(target)
+    if python.is_file() or not python.is_symlink():
+        return False
+    if not bundled_python.is_file():
+        return False
+    venv_minor = _venv_minor_version(target)
+    bundled_minor = _python_minor_version(bundled_python)
+    if venv_minor is not None and venv_minor != bundled_minor:
+        return False
+    bin_dir = python.parent
+    cfg = target / "pyvenv.cfg"
+    try:
+        for entry in list(bin_dir.iterdir()):
+            if entry.is_symlink() and not entry.exists() and entry.name.startswith("python"):
+                entry.unlink()
+                entry.symlink_to(bundled_python)
+        if cfg.is_file():
+            lines = cfg.read_text(encoding="utf-8", errors="replace").splitlines()
+            updated: list[str] = []
+            replaced = False
+            for line in lines:
+                key, sep, _value = line.partition("=")
+                if sep and key.strip() == "home":
+                    updated.append(f"home = {bundled_python.parent}")
+                    replaced = True
+                else:
+                    updated.append(line)
+            if not replaced:
+                updated.insert(0, f"home = {bundled_python.parent}")
+            cfg.write_text("\n".join(updated) + "\n", encoding="utf-8")
+    except OSError:
+        return False
+    return python.is_file()
+
+
 def environment_status(
     variant: EnvVariant, runtime: RuntimePaths | None = None
 ) -> dict[str, object]:
     active = runtime or runtime_paths()
     spec = environment_spec(variant, active)
     python = venv_python(spec.target)
+    broken_symlink = False
+    if python.is_symlink() and not python.is_file():
+        if active.packaged:
+            repair_relocated_venv(spec.target, spec.python)
+        broken_symlink = python.is_symlink() and not python.is_file()
     installed = python.is_file()
     modules: dict[str, bool] = {}
     complete = False
     if installed:
         modules = environment_modules(variant, spec.target)
         complete = all(modules.values())
+    elif broken_symlink:
+        # Preserve visibility as an incomplete environment so Setup offers
+        # one-click repair instead of silently pretending nothing exists.
+        installed = True
+        modules = dict.fromkeys(ENVIRONMENT_MODULES[variant], False)
+        complete = False
     # The source checkout already has one working inference environment; keep
     # it visible as the CPU variant instead of making development run setup.
     # Its modules are not probed (empty mapping means "not probed") because the
@@ -228,6 +317,8 @@ def create_environment(
             cache_dir=spec.cache_dir,
             index_url=spec.index_url,
         )
+    if active.packaged:
+        repair_relocated_venv(spec.target, spec.python)
     if venv_python(spec.target).is_file() and all(
         environment_modules(variant, spec.target).values()
     ):
@@ -239,11 +330,15 @@ def create_environment(
     parents = active.ensure_data_path(spec.target.parent)
     staging = parents / f".{variant}.staging-{uuid.uuid4().hex}"
     environment = dict(os.environ)
+    environment.pop("PYTHONHOME", None)
+    environment.pop("PYTHONEXECUTABLE", None)
     environment["UV_PROJECT_ENVIRONMENT"] = str(staging)
     environment["UV_CACHE_DIR"] = str(spec.cache_dir)
     environment["UV_PYTHON"] = str(spec.python)
     environment["PALM_ENV_VARIANT"] = variant
-    command = [str(spec.uv), "sync"]
+    # Always pass --frozen and --no-install-project so uv never attempts to
+    # rewrite uv.lock inside a read-only PALM.app / mounted DMG.
+    command = [str(spec.uv), "sync", "--frozen", "--no-install-project"]
     if offline:
         command.append("--offline")
     command.extend(

@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -174,13 +175,32 @@ def _install_vamp_macos(
 ) -> None:
     target.mkdir(parents=True, exist_ok=True)
     mount = Path(tempfile.mkdtemp(prefix="palm-vamp-dmg-"))
-    expanded = Path(tempfile.mkdtemp(prefix="palm-vamp-pkg-"))
+    expanded_parent = Path(tempfile.mkdtemp(prefix="palm-vamp-pkg-"))
+    # Apple's ``pkgutil --expand-full`` requires the destination directory not
+    # to exist beforehand.
+    expanded = expanded_parent / "pkg"
+    attach_cmd = [
+        "hdiutil",
+        "attach",
+        "-nobrowse",
+        "-readonly",
+        "-noverify",
+        "-noautoopen",
+        "-mountpoint",
+        str(mount),
+        str(archive),
+    ]
     try:
-        result = runner(
-            ["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", str(mount), str(archive)]
-        )
-        if result is not None and getattr(result, "returncode", 0) not in (0, None):
-            raise SetupInstallError(f"hdiutil could not mount {asset.url}")
+        result: object = None
+        for attempt in range(1, 7):
+            result = runner(attach_cmd)
+            code = getattr(result, "returncode", 0)
+            if result is None or code in (0, None):
+                break
+            stderr = str(getattr(result, "stderr", "") or "")
+            if "Resource temporarily unavailable" not in stderr or attempt == 6:
+                raise SetupInstallError(f"hdiutil could not mount {asset.url}")
+            time.sleep(min(attempt, 3))
         package = next(iter(mount.rglob("*.pkg")), None)
         if package is not None:
             expanded_result = runner(["pkgutil", "--expand-full", str(package), str(expanded)])
@@ -203,7 +223,7 @@ def _install_vamp_macos(
     finally:
         runner(["hdiutil", "detach", str(mount), "-quiet"])
         shutil.rmtree(mount, ignore_errors=True)
-        shutil.rmtree(expanded, ignore_errors=True)
+        shutil.rmtree(expanded_parent, ignore_errors=True)
 
 
 def install_sonic_annotator(

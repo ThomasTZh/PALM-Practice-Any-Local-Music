@@ -60,6 +60,8 @@ def test_app_wrapper_uses_library_data_root_not_xdg(tmp_path: Path) -> None:
         "#!/bin/sh\n"
         "printf 'PALM_DATA_DIR=%s\\n' \"${PALM_DATA_DIR:-}\"\n"
         "printf 'PALM_APP_ROOT=%s\\n' \"${PALM_APP_ROOT:-}\"\n"
+        "printf 'PYTHONPATH=%s\\n' \"${PYTHONPATH:-}\"\n"
+        "printf 'PYTHONHOME=%s\\n' \"${PYTHONHOME:-}\"\n"
         "printf 'ARGS=%s\\n' \"$*\"\n"
     )
     fake.chmod(0o755)
@@ -70,7 +72,15 @@ def test_app_wrapper_uses_library_data_root_not_xdg(tmp_path: Path) -> None:
         for key, value in os.environ.items()
         if key not in {"PALM_DATA_DIR", "PALM_APP_ROOT"}
     }
-    env.update({"HOME": str(home), "XDG_DATA_HOME": str(tmp_path / "xdg")})
+    env.update(
+        {
+            "HOME": str(home),
+            "XDG_DATA_HOME": str(tmp_path / "xdg"),
+            "PALM_APP_ROOT": "/hijacked/app",
+            "PYTHONPATH": "/host/polluted/site-packages",
+            "PYTHONHOME": "/host/conda",
+        }
+    )
     result = subprocess.run(
         [str(wrapper), "--status"],
         capture_output=True,
@@ -83,11 +93,21 @@ def test_app_wrapper_uses_library_data_root_not_xdg(tmp_path: Path) -> None:
     assert f"PALM_DATA_DIR={expected}" in result.stdout
     assert "xdg" not in result.stdout
     assert f"PALM_APP_ROOT={app}" in result.stdout
+    assert f"PYTHONPATH={app / 'src'}\n" in result.stdout
+    assert "PYTHONHOME=\n" in result.stdout
     assert "ARGS=--status" in result.stdout
 
-    # LaunchServices -psn_* flags are stripped so default launch passes --window.
+    # LaunchServices -psn_* and Cocoa defaults (-Apple*, -NS*) are stripped so
+    # default launch passes --window cleanly.
     psn_result = subprocess.run(
-        [str(wrapper), "-psn_0_12345"],
+        [
+            str(wrapper),
+            "-psn_0_12345",
+            "-AppleLanguages",
+            "(en)",
+            "-NSDocumentRevisionsDebugMode",
+            "YES",
+        ],
         capture_output=True,
         text=True,
         check=False,
@@ -96,6 +116,8 @@ def test_app_wrapper_uses_library_data_root_not_xdg(tmp_path: Path) -> None:
     assert psn_result.returncode == 0
     assert "ARGS=--window" in psn_result.stdout
     assert "-psn_" not in psn_result.stdout
+    assert "-AppleLanguages" not in psn_result.stdout
+    assert "-NSDocumentRevisionsDebugMode" not in psn_result.stdout
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Mach-O launcher requires macOS clang")
@@ -111,6 +133,9 @@ def test_native_macho_launcher_contract(tmp_path: Path) -> None:
         "printf 'PALM_MODE=%s\\n' \"${PALM_MODE:-}\"\n"
         "printf 'PALM_DATA_DIR=%s\\n' \"${PALM_DATA_DIR:-}\"\n"
         "printf 'PALM_APP_ROOT=%s\\n' \"${PALM_APP_ROOT:-}\"\n"
+        "printf 'PYTHONPATH=%s\\n' \"${PYTHONPATH:-}\"\n"
+        "printf 'PYTHONHOME=%s\\n' \"${PYTHONHOME:-}\"\n"
+        "printf 'DYLD_LIBRARY_PATH=%s\\n' \"${DYLD_LIBRARY_PATH:-}\"\n"
         "printf 'TCL_LIBRARY=%s\\n' \"${TCL_LIBRARY:-}\"\n"
         "printf 'TK_LIBRARY=%s\\n' \"${TK_LIBRARY:-}\"\n"
         "printf 'ARGS=%s\\n' \"$*\"\n"
@@ -129,6 +154,10 @@ def test_native_macho_launcher_contract(tmp_path: Path) -> None:
         {
             "HOME": str(home),
             "XDG_DATA_HOME": str(tmp_path / "xdg"),
+            "PALM_APP_ROOT": "/hijacked/app",
+            "PYTHONPATH": "/host/polluted",
+            "PYTHONHOME": "/host/conda",
+            "DYLD_LIBRARY_PATH": "/host/lib",
             "TCL_LIBRARY": "/bad/tcl",
             "TK_LIBRARY": "/bad/tk",
             "PALM_NO_GUI_ALERT": "1",
@@ -136,7 +165,18 @@ def test_native_macho_launcher_contract(tmp_path: Path) -> None:
     )
 
     psn = subprocess.run(
-        [str(exe), "-psn_0_98765"], capture_output=True, text=True, check=False, env=env
+        [
+            str(exe),
+            "-psn_0_98765",
+            "-AppleLanguages",
+            "(en)",
+            "-NSDocumentRevisionsDebugMode",
+            "YES",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
     )
     assert psn.returncode == 0, psn.stderr
     expected_data = str(home / "Library" / "Application Support" / "palm")
@@ -144,10 +184,15 @@ def test_native_macho_launcher_contract(tmp_path: Path) -> None:
     assert f"PALM_DATA_DIR={expected_data}" in psn.stdout
     assert "xdg" not in psn.stdout
     assert f"PALM_APP_ROOT={app.resolve()}" in psn.stdout
+    assert f"PYTHONPATH={app.resolve() / 'src'}\n" in psn.stdout
+    assert "PYTHONHOME=\n" in psn.stdout
+    assert "DYLD_LIBRARY_PATH=\n" in psn.stdout
     assert "TCL_LIBRARY=\n" in psn.stdout
     assert "TK_LIBRARY=\n" in psn.stdout
     assert "ARGS=--window" in psn.stdout
     assert "-psn_" not in psn.stdout
+    assert "-AppleLanguages" not in psn.stdout
+    assert "-NSDocumentRevisionsDebugMode" not in psn.stdout
 
     status = subprocess.run(
         [str(exe), "--status"], capture_output=True, text=True, check=False, env=env
@@ -181,6 +226,7 @@ def test_check_zip_accepts_required_content(tmp_path: Path) -> None:
         "PALM.app/Contents/Resources/app/tools/sonic-annotator/sonic-annotator",
         "PALM.app/Contents/Resources/app/tools/vamp-plugins/qm-vamp-plugins.dylib",
         "PALM.app/Contents/Resources/app/tools/vamp-plugins/nnls-chroma.dylib",
+        "PALM.app/Contents/Resources/app/tools/bundled-tools.json",
         "PALM.app/Contents/Resources/app/licenses/bundled-tools/sources/ffmpeg-9.0.2.tar.xz",
         "PALM.app/Contents/Resources/app/RELEASE-NOTES.md",
         "PALM.app/Contents/Resources/app/runtime-requirements.txt",
@@ -261,7 +307,7 @@ def test_info_plist_and_manifest_macos_pins(tmp_path: Path) -> None:
     assert data["CFBundleDisplayName"] == "PALM"
     assert data["CFBundleIconFile"] == "PALM"
     assert data["LSApplicationCategoryType"] == "public.app-category.music"
-    assert data["LSMinimumSystemVersion"] == "11.0"
+    assert data["LSMinimumSystemVersion"] == "12.0"
 
     copied = tmp_path / "Info.plist"
     copied.write_bytes(source_plist.read_bytes())
@@ -321,6 +367,118 @@ def test_sign_bundle_signs_macho_bottom_up_then_bundle(
         "--verbose=2",
     ]
     assert commands[-1][-1] == str(bundle)
+
+
+def test_sign_bundle_preserves_valid_developer_id_signatures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = load_script()
+    bundle = tmp_path / "PALM.app"
+    app = bundle / "Contents/Resources/app"
+    dylib = app / "tools/vamp-plugins/qm-vamp-plugins.dylib"
+    ffmpeg = app / "tools/ffmpeg/ffmpeg"
+    for path in (dylib, ffmpeg):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 16)
+
+    commands: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(cmd)
+        if "-dv" in cmd and cmd[-1] == str(ffmpeg):
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                "",
+                "Executable=/app/ffmpeg\nAuthority=Developer ID Application: Martin Riedl\n",
+            )
+        if "-dv" in cmd and cmd[-1] == str(dylib):
+            return subprocess.CompletedProcess(cmd, 0, "", "Signature=adhoc\n")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(module.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        module.shutil, "which", lambda name: "/usr/bin/codesign" if name == "codesign" else None
+    )
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+
+    module.sign_bundle(bundle)
+    signed = [cmd[-1] for cmd in commands if "--sign" in cmd]
+    assert signed == [str(dylib), str(bundle)]
+    assert str(ffmpeg) not in signed
+
+
+def test_install_runtime_pins_macos_12_target_on_darwin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = load_script()
+    app = tmp_path / "app"
+    (app / "bin").mkdir(parents=True)
+    req = tmp_path / "requirements.txt"
+    req.write_text("numpy==2.4.6\n")
+    seen: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        env = kwargs.get("env")
+        assert isinstance(env, dict)
+        seen.append((cmd, {str(k): str(v) for k, v in env.items()}))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(module.sys, "platform", "darwin")
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+
+    module.install_runtime(app, req)
+    assert len(seen) == 1
+    cmd, env = seen[0]
+    assert "--python-platform" in cmd
+    assert "aarch64-apple-darwin" in cmd
+    assert "--only-binary" in cmd
+    assert env["MACOSX_DEPLOYMENT_TARGET"] == "12.0"
+
+
+def test_verify_macos_deployment_target_rejects_minos_above_12(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = load_script()
+    bundle = tmp_path / "PALM.app"
+    good = bundle / "Contents/MacOS/palm"
+    bad = bundle / "Contents/Resources/app/python/lib/python3.11/site-packages/numpy/_core.so"
+    for path in (good, bad):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 16)
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if cmd[-1] == str(good):
+            return subprocess.CompletedProcess(
+                cmd, 0, "  cmd LC_BUILD_VERSION\n  minos 11.0\n  sdk 15.0\n", ""
+            )
+        return subprocess.CompletedProcess(
+            cmd, 0, "  cmd LC_BUILD_VERSION\n  minos 14.0\n  sdk 15.0\n", ""
+        )
+
+    monkeypatch.setattr(module.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        module.shutil, "which", lambda name: "/usr/bin/otool" if name == "otool" else None
+    )
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+
+    with pytest.raises(module.PackageError, match="minos 14.0"):
+        module.verify_macos_deployment_target(bundle)
+
+    bad.unlink()
+    assert module.verify_macos_deployment_target(bundle) == 1
+
+
+def test_write_install_json_includes_macos_zip_and_dmg(tmp_path: Path) -> None:
+    import json
+
+    module = load_script()
+    dest = tmp_path / "install.json"
+    module.write_install_json(dest, "macos-arm64", "0.2.0")
+    payload = json.loads(dest.read_text(encoding="utf-8"))
+    assert payload["assets"]["macos-arm64"]["name"] == "PALM-0.2.0-macos-arm64.zip"
+    assert payload["assets"]["macos-arm64-dmg"]["name"] == "PALM-0.2.0-macos-arm64.dmg"
+    assert payload["assets"]["macos-arm64-dmg"]["kind"] == "dmg"
 
 
 def test_checksum_file_uses_flat_basenames(tmp_path: Path) -> None:

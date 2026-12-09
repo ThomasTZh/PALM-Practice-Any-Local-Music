@@ -117,9 +117,6 @@ export default defineConfig({
         ...devices["Desktop Chrome"],
         browserName: "chromium",
         ...(chromiumChannel ? { channel: chromiumChannel } : {}),
-        launchOptions: {
-          args: ["--autoplay-policy=no-user-gesture-required"],
-        },
       },
     },
     ...(includeWebKit

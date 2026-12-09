@@ -708,7 +708,7 @@ def test_explicit_window_failure_never_opens_terminal_and_notifies_on_macos(
     opened_terminal: list[object] = []
     alerts: list[Path] = []
 
-    monkeypatch.setattr(control, "run_control", lambda _paths: None)
+    monkeypatch.setattr(control, "run_control", lambda _paths, **_kw: None)
     monkeypatch.setattr(
         launcher, "open_terminal", lambda argv: opened_terminal.append(argv) or True
     )
@@ -725,3 +725,21 @@ def test_explicit_window_failure_never_opens_terminal_and_notifies_on_macos(
         in (tmp_path / "logs" / "launcher.log").read_text()
     )
     assert "could not open the control window" in capsys.readouterr().err
+
+
+def test_open_url_in_browser_uses_usr_bin_open_on_macos(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> Any:
+        seen.append(cmd)
+        return launcher.subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(launcher.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        launcher.shutil, "which", lambda name: "/usr/bin/open" if name == "open" else None
+    )
+    monkeypatch.setattr(launcher.subprocess, "run", fake_run)
+    assert launcher.open_url_in_browser("http://127.0.0.1:4321/") is True
+    assert seen == [["/usr/bin/open", "http://127.0.0.1:4321/"]]

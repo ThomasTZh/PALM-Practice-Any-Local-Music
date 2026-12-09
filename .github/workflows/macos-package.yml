@@ -102,7 +102,31 @@ jobs:
 
           test -s "$app/Contents/Resources/PALM.icns"
           plutil -lint "$app/Contents/Info.plist"
+          min_os=$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$app/Contents/Info.plist")
+          echo "LSMinimumSystemVersion=$min_os"
+          test "$min_os" = "12.0"
           test -L "$app_root/python/bin/python3"
+          test -s "$app_root/tools/bundled-tools.json"
+
+          # Verify Developer ID signatures on bundled FFmpeg/FFprobe were preserved (C4).
+          for signed_bin in "$app_root/tools/ffmpeg/ffmpeg" "$app_root/tools/ffmpeg/ffprobe"; do
+            sig_info=$(codesign -dv "$signed_bin" 2>&1)
+            echo "=== codesign -dv $(basename "$signed_bin") ==="
+            echo "$sig_info"
+            echo "$sig_info" | grep -q "^Authority="
+            if echo "$sig_info" | grep -q "Signature=adhoc"; then
+              echo "ERROR: $(basename "$signed_bin") was overwritten with an ad-hoc signature" >&2
+              exit 1
+            fi
+          done
+
+          # Verify GPL source tarballs contain clean sources with no compiled build artifacts (L3).
+          for tarball in "$app_root/licenses/bundled-tools/sources"/*.tar.gz; do
+            if tar -tzf "$tarball" | grep -E '\.(o|a|dylib)$'; then
+              echo "ERROR: $tarball contains compiled build artifacts" >&2
+              exit 1
+            fi
+          done
 
           codesign --verify --deep --strict --verbose=2 "$unzip_root/PALM.app"
           codesign --verify --deep --strict --verbose=2 "$ditto_root/PALM.app"
@@ -171,10 +195,11 @@ jobs:
                   tk=tkinter,
               )
               real_root.update_idletasks()
+              real_root.tk.call("tk::mac::ReopenApplication")
               real_root.tk.call("tk::mac::Quit")
               window.quit()
               assert fake_controller.stopped == 1, f"expected idempotent stop=1, got {fake_controller.stopped}"
-              print("bundled real Tk() ControlWindow and tk::mac::Quit contract ok")
+              print("bundled real Tk() ControlWindow, tk::mac::ReopenApplication, and tk::mac::Quit contract ok")
           except tkinter.TclError as exc:
               message = str(exc).lower()
               if any(token in message for token in ("init.tcl", "tk.tcl", "can't find a usable")):
@@ -262,6 +287,7 @@ jobs:
                   tk=FakeTkModule,
               )
               assert "tk::mac::Quit" in fake_root.commands, "tk::mac::Quit not registered on macOS"
+              assert "tk::mac::ReopenApplication" in fake_root.commands, "tk::mac::ReopenApplication not registered on macOS"
               fake_root.commands["tk::mac::Quit"]()
               window.quit()
               assert fake_controller.stopped == 1, f"expected idempotent stop=1, got {fake_controller.stopped}"
@@ -324,8 +350,8 @@ jobs:
           unzip -q "$zip" -d "$spaced_root"
           app="$spaced_root/PALM.app"
 
-          # Verify LaunchServices -psn_* argument stripping.
-          "$app/Contents/MacOS/palm" -psn_0_12345 --help >/dev/null
+          # Verify LaunchServices -psn_* and Cocoa defaults (-Apple*, -NS*) stripping (H4).
+          "$app/Contents/MacOS/palm" -psn_0_12345 -AppleLanguages "(en)" -NSDocumentRevisionsDebugMode YES --help >/dev/null
 
           # Launch from space-containing app path with default space-containing PALM_DATA_DIR.
           terminals_before=$(pgrep -x Terminal | wc -l | tr -d ' ' || true)
@@ -352,6 +378,8 @@ jobs:
           assert setup["checks"]["ffmpeg"]["ok"] is True, setup["checks"]["ffmpeg"]
           assert setup["checks"]["ffprobe"]["ok"] is True, setup["checks"]["ffprobe"]
           assert "PALM.app/Contents/Resources/app/tools/ffmpeg" in setup["checks"]["ffmpeg"]["detail"], setup["checks"]["ffmpeg"]
+          assert setup["media_tools"]["ffmpeg"]["build"] == "bundled macOS FFmpeg", setup["media_tools"]
+          assert setup["media_tools"]["ffmpeg"]["source_url"], setup["media_tools"]
           assert setup["tools"]["sonic_visualiser"]["installed"] is True, setup["tools"]
           assert setup["tools"]["vamp_plugin_pack"]["installed"] is True, setup["tools"]
           print("LaunchServices + space-in-path health & setup ok")
@@ -419,11 +447,15 @@ jobs:
           set -euo pipefail
           zip=$(ls dist/PALM-*-macos-arm64.zip | head -1)
           app_dir="${RUNNER_TEMP}/PALM Pipeline Dir"
+          moved_dir="${RUNNER_TEMP}/PALM Moved Dir"
           data_dir="${RUNNER_TEMP}/PALM Data Dir"
-          rm -rf "$app_dir" "$data_dir"
-          mkdir -p "$app_dir" "$data_dir"
+          chmod -R u+w "$app_dir" "$moved_dir" 2>/dev/null || true
+          rm -rf "$app_dir" "$moved_dir" "$data_dir"
+          mkdir -p "$app_dir" "$moved_dir" "$data_dir"
           unzip -q "$zip" -d "$app_dir"
           app="$app_dir/PALM.app"
+          # Make PALM.app strictly read-only to exercise uv sync --frozen (H1).
+          chmod -R a-w "$app"
 
           cleanup() {
             rc=$?
@@ -433,7 +465,12 @@ jobs:
               echo "=== server.log (tail) ==="
               tail -n 120 "$data_dir/logs/server.log" 2>/dev/null || true
             fi
-            "$app/Contents/MacOS/palm" --stop --data-dir "$data_dir" >/dev/null 2>&1 || true
+            for candidate in "$app" "$moved_dir/PALM.app"; do
+              if [ -x "$candidate/Contents/MacOS/palm" ]; then
+                "$candidate/Contents/MacOS/palm" --stop --data-dir "$data_dir" >/dev/null 2>&1 || true
+              fi
+            done
+            chmod -R u+w "$app_dir" "$moved_dir" 2>/dev/null || true
           }
           trap cleanup EXIT
 
@@ -447,6 +484,49 @@ jobs:
             --data-dir "$data_dir" \
             --fixture tests/fixtures/audio/progression_120.wav \
             --model "${{ matrix.model }}"
+
+          # Verify Finder .DS_Store / AppleDouble metadata does not invalidate the installed model (H2).
+          model_dir="$data_dir/models/${{ matrix.model }}"
+          touch "$model_dir/.DS_Store" "$model_dir/._finder_meta"
+          SETUP_JSON=$(curl -fsS "${url%/}/api/setup/status") MODEL_ID="${{ matrix.model }}" python - <<'PY'
+          import json, os
+          setup = json.loads(os.environ["SETUP_JSON"])
+          target = next(m for m in setup["models"] if m["id"] == os.environ["MODEL_ID"])
+          assert target["installed"] is True, f".DS_Store invalidated {target}"
+          assert target["status"] == "installed", target
+          print(f".DS_Store tolerance ok for {target['id']}")
+          PY
+
+          if [ "${{ matrix.model }}" = "htdemucs_ft" ]; then
+            # Verify --doctor and /api/doctor report ok on a healthy packaged macOS install (M1).
+            "$app/Contents/MacOS/palm" --doctor --data-dir "$data_dir"
+            DOCTOR_JSON=$(curl -fsS "${url%/}/api/doctor") python - <<'PY'
+            import json, os
+            doc = json.loads(os.environ["DOCTOR_JSON"])
+            assert doc["status"] == "ok" and doc["ok"] is True, doc
+            print("packaged macOS /api/doctor ok")
+            PY
+
+            # Relocate read-only PALM.app after setup and verify dangling venv symlinks auto-heal (H1).
+            "$app/Contents/MacOS/palm" --stop --data-dir "$data_dir"
+            for _ in $(seq 1 40); do [ ! -f "$data_dir/run/server.json" ] && break; sleep 0.25; done
+            chmod u+w "$app"
+            mv "$app" "$moved_dir/PALM.app"
+            moved_app="$moved_dir/PALM.app"
+            chmod a-w "$moved_app"
+            "$moved_app/Contents/MacOS/palm" --console --no-browser --no-terminal --port 0 --data-dir "$data_dir" >/tmp/palm-moved.out 2>&1 &
+            for _ in $(seq 1 120); do [ -f "$data_dir/run/server.json" ] && break; sleep 0.5; done
+            test -f "$data_dir/run/server.json"
+            moved_url=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["url"])' "$data_dir/run/server.json")
+            SETUP_JSON=$(curl -fsS "${moved_url%/}/api/setup/status") python - <<'PY'
+            import json, os
+            setup = json.loads(os.environ["SETUP_JSON"])
+            assert setup["readiness"]["environment_ready"] is True, setup["environments"]
+            assert setup["environments"]["cpu"]["complete"] is True, setup["environments"]
+            print("relocated PALM.app venv auto-repair ok")
+            PY
+            "$moved_app/Contents/MacOS/palm" --doctor --data-dir "$data_dir"
+          fi
 
   macos-e2e:
     needs: macos
@@ -508,13 +588,8 @@ jobs:
               packaged-setup.spec.ts \
               --project=webkit --project=chromium
 
-          # Install the managed cpu-macos environment so UI analysis gating
-          # (setupGates.canAnalyze) enables "Run analysis" for golden-path.spec.ts.
-          python scripts/verify_macos_pipeline.py \
-            --base-url "$url" \
-            --data-dir "$data_dir" \
-            --install-cpu-only
-
+          # Analysis must work immediately after "Skip for now" using bundled
+          # Sonic Annotator + Vamp without installing the PyTorch CPU env (M2).
           BASSEPARATE_E2E_BASE_URL="$url" \
           PLAYWRIGHT_USE_BUNDLED_CHROMIUM=1 \
             pnpm --dir web exec playwright test \

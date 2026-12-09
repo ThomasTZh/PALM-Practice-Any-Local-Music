@@ -125,8 +125,17 @@ export function WaveformPane({
       const width = rect.width > 0 ? rect.width : widthPx;
       if (event.ctrlKey || event.metaKey) {
         event.preventDefault();
+        if (event.deltaY === 0) {
+          return;
+        }
         const anchor = clamp(event.clientX - rect.left, 0, width);
-        const factor = event.deltaY < 0 ? 1.2 : 1 / 1.2;
+        // Scale pinch/wheel zoom smoothly by deltaY so high-frequency MacBook
+        // trackpad pinch gestures (small fractional deltaY) do not runaway-zoom
+        // while discrete wheel detents (~100 px) still zoom ~1.2x.
+        const unitScale =
+          event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 120 : 1;
+        const scaledDelta = clamp(event.deltaY * unitScale, -120, 120);
+        const factor = Math.exp(-scaledDelta * 0.002);
         onViewportChange(
           zoomViewport(viewport, durationSeconds, widthPx, factor, anchor),
         );

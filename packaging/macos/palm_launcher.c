@@ -2,22 +2,27 @@
  * PALM native macOS Apple Silicon (arm64) launcher.
  *
  * Build on macOS with:
- *   clang -O2 -Wall -Wextra -Werror -mmacosx-version-min=11.0 -arch arm64 \
+ *   clang -O2 -Wall -Wextra -Werror -mmacosx-version-min=12.0 -arch arm64 \
+ *     -Wl,-rpath,@executable_path/../Resources/app/python/lib \
  *     -framework CoreFoundation packaging/macos/palm_launcher.c \
  *     -o PALM.app/Contents/MacOS/palm
  *
  * Resolves the app bundle path via _NSGetExecutablePath + realpath so spaces
- * and non-ASCII paths work, strips macOS LaunchServices -psn_* flags, sets
- * the packaged environment (defaulting PALM_DATA_DIR to
- * ~/Library/Application Support/palm without inheriting XDG_DATA_HOME),
- * clears host Tcl/Tk overrides, and execv()s the bundled Python launcher in
- * place so LaunchServices and the Dock keep tracking the same PID.
+ * and non-ASCII paths work (ignoring any inherited PALM_APP_ROOT), strips
+ * macOS LaunchServices (-psn_*, -Apple*, -NS*) flags, sanitizes host Python
+ * and dyld environment variables, sets PALM_DATA_DIR to
+ * ~/Library/Application Support/palm without inheriting XDG_DATA_HOME, and
+ * embeds bundled libpython3.11.dylib in-process via dlopen + Py_BytesMain so
+ * CFBundleGetMainBundle() and the macOS menu bar keep PALM.app's identity
+ * (falling back to execv() when libpython3.11.dylib is unavailable).
  */
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
+#include <pwd.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,12 +30,22 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+typedef int (*py_bytes_main_fn)(int, char **);
+
 static int is_executable_file(const char *path) {
     struct stat st;
     if (stat(path, &st) != 0) {
         return 0;
     }
     return S_ISREG(st.st_mode) && access(path, X_OK) == 0;
+}
+
+static int is_regular_file(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        return 0;
+    }
+    return S_ISREG(st.st_mode);
 }
 
 static void show_error_alert(const char *header, const char *message) {
@@ -126,6 +141,19 @@ static int join_path(char *out, size_t out_size, const char *base, const char *s
     return written > 0 && (size_t)written < out_size;
 }
 
+static const char *resolve_home_dir(void) {
+    const char *home = getenv("HOME");
+    if (home != NULL && home[0] != '\0') {
+        return home;
+    }
+    struct passwd *pw = getpwuid(getuid());
+    if (pw != NULL && pw->pw_dir != NULL && pw->pw_dir[0] != '\0') {
+        (void)setenv("HOME", pw->pw_dir, 1);
+        return pw->pw_dir;
+    }
+    return NULL;
+}
+
 static int configure_environment(const char *app_root) {
     if (setenv("PALM_MODE", "packaged", 1) != 0) {
         return 0;
@@ -137,7 +165,7 @@ static int configure_environment(const char *app_root) {
     /* Default data root is ~/Library/Application Support/palm; never inherit XDG_DATA_HOME. */
     const char *existing_data = getenv("PALM_DATA_DIR");
     if (existing_data == NULL || existing_data[0] == '\0') {
-        const char *home = getenv("HOME");
+        const char *home = resolve_home_dir();
         if (home == NULL || home[0] == '\0') {
             return 0;
         }
@@ -150,24 +178,12 @@ static int configure_environment(const char *app_root) {
         }
     }
 
+    /* Replace PYTHONPATH cleanly so host site-packages cannot pollute PALM. */
     char src_dir[PATH_MAX * 2];
     if (!join_path(src_dir, sizeof(src_dir), app_root, "src")) {
         return 0;
     }
-    const char *existing_pypath = getenv("PYTHONPATH");
-    if (existing_pypath != NULL && existing_pypath[0] != '\0') {
-        size_t total = strlen(src_dir) + 1U + strlen(existing_pypath) + 1U;
-        char *combined = (char *)malloc(total);
-        if (combined == NULL) {
-            return 0;
-        }
-        (void)snprintf(combined, total, "%s:%s", src_dir, existing_pypath);
-        int ok = setenv("PYTHONPATH", combined, 1) == 0;
-        free(combined);
-        if (!ok) {
-            return 0;
-        }
-    } else if (setenv("PYTHONPATH", src_dir, 1) != 0) {
+    if (setenv("PYTHONPATH", src_dir, 1) != 0) {
         return 0;
     }
 
@@ -177,10 +193,47 @@ static int configure_environment(const char *app_root) {
         return 0;
     }
 
-    /* Do not let host Tcl/Tk env vars override the bundled Python's Tk runtime. */
+    /* Isolate embedded Python, Tcl/Tk, and dyld from host shell overrides. */
+    (void)unsetenv("PYTHONHOME");
+    (void)unsetenv("PYTHONUSERBASE");
+    (void)unsetenv("PYTHONSTARTUP");
+    (void)unsetenv("PYTHONEXECUTABLE");
+    (void)unsetenv("VIRTUAL_ENV");
+    (void)unsetenv("CONDA_PREFIX");
+    (void)unsetenv("CONDA_DEFAULT_ENV");
+    (void)unsetenv("DYLD_LIBRARY_PATH");
+    (void)unsetenv("DYLD_FALLBACK_LIBRARY_PATH");
     (void)unsetenv("TCL_LIBRARY");
     (void)unsetenv("TK_LIBRARY");
     return 1;
+}
+
+static int is_cocoa_defaults_flag(const char *arg) {
+    if (arg == NULL) {
+        return 0;
+    }
+    return strncmp(arg, "-Apple", 6) == 0 || strncmp(arg, "-NS", 3) == 0;
+}
+
+static int run_embedded_python(const char *app_root, const char *python_bin, int py_argc, char **py_argv) {
+    char libpython_path[PATH_MAX * 2];
+    if (!join_path(libpython_path, sizeof(libpython_path), app_root, "python/lib/libpython3.11.dylib") ||
+        !is_regular_file(libpython_path)) {
+        return -1;
+    }
+    void *handle = dlopen(libpython_path, RTLD_NOW | RTLD_GLOBAL);
+    if (handle == NULL) {
+        return -1;
+    }
+    py_bytes_main_fn bytes_main = NULL;
+    *(void **)(&bytes_main) = dlsym(handle, "Py_BytesMain");
+    if (bytes_main == NULL) {
+        (void)dlclose(handle);
+        return -1;
+    }
+    /* Guide CPython's getpath.py to <app_root>/python without setting PYTHONHOME. */
+    (void)setenv("PYTHONEXECUTABLE", python_bin, 1);
+    return bytes_main(py_argc, py_argv);
 }
 
 int main(int argc, char *argv[]) {
@@ -201,16 +254,9 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    /* Always resolve the payload inside this bundle; never let PALM_APP_ROOT hijack it. */
     char app_root[PATH_MAX * 2];
-    const char *env_app_root = getenv("PALM_APP_ROOT");
-    if (env_app_root != NULL && env_app_root[0] != '\0') {
-        size_t len = strlen(env_app_root);
-        if (len + 1U > sizeof(app_root)) {
-            show_error_alert("PALM could not start", "PALM_APP_ROOT path is too long.");
-            return 1;
-        }
-        memcpy(app_root, env_app_root, len + 1U);
-    } else if (!join_path(app_root, sizeof(app_root), contents_dir, "Resources/app")) {
+    if (!join_path(app_root, sizeof(app_root), contents_dir, "Resources/app")) {
         show_error_alert("PALM could not start", "PALM.app payload path is too long.");
         return 1;
     }
@@ -259,7 +305,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    /* Filter macOS LaunchServices -psn_* arguments before forwarding. */
+    /* Filter macOS LaunchServices (-psn_*) and Cocoa defaults (-Apple*, -NS*) args. */
     size_t filtered_count = 0;
     char **filtered = (char **)calloc((size_t)(argc > 0 ? argc : 1), sizeof(char *));
     if (filtered == NULL) {
@@ -267,7 +313,16 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     for (int i = 1; i < argc; ++i) {
-        if (argv[i] != NULL && strncmp(argv[i], "-psn_", 5) == 0) {
+        if (argv[i] == NULL) {
+            continue;
+        }
+        if (strncmp(argv[i], "-psn_", 5) == 0) {
+            continue;
+        }
+        if (is_cocoa_defaults_flag(argv[i])) {
+            if (i + 1 < argc && argv[i + 1] != NULL && argv[i + 1][0] != '-') {
+                ++i;
+            }
             continue;
         }
         filtered[filtered_count++] = argv[i];
@@ -299,6 +354,16 @@ int main(int argc, char *argv[]) {
         }
     }
     exec_argv[idx] = NULL;
+
+    if (use_python) {
+        int embedded_status = run_embedded_python(app_root, python_bin, (int)idx, exec_argv);
+        if (embedded_status >= 0) {
+            free(exec_argv);
+            free(filtered);
+            return embedded_status;
+        }
+        (void)unsetenv("PYTHONEXECUTABLE");
+    }
 
     execv(target, exec_argv);
 

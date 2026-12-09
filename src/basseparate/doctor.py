@@ -102,6 +102,9 @@ class DoctorLayout:
 
     @property
     def vamp_plugins(self) -> Path:
+        bundled = self.app_root / "tools" / "vamp-plugins"
+        if bundled.is_dir():
+            return bundled
         return self.tools_root / "vamp-plugins"
 
     @property
@@ -115,13 +118,34 @@ class DoctorLayout:
     @property
     def sonic_annotator(self) -> Path:
         name = "sonic-annotator.exe" if WINDOWS else "sonic-annotator"
+        bundled = self.app_root / "tools" / "sonic-annotator" / name
+        if bundled.is_file():
+            return bundled
         return self.tools_root / "sonic-annotator-1.7.0" / name
 
     @property
     def analysis_python(self) -> Path:
         if self.runtime is not None:
+            if self.runtime.packaged:
+                from basseparate.setup.environments import repair_relocated_venv
+
+                for variant in ("cuda", "cpu", "demucs"):
+                    repair_relocated_venv(
+                        self.runtime.environments_root / variant,
+                        self.runtime.bundled_python,
+                    )
+                if self.runtime.msst_python.is_file():
+                    return self.runtime.msst_python
+                return self.runtime.demucs_python
             return self.runtime.demucs_python
         return venv_python(self.root / "analysis" / ".venv")
+
+    def media_binary(self, tool: str) -> str:
+        name = f"{tool}.exe" if WINDOWS else tool
+        bundled = self.app_root / "tools" / "ffmpeg" / name
+        if bundled.is_file():
+            return str(bundled)
+        return ffmpeg_binary() if tool == "ffmpeg" else ffprobe_binary()
 
     @property
     def recordings(self) -> Path:
@@ -290,7 +314,9 @@ def _check_model_bundle(layout: DoctorLayout) -> DoctorCheck:
             f"missing {layout.model_dir}",
             path=layout.model_dir,
         )
-    checkpoints = sorted(layout.model_dir.glob("*.th"))
+    checkpoints = sorted(
+        path for path in layout.model_dir.glob("*.th") if not path.name.startswith("._")
+    )
     preset = layout.model_dir / "htdemucs_ft.yaml"
     ok = len(checkpoints) == 4 and preset.is_file()
     preset_state = "present" if preset.is_file() else "missing"
@@ -436,14 +462,14 @@ def diagnose(
         _tool_check(
             check_id="ffmpeg",
             label="ffmpeg",
-            command=ffmpeg_binary(),
+            command=layout.media_binary("ffmpeg"),
             args=("-version",),
             tool_probe=probe,
         ),
         _tool_check(
             check_id="ffprobe",
             label="ffprobe",
-            command=ffprobe_binary(),
+            command=layout.media_binary("ffprobe"),
             args=("-version",),
             tool_probe=probe,
         ),

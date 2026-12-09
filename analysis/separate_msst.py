@@ -231,6 +231,61 @@ def _entry(model_id: str, registry_path: Path) -> ModelEntry:
     return entry
 
 
+CPU_WINDOW_SECONDS = 60.0
+CPU_OVERLAP_SECONDS = 6.0
+
+
+def window_schedule(
+    total_frames: int, window_frames: int, overlap_frames: int
+) -> list[tuple[int, int]]:
+    """Cover ``total_frames`` with overlapping windows, ending exactly at ``total_frames``."""
+    if total_frames <= 0:
+        return []
+    if window_frames <= 0 or total_frames <= window_frames:
+        return [(0, total_frames)]
+    overlap = max(0, min(overlap_frames, window_frames // 2))
+    step = window_frames - overlap
+    windows: list[tuple[int, int]] = []
+    start = 0
+    while start < total_frames:
+        end = min(total_frames, start + window_frames)
+        windows.append((start, end))
+        if end >= total_frames:
+            break
+        start += step
+    return windows
+
+
+def _window_weights(
+    length: int, overlap_frames: int, *, fade_in: bool, fade_out: bool
+) -> np.ndarray:
+    """Raised-cosine edge crossfade weights whose overlaps sum to unity."""
+    weights = np.ones(length, dtype=np.float32)
+    if fade_in and overlap_frames > 0:
+        n = min(overlap_frames, length)
+        ramp = 0.5 * (1.0 - np.cos(np.pi * (np.arange(n, dtype=np.float32) + 0.5) / n))
+        weights[:n] *= ramp
+    if fade_out and overlap_frames > 0:
+        n = min(overlap_frames, length)
+        ramp = 0.5 * (1.0 + np.cos(np.pi * (np.arange(n, dtype=np.float32) + 0.5) / n))
+        weights[length - n :] *= ramp
+    return weights
+
+
+def _normalize_stem(
+    raw_stem: object, label: str, model_sr: int, target_sr: int, target_frames: int
+) -> np.ndarray:
+    stem = np.asarray(raw_stem, dtype=np.float32)
+    if stem.ndim == 1:
+        stem = stem[None, :]
+    if stem.shape[0] == 1:
+        stem = np.repeat(stem, 2, axis=0)
+    if stem.shape[0] != 2:
+        raise MsstError(f"{label}: expected stereo output, got shape {stem.shape}")
+    stem = resample_audio(stem, model_sr, target_sr)
+    return fit_frames(stem, target_frames)
+
+
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="MSST SCNet/RoFormer separation worker")
     parser.add_argument("--input", type=Path, required=True, help="interleaved f32le PCM")
@@ -299,37 +354,91 @@ def main(argv: list[str] | None = None) -> int:
         try:
             instruments = tuple(separator.instruments)
             validate_instruments(entry, instruments)
-            emit(
-                {
-                    "type": "progress",
-                    "stage": "separating",
-                    "fraction": 0.2,
-                    "model_id": entry.id,
-                    "device": device,
+            window_frames = int(round(CPU_WINDOW_SECONDS * args.sample_rate))
+            overlap_frames = int(round(CPU_OVERLAP_SECONDS * args.sample_rate))
+            if device == "cpu" and source_frames > window_frames:
+                windows = window_schedule(source_frames, window_frames, overlap_frames)
+                accum = {
+                    label: np.zeros((2, source_frames), dtype=np.float32) for label in entry.labels
                 }
-            )
-            with contextlib.redirect_stdout(sys.stderr):
-                outputs = separator.separate(
-                    audio,
-                    sample_rate=args.sample_rate,
-                    channels_first=True,
-                )
-            emit({"type": "progress", "stage": "resampling", "fraction": 0.85})
-            stems: dict[str, np.ndarray] = {}
-            for label in entry.labels:
-                if label not in outputs:
-                    raise MsstError(
-                        f"{entry.id}: separator returned {sorted(outputs)} but no {label!r} stem"
+                weight_sum = np.zeros(source_frames, dtype=np.float32)
+                for idx, (start, end) in enumerate(windows, start=1):
+                    frac = 0.2 + 0.65 * ((idx - 1) / len(windows))
+                    emit(
+                        {
+                            "type": "progress",
+                            "stage": "separating",
+                            "fraction": round(frac, 4),
+                            "model_id": entry.id,
+                            "device": device,
+                            "window": idx,
+                            "windows": len(windows),
+                        }
                     )
-                stem = np.asarray(outputs[label], dtype=np.float32)
-                if stem.ndim == 1:
-                    stem = stem[None, :]
-                if stem.shape[0] == 1:
-                    stem = np.repeat(stem, 2, axis=0)
-                if stem.shape[0] != 2:
-                    raise MsstError(f"{label}: expected stereo output, got shape {stem.shape}")
-                stem = resample_audio(stem, separator.sample_rate, args.sample_rate)
-                stems[label] = fit_frames(stem, source_frames)
+                    with contextlib.redirect_stdout(sys.stderr):
+                        win_outputs = separator.separate(
+                            audio[:, start:end],
+                            sample_rate=args.sample_rate,
+                            channels_first=True,
+                        )
+                    w = _window_weights(
+                        end - start,
+                        overlap_frames,
+                        fade_in=start > 0,
+                        fade_out=end < source_frames,
+                    )
+                    for label in entry.labels:
+                        if label not in win_outputs:
+                            raise MsstError(
+                                f"{entry.id}: separator returned {sorted(win_outputs)} "
+                                f"but no {label!r} stem"
+                            )
+                        stem_win = _normalize_stem(
+                            win_outputs[label],
+                            label,
+                            separator.sample_rate,
+                            args.sample_rate,
+                            end - start,
+                        )
+                        accum[label][:, start:end] += stem_win * w[None, :]
+                    weight_sum[start:end] += w
+                    del win_outputs
+                emit({"type": "progress", "stage": "resampling", "fraction": 0.85})
+                safe_weights = np.maximum(weight_sum, 1e-6)[None, :]
+                stems: dict[str, np.ndarray] = {
+                    label: accum[label] / safe_weights for label in entry.labels
+                }
+            else:
+                emit(
+                    {
+                        "type": "progress",
+                        "stage": "separating",
+                        "fraction": 0.2,
+                        "model_id": entry.id,
+                        "device": device,
+                    }
+                )
+                with contextlib.redirect_stdout(sys.stderr):
+                    outputs = separator.separate(
+                        audio,
+                        sample_rate=args.sample_rate,
+                        channels_first=True,
+                    )
+                emit({"type": "progress", "stage": "resampling", "fraction": 0.85})
+                stems = {}
+                for label in entry.labels:
+                    if label not in outputs:
+                        raise MsstError(
+                            f"{entry.id}: separator returned {sorted(outputs)} "
+                            f"but no {label!r} stem"
+                        )
+                    stems[label] = _normalize_stem(
+                        outputs[label],
+                        label,
+                        separator.sample_rate,
+                        args.sample_rate,
+                        source_frames,
+                    )
             stage.mkdir(parents=True, exist_ok=True)
             emit({"type": "progress", "stage": "writing", "fraction": 0.9})
             for label, stem in stems.items():

@@ -10,13 +10,20 @@ and keep the data root.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
-import webbrowser
+import threading
 from collections.abc import Callable
 from typing import Any
 
-from basseparate.launcher import LauncherController, LauncherError, LauncherPaths
+from basseparate.launcher import (
+    DEFAULT_PORT,
+    LauncherController,
+    LauncherError,
+    LauncherPaths,
+    open_url_in_browser,
+)
 
 
 def _load_tk() -> Any:
@@ -50,7 +57,9 @@ class ControlWindow:
         self._ttk = ttk
         self._tk = tk
         self._started = False
+        self._starting = False
         self._quitting = False
+        self._start_thread: threading.Thread | None = None
         self._log_window: Any | None = None
         self._update_action = update_action
         root.title("PALM — Practice Any Local Music")
@@ -58,10 +67,11 @@ class ControlWindow:
         root.protocol("WM_DELETE_WINDOW", self.quit)
         if sys.platform == "darwin" and hasattr(root, "createcommand"):
             root.createcommand("tk::mac::Quit", self.quit)
+            root.createcommand("tk::mac::ReopenApplication", self.reopen)
         self.status = tk.StringVar(root, value="Starting…")
         self.detail = tk.StringVar(root, value="Preparing the local server")
         self._build()
-        root.after(50, self.start)
+        root.after(50, self._start_in_background)
 
     def _build(self) -> None:
         ttk = self._ttk
@@ -99,20 +109,76 @@ class ControlWindow:
         frame.rowconfigure(4, weight=1)
         frame.columnconfigure(0, weight=1)
 
-    def start(self) -> None:
-        if self._started:
+    def reopen(self) -> None:
+        """Restore and focus the window when the macOS Dock icon is clicked."""
+        if self._quitting:
             return
-        try:
-            url = self.controller.start()
-        except (LauncherError, OSError) as error:
+        with contextlib.suppress(Exception):
+            self.root.deiconify()
+        with contextlib.suppress(Exception):
+            self.root.lift()
+        with contextlib.suppress(Exception):
+            self.root.focus_force()
+
+    def _start_in_background(self) -> None:
+        """Run server boot off the Tk main thread so the window stays responsive."""
+        if self._started or self._starting or self._quitting:
+            return
+        self._starting = True
+
+        def worker() -> None:
+            url: str | None = None
+            error: Exception | None = None
+            try:
+                url = self.controller.start()
+            except (LauncherError, OSError) as exc:
+                error = exc
+            if self._quitting:
+                if url is not None and getattr(self.controller, "owns_instance", True):
+                    with contextlib.suppress(Exception):
+                        self.controller.stop()
+                return
+            with contextlib.suppress(Exception):
+                self.root.after(0, lambda: self._finish_start(url, error))
+
+        thread = threading.Thread(target=worker, name="palm-control-start", daemon=True)
+        self._start_thread = thread
+        thread.start()
+
+    def _finish_start(self, url: str | None, error: Exception | None) -> None:
+        self._starting = False
+        if self._quitting:
+            if url is not None and getattr(self.controller, "owns_instance", True):
+                with contextlib.suppress(Exception):
+                    self.controller.stop()
+            return
+        if error is not None or url is None:
+            message = str(error) if error is not None else "Server startup failed"
             self.status.set("PALM could not start")
-            self.detail.set(str(error))
-            self._append_log(str(error))
+            self.detail.set(message)
+            self._append_log(message)
+            return
+        if not getattr(self.controller, "owns_instance", True):
+            # Another PALM instance already owns the server and its browser tab
+            # was opened; close this duplicate non-owning control window.
+            self._quitting = True
+            self.root.destroy()
             return
         self._started = True
         self.status.set(f"Running at {url}")
         self.detail.set(f"Data: {self.controller.paths.runtime.data_root}")
         self.refresh_logs()
+
+    def start(self) -> None:
+        if self._started or self._starting or self._quitting:
+            return
+        self._starting = True
+        try:
+            url = self.controller.start()
+        except (LauncherError, OSError) as error:
+            self._finish_start(None, error)
+            return
+        self._finish_start(url, None)
 
     def check_update(self) -> None:
         if self._update_action is None:
@@ -178,19 +244,21 @@ def release_page(paths: LauncherPaths) -> tuple[str, str, str]:
     raw = assets.get(channel, {}) if isinstance(assets, dict) else {}
     asset_url = str(raw.get("url", "")) if isinstance(raw, dict) else ""
     marker = "/releases/download/"
+    is_dev = version.endswith("-dev")
+    suffix = "/releases" if is_dev else f"/releases/tag/v{version}"
     if marker in asset_url:
-        page = asset_url.split(marker, 1)[0] + f"/releases/tag/v{version}"
+        page = asset_url.split(marker, 1)[0] + suffix
     elif asset_url:
         page = asset_url
     else:
-        page = f"https://github.com/ThomasTZh/PALM-Practice-Any-Local-Music/releases/tag/v{version}"
+        page = f"https://github.com/ThomasTZh/PALM-Practice-Any-Local-Music{suffix}"
     return page, channel, version
 
 
 def check_for_updates(
     paths: LauncherPaths,
     *,
-    open_url: Callable[[str], Any] = webbrowser.open,
+    open_url: Callable[[str], Any] = open_url_in_browser,
 ) -> str:
     """Open the matching release page; never download or replace the app."""
     try:
@@ -198,9 +266,12 @@ def check_for_updates(
         open_url(page)
     except (ValueError, OSError) as error:
         return f"Update check failed: {error}"
+    replace_target = (
+        "PALM.app" if sys.platform == "darwin" or channel.startswith("macos") else "the app folder"
+    )
     return (
         f"Opened the {channel} {version} release page. Download the matching "
-        "asset and SHA256SUMS, quit PALM, then replace the app folder. Your "
+        f"asset and SHA256SUMS, quit PALM, then replace {replace_target}. Your "
         "data root (projects, models and tools) is preserved."
     )
 
@@ -208,6 +279,8 @@ def check_for_updates(
 def run_control(
     paths: LauncherPaths,
     *,
+    port: int = DEFAULT_PORT,
+    open_browser: bool = True,
     root_factory: Callable[[], Any] | None = None,
     controller_factory: Callable[[LauncherPaths], LauncherController] | None = None,
 ) -> int | None:
@@ -235,7 +308,7 @@ def run_control(
         controller = (
             controller_factory(paths)
             if controller_factory is not None
-            else LauncherController(paths)
+            else LauncherController(paths, port=port, open_browser=open_browser)
         )
 
         def update_action() -> str:

@@ -148,6 +148,13 @@ def test_native_wrapper_sources_and_desktop_entry() -> None:
         "CFUserNotificationDisplayAlert",
         "TCL_LIBRARY",
         "TK_LIBRARY",
+        "PYTHONHOME",
+        "DYLD_LIBRARY_PATH",
+        "getpwuid",
+        "dlopen",
+        "Py_BytesMain",
+        "-Apple",
+        "-NS",
         "--window",
         "execv",
     ):
@@ -361,11 +368,130 @@ def test_control_window_registers_macos_quit_and_is_idempotent(
     window = control.ControlWindow(root, controller, ttk=Ttk, tk=Tk)  # type: ignore[arg-type]
     assert "tk::mac::Quit" in root.commands
     assert root.commands["tk::mac::Quit"] == window.quit
+    assert "tk::mac::ReopenApplication" in root.commands
+    assert root.commands["tk::mac::ReopenApplication"] == window.reopen
     assert root.protocols["WM_DELETE_WINDOW"] == window.quit
     root.commands["tk::mac::Quit"]()
     window.quit()
     assert controller.stopped == 1
     assert root.destroyed == 1
+
+
+def test_control_window_starts_off_main_thread_and_closes_non_owning_duplicate() -> None:
+    import threading
+    from types import SimpleNamespace
+
+    class Var:
+        def __init__(self, _root: Any, value: str = "") -> None:
+            self.value = value
+
+        def set(self, value: str) -> None:
+            self.value = value
+
+    class Widget:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def grid(self, **_kwargs: Any) -> None:
+            pass
+
+        def configure(self, **_kwargs: Any) -> None:
+            pass
+
+        def delete(self, *_args: Any) -> None:
+            pass
+
+        def insert(self, *_args: Any) -> None:
+            pass
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+    class Root:
+        def __init__(self) -> None:
+            self.destroyed = False
+            self.callbacks: list[Any] = []
+            self.reopened = 0
+
+        def title(self, _value: str) -> None:
+            pass
+
+        def minsize(self, *_args: Any) -> None:
+            pass
+
+        def protocol(self, *_args: Any) -> None:
+            pass
+
+        def after(self, _delay: int, callback: Any) -> None:
+            self.callbacks.append(callback)
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def deiconify(self) -> None:
+            self.reopened += 1
+
+        def lift(self) -> None:
+            self.reopened += 1
+
+        def focus_force(self) -> None:
+            self.reopened += 1
+
+        def destroy(self) -> None:
+            self.destroyed = True
+
+    class Ttk:
+        Frame = Widget
+        Label = Widget
+        Button = Widget
+
+    class Tk:
+        StringVar = Var
+        Toplevel = Widget
+        Text = Widget
+
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+
+    class NonOwningController:
+        paths = SimpleNamespace(runtime=SimpleNamespace(data_root=Path("/data")))
+        owns_instance = False
+
+        def start(self) -> str:
+            seen_tids.append(threading.get_ident())
+            return "http://127.0.0.1:4321/"
+
+        def log_tail(self, _lines: int = 40) -> str:
+            return ""
+
+        def stop(self) -> None:
+            pass
+
+    root = Root()
+    window = control.ControlWindow(
+        root,
+        NonOwningController(),
+        ttk=Ttk,
+        tk=Tk,  # type: ignore[arg-type]
+    )
+    window.reopen()
+    assert root.reopened == 3
+    # Trigger scheduled background start and join worker thread.
+    assert len(root.callbacks) == 1
+    root.callbacks.pop(0)()
+    assert window._start_thread is not None
+    window._start_thread.join(timeout=5)
+    assert seen_tids and seen_tids[0] != main_tid
+    # Flush marshaled UI callback posted via root.after(0, ...).
+    assert len(root.callbacks) == 1
+    root.callbacks.pop(0)()
+    assert root.destroyed is True
 
 
 def test_window_and_console_are_explicit_modes(
@@ -379,17 +505,23 @@ def test_window_and_console_are_explicit_modes(
     with pytest.raises(SystemExit):
         parser.parse_args(["--window", "--console"])
 
-    called: list[Any] = []
+    called: list[tuple[LauncherPaths, int, bool]] = []
 
-    def fake_control(paths: LauncherPaths) -> int:
-        called.append(paths)
+    def fake_control(paths: LauncherPaths, *, port: int = 0, open_browser: bool = True) -> int:
+        called.append((paths, port, open_browser))
         return 0
 
     monkeypatch.setattr(control, "run_control", fake_control)
     monkeypatch.setattr(sys, "stdin", io.StringIO())
     monkeypatch.setenv("DISPLAY", ":0")
-    assert launcher_module.main(["--window", "--data-dir", str(tmp_path)]) == 0
+    assert (
+        launcher_module.main(
+            ["--window", "--port", "8765", "--no-browser", "--data-dir", str(tmp_path)]
+        )
+        == 0
+    )
     assert len(called) == 1
+    assert called[0][1:] == (8765, False)
 
 
 def test_check_for_updates_opens_release_page(paths: LauncherPaths) -> None:
@@ -401,6 +533,17 @@ def test_check_for_updates_opens_release_page(paths: LauncherPaths) -> None:
     message = control.check_for_updates(paths, open_url=lambda url: opened.append(url) or True)
     assert opened == ["https://github.com/o/r/releases/tag/v0.2.0"]
     assert "Download" in message and "quit PALM" in message
+
+
+def test_check_for_updates_macos_copy_and_dev_releases_url(paths: LauncherPaths) -> None:
+    (paths.runtime.app_root / "install.json").write_text(
+        '{"channel":"macos-arm64","version":"0.1.0-dev","assets":{"macos-arm64":'
+        '{"url":"https://github.com/o/r/releases/download/v0.1.0-dev/PALM.zip"}}}'
+    )
+    opened: list[str] = []
+    message = control.check_for_updates(paths, open_url=lambda url: opened.append(url) or True)
+    assert opened == ["https://github.com/o/r/releases"]
+    assert "replace PALM.app" in message
 
 
 def test_check_for_updates_reports_metadata_error(paths: LauncherPaths) -> None:

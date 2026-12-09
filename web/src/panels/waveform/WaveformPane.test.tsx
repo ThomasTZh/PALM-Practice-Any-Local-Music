@@ -201,6 +201,21 @@ describe("WaveformPane scrolling and wheel zoom", () => {
     const zoomed = onViewportChange.mock.calls[0][0] as Viewport;
     expect(zoomed.secondsPerPixel).toBeLessThan(FIT.secondsPerPixel);
   });
+
+  it("ignores zero-delta pinch events and scales trackpad pinch smoothly", () => {
+    const zoomed = zoomViewport(FIT, DURATION, WIDTH, 4, 0);
+    const { pane, onViewportChange } = setup({ viewport: zoomed });
+
+    fireEvent.wheel(pane, { deltaY: 0, ctrlKey: true, clientX: 480 });
+    expect(onViewportChange).not.toHaveBeenCalled();
+
+    fireEvent.wheel(pane, { deltaY: -1.5, ctrlKey: true, clientX: 480 });
+    expect(onViewportChange).toHaveBeenCalledTimes(1);
+    const next = onViewportChange.mock.calls[0][0] as Viewport;
+    const ratio = zoomed.secondsPerPixel / next.secondsPerPixel;
+    expect(ratio).toBeGreaterThan(1.0);
+    expect(ratio).toBeLessThan(1.02);
+  });
 });
 
 describe("WaveformPane follow", () => {

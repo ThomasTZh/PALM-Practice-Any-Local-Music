@@ -25,7 +25,7 @@ published with the artifact. The app is unsigned and not notarized.
 
 The Mac needs:
 
-- Apple Silicon (arm64), macOS 11 or newer;
+- Apple Silicon (arm64), macOS 12 (Monterey) or newer;
 - a normal user account that can write `~/Applications` and `~/Library`;
 - bundled FFmpeg/Sonic/Vamp (no tool download); network only for the CPU runtime/model.
 - Safari and Google Chrome installed.
@@ -102,12 +102,11 @@ disabled until the required consents are given.
 
 ## 3. Recommended setup with bundled tools
 
-Press **Install recommended setup** and follow its four visible steps:
+Press **Install recommended setup** and follow its two visible steps (media and
+analysis tools are already bundled in `PALM.app`):
 
-1. CPU runtime.
-2. Selected model.
-3. CPU environment.
-4. Demucs model.
+1. CPU environment (`1/2`).
+2. Demucs model (`2/2`).
 
 Expected:
 
@@ -117,7 +116,7 @@ Expected:
   files or grant administrator rights.
 - CPU is selected; CUDA must not be offered as a working macOS choice.
 - Demucs is visibly selected while all model cards remain editable.
-- Each of the four progress steps and its completion message is recorded.
+- Both progress steps and their completion messages are recorded.
 
 If macOS shows an elevation prompt for a tool, stop and record the exact
 message; the kit does not grant admin rights. Save screenshots in

@@ -8,6 +8,7 @@ analysis virtual environment.
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -65,12 +66,20 @@ def create_app(
     jobs = JobManager()
     register_import_job(jobs, settings=settings, paths=paths, store=store)
 
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):  # type: ignore[no-untyped-def]
+        try:
+            yield
+        finally:
+            jobs.cancel_all(wait_timeout=5.0)
+
     app = FastAPI(
         title="basseparate",
         version=__version__,
         docs_url="/api/docs",
         redoc_url=None,
         openapi_url="/api/openapi.json",
+        lifespan=lifespan,
     )
     app.state.settings = settings
     app.state.paths = paths

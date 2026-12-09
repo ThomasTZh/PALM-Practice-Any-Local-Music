@@ -182,8 +182,10 @@ function pypi(
 }
 
 /** Third-party software already included in the portable package. */
-export function setupBundledComponents(): BundledComponent[] {
-  return [
+export function setupBundledComponents(
+  status?: SetupStatus | null,
+): BundledComponent[] {
+  const base: BundledComponent[] = [
     {
       id: "python",
       name: "CPython (python-build-standalone)",
@@ -241,6 +243,56 @@ export function setupBundledComponents(): BundledComponent[] {
       licenceTextKeys: ["MIT"],
     },
   ];
+  const platform = status?.platform;
+  const ffmpegMeta = status?.mediaTools?.ffmpeg;
+  const hasBundledPayload =
+    (platform === "macos" || platform === "windows") &&
+    ((ffmpegMeta?.build?.toLowerCase().includes("bundled") ?? false) ||
+      Boolean(
+        status?.tools?.sonic_visualiser?.path &&
+        (status.tools.sonic_visualiser.path.includes(
+          "/tools/sonic-annotator",
+        ) ||
+          status.tools.sonic_visualiser.path.includes(
+            "\\tools\\sonic-annotator",
+          )),
+      ));
+  if (hasBundledPayload) {
+    base.push(
+      {
+        id: "bundled-ffmpeg",
+        name: "FFmpeg / FFprobe",
+        version: ffmpegMeta?.version ?? "9.0.2",
+        licence: ffmpegMeta?.license ?? "GPL-3.0-or-later",
+        licenceUrl: "https://www.gnu.org/licenses/gpl-3.0.html",
+        sourceUrl:
+          ffmpegMeta?.source_url ??
+          (platform === "macos"
+            ? "https://ffmpeg.martin-riedl.de/"
+            : "https://www.gyan.dev/ffmpeg/builds/"),
+        licenceTextKeys: ["GPL-3.0"],
+      },
+      {
+        id: "bundled-sonic-annotator",
+        name: "Sonic Annotator",
+        version: "1.7",
+        licence: "GPL-2.0-or-later",
+        licenceUrl: "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html",
+        sourceUrl: "https://github.com/sonic-visualiser/sonic-annotator",
+        licenceTextKeys: ["GPL-2.0"],
+      },
+      {
+        id: "bundled-vamp-plugins",
+        name: "QM Vamp Plugins & NNLS-Chroma",
+        version: "pinned build",
+        licence: "GPL-2.0-or-later",
+        licenceUrl: "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html",
+        sourceUrl: "https://github.com/c4dm/qm-vamp-plugins",
+        licenceTextKeys: ["GPL-2.0"],
+      },
+    );
+  }
+  return base;
 }
 
 const ENVIRONMENT_ESTIMATES: Record<"cpu" | "cuda", string> = {
@@ -382,6 +434,8 @@ export function setupLicenceComponents(
       : setupPlatform();
   const media = MEDIA_PINS[platform].map((pin): LicenceComponent => {
     const installed = status.mediaTools[pin.tool];
+    const isBundledMedia =
+      installed?.build?.toLowerCase().includes("bundled") ?? false;
     return {
       id: `media-${pin.tool}`,
       group: "media",
@@ -392,11 +446,12 @@ export function setupLicenceComponents(
       sourceUrl: installed?.source_url ?? pin.sourceUrl,
       size: pin.size,
       required: true,
-      requirementLabel: "Required",
+      requirementLabel: isBundledMedia ? "Bundled with PALM" : "Required",
       licenceTextKeys: ["GPL-3.0"],
     };
   });
   const tools: LicenceComponent[] = [];
+  const bundledAnalysisTools = platform === "windows" || platform === "macos";
   if (platform !== "windows" || Object.keys(status.tools).length > 0) {
     tools.push(
       {
@@ -410,28 +465,42 @@ export function setupLicenceComponents(
         sourceUrl: "https://github.com/sonic-visualiser/sonic-annotator",
         size: platform === "linux" ? "bundled launcher" : "6-11 MB",
         required: false,
-        requirementLabel:
-          platform === "windows"
-            ? "Bundled with PALM"
-            : "Optional (needed for analysis)",
+        requirementLabel: bundledAnalysisTools
+          ? "Bundled with PALM"
+          : "Optional (needed for analysis)",
         licenceTextKeys: ["GPL-2.0"],
       },
-      {
-        id: "tool-vamp",
-        group: "tools",
-        name: "Vamp Plugin Pack",
-        version: "2.0",
-        licence: "AGPL-3.0 (pack); individual plugins GPL/AGPL",
-        licenceUrl: "https://www.gnu.org/licenses/agpl-3.0.html",
-        sourceUrl: "https://github.com/vamp-plugins/vamp-plugin-pack",
-        size: "33-47 MB",
-        required: false,
-        requirementLabel:
-          platform === "windows"
-            ? "Bundled with PALM"
-            : "Optional (needed for analysis)",
-        licenceTextKeys: ["AGPL-3.0"],
-      },
+      platform === "macos"
+        ? {
+            id: "tool-vamp",
+            group: "tools",
+            name: "QM Vamp Plugins & NNLS-Chroma",
+            version: "pinned arm64 build",
+            licence: "GPL-2.0-or-later",
+            licenceUrl:
+              "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html",
+            sourceUrl: "https://github.com/c4dm/qm-vamp-plugins",
+            size: "bundled dylibs",
+            required: false,
+            requirementLabel: "Bundled with PALM",
+            licenceTextKeys: ["GPL-2.0"],
+          }
+        : {
+            id: "tool-vamp",
+            group: "tools",
+            name: "Vamp Plugin Pack",
+            version: "2.0",
+            licence: "AGPL-3.0 (pack); individual plugins GPL/AGPL",
+            licenceUrl: "https://www.gnu.org/licenses/agpl-3.0.html",
+            sourceUrl: "https://github.com/vamp-plugins/vamp-plugin-pack",
+            size: "33-47 MB",
+            required: false,
+            requirementLabel:
+              platform === "windows"
+                ? "Bundled with PALM"
+                : "Optional (needed for analysis)",
+            licenceTextKeys: ["AGPL-3.0"],
+          },
     );
   }
   const models = status.models.map((model): LicenceComponent => ({
@@ -481,9 +550,6 @@ export function setupGates(status: SetupStatus | null): SetupGates {
       (environment) => environment.installed && !environment.complete,
     );
   const modelReady = status.readiness.model_ready;
-  const environmentReason = environmentRepair
-    ? "The installed inference environment is missing a separation runtime. Open Setup and choose Repair environment."
-    : "Analysis needs the CPU or CUDA inference environment. Open Setup to create it.";
   const separationEnvironmentReason = environmentRepair
     ? "Stem separation needs the installed inference environment repaired. Open Setup and choose Repair environment."
     : "Stem separation needs the CPU or CUDA inference environment. Open Setup to create it.";
@@ -491,12 +557,10 @@ export function setupGates(status: SetupStatus | null): SetupGates {
   const windowsAnalysisBlocked =
     status.platform === "windows" &&
     Object.keys(status.tools ?? {}).length === 0;
+  // Chord, key, and beat analysis uses Sonic Annotator / Vamp plugins and does
+  // not depend on the PyTorch separation environment.
   const canAnalyze =
-    !windowsAnalysisBlocked &&
-    coreChecksOk &&
-    mediaReady &&
-    toolsReady &&
-    environmentReady;
+    !windowsAnalysisBlocked && coreChecksOk && mediaReady && toolsReady;
   const canSeparate =
     coreChecksOk && mediaReady && environmentReady && modelReady;
   return {
@@ -514,9 +578,7 @@ export function setupGates(status: SetupStatus | null): SetupGates {
         ? "Analysis needs the system checks to pass. Open Setup to get the studio ready."
         : !mediaReady
           ? "Analysis needs the managed FFmpeg/FFprobe media tools. Open Setup to install them."
-          : !toolsReady
-            ? "Analysis needs the bundled Sonic Annotator and Vamp plugin payload. Reinstall PALM; no separate plugin install is required."
-            : environmentReason,
+          : "Analysis needs the bundled Sonic Annotator and Vamp plugin payload. Reinstall PALM; no separate plugin install is required.",
     separateReason: canSeparate
       ? null
       : !coreChecksOk

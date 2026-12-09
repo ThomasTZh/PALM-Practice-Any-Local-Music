@@ -1,8 +1,9 @@
 # macOS Apple Silicon experimental app
 
-`scripts/package_macos.py` builds the unsigned `PALM.app` from pinned standalone
-CPython 3.11.15 arm64 and uv 0.12.0 archives. Build on macOS for a native app,
-or on POSIX for cross-installed arm64 wheels:
+`scripts/package_macos.py` builds the unsigned `PALM.app` (targeting Apple
+Silicon, macOS 12 Monterey or newer) from pinned standalone CPython 3.11.15
+arm64 and uv 0.12.0 archives. Build on macOS for a native app, or on POSIX for
+cross-installed arm64 wheels:
 
 ```sh
 pnpm install
