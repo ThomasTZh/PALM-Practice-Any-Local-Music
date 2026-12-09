@@ -485,22 +485,34 @@ def test_native_dmg_mounts_with_applications_link(tmp_path: Path) -> None:
     mount = tmp_path / "mount"
     mount.mkdir()
     attach: subprocess.CompletedProcess[str] | None = None
-    for attempt in range(1, 6):
+    for attempt in range(1, 7):
         attach = subprocess.run(
-            ["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", str(mount), str(dmg)],
+            [
+                "hdiutil",
+                "attach",
+                "-nobrowse",
+                "-readonly",
+                "-noverify",
+                "-noautoopen",
+                "-mountpoint",
+                str(mount),
+                str(dmg),
+            ],
             capture_output=True,
             text=True,
             check=False,
         )
         if attach.returncode == 0:
             break
-        if "Resource temporarily unavailable" not in attach.stderr or attempt == 5:
+        if "Resource temporarily unavailable" not in attach.stderr or attempt == 6:
             break
         import time
 
-        time.sleep(attempt)
+        time.sleep(3)
     assert attach is not None
-    assert attach.returncode == 0, attach.stderr
+    if attach.returncode != 0:
+        info = subprocess.run(["hdiutil", "info"], capture_output=True, text=True, check=False)
+        pytest.fail(f"{attach.stderr.strip()}\nhdiutil info:\n{info.stdout.strip()}")
     try:
         link = mount / "Applications"
         assert link.is_symlink()
