@@ -2,6 +2,15 @@ name: macos-package
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS Apple Silicon runner label
+        required: false
+        default: macos-15
+        type: choice
+        options:
+          - macos-15
+          - macos-26
   push:
     tags:
       - "v*"
@@ -9,10 +18,12 @@ on:
 jobs:
   plugins:
     uses: ./.github/workflows/plugins-macos.yml
+    with:
+      runner: ${{ inputs.runner || 'macos-15' }}
 
   macos:
     needs: plugins
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     steps:
       - uses: actions/checkout@v4
       - name: Download bundled macOS tools
@@ -422,7 +433,7 @@ jobs:
 
   macos-pipeline:
     needs: macos
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -530,7 +541,7 @@ jobs:
 
   macos-e2e:
     needs: macos
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
