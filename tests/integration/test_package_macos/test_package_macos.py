@@ -385,14 +385,14 @@ def test_sign_bundle_preserves_valid_developer_id_signatures(
 
     def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         commands.append(cmd)
-        if "-dv" in cmd and cmd[-1] == str(ffmpeg):
+        if "-d" in cmd and "--verbose=2" in cmd and cmd[-1] == str(ffmpeg):
             return subprocess.CompletedProcess(
                 cmd,
                 0,
                 "",
                 "Executable=/app/ffmpeg\nAuthority=Developer ID Application: Martin Riedl\n",
             )
-        if "-dv" in cmd and cmd[-1] == str(dylib):
+        if "-d" in cmd and "--verbose=2" in cmd and cmd[-1] == str(dylib):
             return subprocess.CompletedProcess(cmd, 0, "", "Signature=adhoc\n")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 

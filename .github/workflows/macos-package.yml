@@ -121,8 +121,8 @@ jobs:
 
           # Verify Developer ID signatures on bundled FFmpeg/FFprobe were preserved (C4).
           for signed_bin in "$app_root/tools/ffmpeg/ffmpeg" "$app_root/tools/ffmpeg/ffprobe"; do
-            sig_info=$(codesign -dv "$signed_bin" 2>&1)
-            echo "=== codesign -dv $(basename "$signed_bin") ==="
+            sig_info=$(codesign -dvv "$signed_bin" 2>&1)
+            echo "=== codesign -dvv $(basename "$signed_bin") ==="
             echo "$sig_info"
             echo "$sig_info" | grep -q "^Authority="
             if echo "$sig_info" | grep -q "Signature=adhoc"; then

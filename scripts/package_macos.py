@@ -458,8 +458,10 @@ def _has_valid_developer_signature(codesign_bin: str, target: Path) -> bool:
     )
     if verify.returncode != 0:
         return False
+    # -d --verbose=2 (-dvv) is required on macOS to emit Authority= lines;
+    # single-v (-dv) omits Authority= even for Developer ID signed binaries.
     details = subprocess.run(
-        [codesign_bin, "-dv", str(target)],
+        [codesign_bin, "-d", "--verbose=2", str(target)],
         capture_output=True,
         text=True,
         check=False,
