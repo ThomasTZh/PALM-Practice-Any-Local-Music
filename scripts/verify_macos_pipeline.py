@@ -85,16 +85,16 @@ def wait_for_job(
     last_message = ""
     while time.monotonic() < deadline:
         job = api_json(base_url, "GET", f"/api/jobs/{job_id}", expected_statuses=(200,))
-        status = str(job.get("status", ""))
+        state = str(job.get("state") or job.get("status") or "")
         message = str(job.get("message", ""))
-        progress = job.get("progress", 0.0)
+        progress = float(job.get("progress", 0.0) or 0.0)
         if message != last_message:
-            print(f"[{label}] status={status} progress={progress:.2f} {message}", flush=True)
+            print(f"[{label}] state={state} progress={progress:.2f} {message}", flush=True)
             last_message = message
-        if status == "succeeded":
+        if state == "succeeded":
             return job
-        if status in {"failed", "cancelled"}:
-            raise RuntimeError(f"{label} job {job_id} {status}: {job.get('error')}")
+        if state in {"failed", "cancelled"}:
+            raise RuntimeError(f"{label} job {job_id} {state}: {job.get('error')}")
         time.sleep(1.0)
     raise RuntimeError(f"{label} job {job_id} timed out after {timeout_seconds:.0f}s")
 
@@ -308,10 +308,22 @@ def main() -> int:
     parser.add_argument(
         "--model",
         choices=sorted(EXPECTED_MODEL_LABELS),
-        required=True,
-        help="Separation model id to install and run",
+        default=None,
+        help="Separation model id to install and run (required unless --install-cpu-only)",
+    )
+    parser.add_argument(
+        "--install-cpu-only",
+        action="store_true",
+        help="Only install and verify the cpu-macos inference environment, then exit",
     )
     args = parser.parse_args()
+
+    if args.install_cpu_only:
+        verify_cpu_environment(args.base_url, args.data_dir)
+        print("macos cpu-macos environment ready", flush=True)
+        return 0
+    if args.model is None:
+        parser.error("--model is required unless --install-cpu-only is set")
 
     verify_import_and_analysis(args.base_url, args.fixture)
     verify_cpu_environment(args.base_url, args.data_dir)

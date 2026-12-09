@@ -508,6 +508,13 @@ jobs:
               packaged-setup.spec.ts \
               --project=webkit --project=chromium
 
+          # Install the managed cpu-macos environment so UI analysis gating
+          # (setupGates.canAnalyze) enables "Run analysis" for golden-path.spec.ts.
+          python scripts/verify_macos_pipeline.py \
+            --base-url "$url" \
+            --data-dir "$data_dir" \
+            --install-cpu-only
+
           BASSEPARATE_E2E_BASE_URL="$url" \
           PLAYWRIGHT_USE_BUNDLED_CHROMIUM=1 \
             pnpm --dir web exec playwright test \
