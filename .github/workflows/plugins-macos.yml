@@ -22,7 +22,7 @@ jobs:
           import hashlib
           import json
           import shutil
-          import urllib.request
+          import subprocess
           import zipfile
           from pathlib import Path
 
@@ -35,14 +35,17 @@ jobs:
           cache.mkdir(parents=True, exist_ok=True)
 
           def fetch_verified(url: str, dest: Path, expected_sha: str, expected_size: int | None = None) -> Path:
-              print(f"fetching {url}")
-              urllib.request.urlretrieve(url, dest)
+              print(f"fetching {url}", flush=True)
+              subprocess.run(
+                  ["curl", "-fsSL", "--retry", "3", url, "-o", str(dest)],
+                  check=True,
+              )
               if expected_size is not None and dest.stat().st_size != expected_size:
                   raise SystemExit(f"{dest.name}: size {dest.stat().st_size} != {expected_size}")
               actual = hashlib.sha256(dest.read_bytes()).hexdigest()
               if actual != expected_sha:
                   raise SystemExit(f"{dest.name}: sha256 {actual} != {expected_sha}")
-              print(f"verified {dest.name} ({actual[:12]})")
+              print(f"verified {dest.name} ({actual[:12]})", flush=True)
               return dest
 
           for key in ("ffmpeg", "ffprobe"):

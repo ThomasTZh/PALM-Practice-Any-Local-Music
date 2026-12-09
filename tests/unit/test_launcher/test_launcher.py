@@ -272,7 +272,9 @@ def test_terminal_command_selects_the_first_available_emulator() -> None:
         seen.append(name)
         return "/usr/bin/xterm" if name == "xterm" else None
 
-    command = terminal_command(["python", "-m", "basseparate.launcher"], which=which)
+    command = terminal_command(
+        ["python", "-m", "basseparate.launcher"], which=which, platform="linux"
+    )
     assert command == ["/usr/bin/xterm", "-e", "python", "-m", "basseparate.launcher"]
     assert seen == ["x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "xterm"]
 
@@ -373,6 +375,7 @@ def test_open_terminal_attaches_a_guarded_child_and_falls_back() -> None:
         which=which,
         popen=popen,
         environment={"DISPLAY": ":0"},
+        platform="linux",
     )
     command, kwargs = calls[0]
     assert command[:2] == ["/usr/bin/x-terminal-emulator", "-e"]
@@ -387,9 +390,10 @@ def test_open_terminal_attaches_a_guarded_child_and_falls_back() -> None:
         which=which,
         popen=popen,
         environment={launcher.TERMINAL_MARKER: "1"},
+        platform="linux",
     )
     assert len(calls) == before
-    assert not open_terminal([], which=lambda _name: None, popen=popen)
+    assert not open_terminal([], which=lambda _name: None, popen=popen, platform="linux")
     assert terminal_active({launcher.TERMINAL_MARKER: "1"}) is True
     assert terminal_active({}) is False
 
