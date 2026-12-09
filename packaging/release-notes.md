@@ -34,7 +34,7 @@ supports CUDA or makes a GPU-performance claim.
 Verify the downloaded file against `SHA256SUMS` (the authoritative sizes and
 hashes are in that file and CI artifact metadata; this note does not duplicate
 a stale copy). The archive is under 2 GiB. It contains no model weights,
-analysis tools, Python environments, recordings, tests, caches or `.git`.
+PyTorch inference environments, recordings, tests, caches or `.git`.
 
 ## Windows x64 beta pre-release (separate channel)
 
@@ -141,18 +141,18 @@ data, not the application.
 The app is small. The optional pieces are downloaded only after you choose
 them and accept their licences:
 
-- **Analysis tools** (needed for chords, key, tempo and bars): Sonic
-  Visualiser/Piper and the Vamp plugin pack, from upstream releases.
 - **One runtime**: CPU (about 500 MB download) or CUDA (about 3.5 GB, needs an
   NVIDIA card and driver).
 - **One separation model**, with no default: Demucs (about 321 MB, four parts),
   SCNet XL IHF (about 204 MB, four parts) or BS-RoFormer-SW (about 667 MB, six
   parts including guitar and piano).
 
-Bundled FFmpeg/FFprobe, Sonic Annotator and Vamp plugins need no download and
-are not external prerequisites. Setup checks for about 5 GiB
-free space before downloading. Setup can be skipped; playback, importing,
-sections and the spectrogram work without the optional pieces.
+When a platform package ships with bundled FFmpeg/FFprobe, Sonic Annotator and
+Vamp plugins, setup detects them and needs no tool download; in source mode or
+unbundled Linux builds, setup can download the pinned upstream analysis tools
+after consent. Setup checks for about 5 GiB free space before downloading.
+Setup can be skipped; playback, importing, sections and the spectrogram work
+without the optional pieces.
 
 Licence boundaries: Demucs weights are research use only; SCNet weights have
 no separate weight licence; the BS-RoFormer-SW mirror has an unknown upstream

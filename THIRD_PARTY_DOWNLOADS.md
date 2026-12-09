@@ -108,11 +108,13 @@ the writable data root. None are committed or installed system-wide.
 | Sonic Annotator | 1.7 | macOS | https://github.com/sonic-visualiser/sonic-annotator/releases/download/sonic-annotator-1.7/sonic-annotator-1.7.0-macos.tar.gz | `cb54f46af0f6c16b8274998d025019021b3b6c50410b8a8e2024d0aa7e65b040` | 10,638,233 B | GPL-2.0-or-later |
 | Vamp Plugin Pack | 2.0 | macOS | https://github.com/vamp-plugins/vamp-plugin-pack/releases/download/v2.0/Vamp.Plugin.Pack.Installer-2.0.dmg | `60e2569ab064dbaf9ca8a4c3cf8465298b91ea3be1b34c5395d45c1ca4c53f10` | 48,745,081 B | AGPL-3.0 pack; plugins GPL/AGPL |
 
-Windows setup installs Sonic Annotator only. Windows chord/key/BPM analysis is
-explicitly blocked because no 64-bit Vamp plugin distribution is available; the
-GUI Vamp Plugin Pack is not run and manual DLL copying is not supported. Windows
-import, playback and stem separation remain available when their own media
-tools and models are installed.
+In the source/download-only fallback, Windows setup installs Sonic Annotator
+only because upstream does not publish a 64-bit Windows Vamp plugin binary
+archive (the GUI Vamp Plugin Pack installer is not run and manual DLL copying
+is not supported). In pre-built Windows beta release packages (see the Windows
+bundled tools section below), CI builds 64-bit QM and NNLS-Chroma Vamp plugins
+from pinned upstream sources and ships them with their licences and source
+archives so Windows chord, key, and beat analysis works out of the box.
 
 ## Embedded platform Python and uv
 
@@ -194,10 +196,11 @@ additional downloads.
 | msst-code, scnet-weights | https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.15 |
 | bs-roformer-weights | https://huggingface.co/FractalSurfer/BS-RoFormer-SW-6stem/tree/2b98254b19bdab07ce225d884ec4aa9dd8aafce1 |
 
-## Windows bundled tools (t163)
+## Windows bundled tools (pre-built release packages)
 
-The Windows installer/ZIP carries approved, pinned GPL/AGPL binaries under
-`tools/` and their source archives under `licenses/bundled-tools/sources/`:
+Pre-built Windows beta installer and ZIP packages carry pinned GPL/AGPL
+binaries under `tools/` and their corresponding source archives under
+`licenses/bundled-tools/sources/`:
 
 - FFmpeg/FFprobe 9.0.2 essentials (gyan.dev), SHA-256
   `60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba`.

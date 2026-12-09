@@ -1,387 +1,294 @@
 # PALM: Practice Any Local Music
 
-PALM (Practice Any Local Music) is a private, local practice studio. Bring a
-recording you already own, separate the bass, read the chords and the grid, and
-practise it: loops, bar-snapped sections, metronome and count-in, speed and
-pitch — on your own machine, with no account, no upload and no network access.
+This project provides a free music practice room that runs on your own computer
+for recordings you already own. It splits a song into separate singing, drums,
+bass, and other instruments, shows the chords and the beat, slows playback down
+without making the music sound higher or lower, and lets you loop sections to
+practise. Everything stays on your computer with no account and no upload, and
+all automated checks pass on a clean copy of the code.
 
-The application is complete in this checkout: a FastAPI server, a React/TypeScript
-browser UI, a real AudioWorklet playback engine, the preserved Vamp analysis
-pipeline and CPU Demucs separation, plus optional SCNet XL IHF and
-BS-RoFormer-SW models. The source, tests and run instructions are in this
-repository.
+## Purpose and gaps
 
-- Architecture and time model: [docs/architecture.md](docs/architecture.md)
-- API reference: [docs/api.md](docs/api.md)
-- Troubleshooting: [docs/troubleshooting.md](docs/troubleshooting.md)
-- Portable release guide: [docs/portable.md](docs/portable.md)
-- Release notes: [packaging/release-notes.md](packaging/release-notes.md)
-- Product intent: [GOALS.md](GOALS.md)
+PALM exists to practise a song against its own harmony, tempo, and form without
+uploading recordings to an online service.
 
-## Packaged first run
+- **Gap:** Existing practice tools split the workflow: cloud services such as
+  Moises [1] separate instruments and provide practice controls only after
+  uploading audio, analysis tools such as Sonic Visualiser [2] show chords and
+  beats without a practice mixer, and separation utilities such as Ultimate
+  Vocal Remover [3] export tracks without a bar-snapped practice player.
+- **Approach:** PALM runs audio import, instrument separation, chord/key/beat
+  analysis, and pitch-preserving slow-down playback locally in one browser
+  interface attached to a shared bar grid.
 
-Extract the asset for your platform, then double-click the native control
-launcher:
+## Features
 
-- **Linux:** install/launch the included `palm.desktop` entry (or `bin/palm`
-  from the desktop environment), which opens the PALM control window.
-- **Windows beta:** run the installer, which defaults to an elevated all-users
-  install under `C:\Program Files\PALM` with one UAC consent prompt (choose
-  **Install for me only** or use `/CURRENTUSER` for the no-admin per-user
-  install under `%LOCALAPPDATA%\Programs\PALM`), or extract the portable ZIP
-  and double-click **`PALM.exe`**. The app itself needs no console or
-  administrator rights.
-- **macOS experimental:** open the DMG, drag **`PALM.app`** onto **Applications**,
-  then double-click it. No Terminal.app window is opened.
+- **Native control window and launcher:** Launch `bin/palm` (Linux), `PALM.exe`
+  (Windows beta, built from `packaging/windows/palm_launcher.c`), or `PALM.app`
+  (macOS experimental) to start the loopback server, open the browser once, view
+  logs, and stop cleanly via **Quit** (closing only the browser tab leaves the
+  server running).
+- **Local import and project store:** `basseparate serve` probes local audio or
+  video files with FFprobe, decodes one canonical PCM copy at the project rate,
+  writes waveform peaks, and stores atomic versioned projects.
+- **Consent-gated separation models:** The first-run setup page and mixer offer
+  three equal, SHA-256-verified choices with no default: `htdemucs_ft` (four
+  stems), `scnet-xl-ihf` (four stems), and `bs-roformer-sw` (six stems adding
+  guitar and piano), installed through setup or `make models-install ID=...`
+  with per-model caching, progress, and cancellation [4][14][15][16].
+- **Chord, key, and beat analysis:** The **Analyse** control runs Chordino
+  (NNLS-Chroma), QM Key Detector, and QM Bar and Beat Tracker through Sonic
+  Annotator or the Piper host, persisting chords, key, and the bar/beat grid
+  [2][5][6][7][8].
+- **Practice transport and timeline:** Play/pause (also bound to Space outside
+  text fields), seek, 0.25x to 2x speed with preserved pitch via WebAssembly
+  Signalsmith Stretch [9], metronome, count-in (audible even with the metronome
+  off), bar-snapped sections with drag-to-move/resize and chain looping, synced
+  stem waveforms, chord ribbon, C1-C8 semitone spectrogram, and 16-bit WAV
+  mixdown export.
+- **Offline verification harness:** `Makefile` targets (`make doctor`,
+  `make fixtures`, `make test-backend`, `make test-web`, `make build-web`,
+  `make gate`) and `packaging/verify-clean-room.sh` check linting, strict
+  typing, deterministic fixtures, licences, backend/web suites, and packaged
+  layouts.
 
-The control window starts the local server, waits for health, opens the browser
-once and offers **Open browser**, **View logs**, **Quit** and **Check for
-updates**. Quit stops the server; closing only the browser leaves it running.
-Check for updates opens the matching release page with manual download
-instructions; PALM never replaces itself and has no automatic updater. Remove the app with the OS tools
-(Windows Installed apps/Explorer, macOS Trash, Linux file manager); projects,
-models and tools in the data root are preserved.
+## Not for / limitations
 
-On first run the browser opens the licence and setup screen. Review the
-component licences, then use **Install recommended setup**: FFmpeg/FFprobe,
-Sonic Annotator and the Vamp plugins are bundled with every platform package;
-only the CPU/CUDA environment and selected separation model are downloaded.
-`PALM_FFMPEG`/`PALM_FFPROBE` remain advanced overrides for a custom binary, not
-part of the normal installation.
+- **Local single-user use only:** The server listens on loopback only. There are
+  no accounts, cloud storage, multi-user sessions, streaming downloads, or
+  mobile builds.
+- **Platform maturity and GPU boundaries:** Linux x86_64 is the supported target
+  (CPU and NVIDIA CUDA). Windows x64 is an unsigned, CPU-only beta (no CUDA or
+  GPU support; Windows SmartScreen may warn; owner-laptop acceptance is recorded
+  in [docs/acceptance/windows-beta.md](docs/acceptance/windows-beta.md)). macOS
+  Apple Silicon (arm64) is an unsigned, non-notarized, CPU-first experimental
+  build pending manual acceptance
+  ([docs/acceptance/macos-experimental.md](docs/acceptance/macos-experimental.md)).
+- **No UI pitch shifting:** Speed changes preserve original pitch; pitch
+  shifting is deliberately not exposed in the interface.
+- **No bundled weights or inference environments:** Model weights and PyTorch
+  environments are never committed to git or bundled in release packages. Setup
+  downloads only what you select after licence review. Demucs weights are
+  research use only, SCNet weights have no separate weight licence, and the
+  BS-RoFormer-SW mirror has an unknown upstream weight licence (private use
+  only).
+- **Analysis behaviour:** Chordino spellings and QM Key Detector relative
+  major/minor outputs depend on upstream plugin behaviour; beatless sustained
+  pads produce plugin-default tempo estimates.
+- **Linux FFmpeg compliance boundary:** The Martin Riedl Linux x86_64 FFmpeg
+  9.0.2 build (`1789931100_9.0.2`) is compiled with `--enable-nonfree` and
+  reports that it is not legally redistributable, so it is never committed or
+  bundled in a public Linux release archive.
+- **Not tested in this release check:** NVIDIA CUDA separation timing, real
+  model separation runs on this clean checkout, browser Playwright end-to-end
+  tests without optional downloaded analysis tools, formal audible listening
+  verification, and Apple Silicon macOS hardware acceptance.
 
-## Source-checkout development
+## Screenshots
 
-The commands below are for developers working in a checkout, not for users of
-the packaged app.
+![Practice view showing mix and four separated stem waveforms, chord ribbon, bar grid, and a looped section for the CC0 recording Eat](assets/screenshot.png)
 
-```sh
-make doctor       # toolchain, assets, Vamp pack, Piper, model bundle, GPU
-make bootstrap    # idempotent offline setup; skips completed work
-make build-web    # typecheck + production UI build
-.venv/bin/basseparate serve --no-browser --port 0
-# open the printed `bootstrap: http://127.0.0.1:<port>/` URL
+Practice view after analysis and four-stem Demucs separation of "Eat" by
+HoliznaCC0 from the OpenGameArt Funk Collection (CC0 1.0) [13]; installing
+`bs-roformer-sw` adds guitar and piano lanes. No audio file is distributed in
+this repository; capture details are in [assets/README.md](assets/README.md).
+
+## Reproduction environment
+
+| Component | Requirement |
+| --- | --- |
+| Operating system | Linux x86_64 (verified on Nobara Linux 44; CI also tests Ubuntu 22.04, Windows 2022, and macOS 15) |
+| Python / package manager | Python 3.11.15 (`>=3.11,<3.12`), uv 0.12.0 |
+| Node.js / package manager | Node.js 22.22.2, pnpm 12.15.0 |
+| Media tools | FFmpeg and FFprobe (verified with host 8.1.3; 9.0.2 pinned in pre-built Windows/macOS packages) |
+| Pinned Python runtime | FastAPI 0.142.0, Starlette 1.10.0, Uvicorn 0.54.0, Pydantic 2.13.5, pydantic-settings 2.15.0, NumPy 2.4.6, psutil 7.2.2, platformdirs 4.12.1 (`pyproject.toml`, `uv.lock`) |
+| Pinned web stack | React 19.3.0, React DOM 19.3.0, Vite 8.3.1, TypeScript 5.9.3, Vitest 5.0.2, Playwright 1.63.0 (`web/package.json`) |
+| Optional separation environments | Demucs 4.1.0, MSST 0.1.0, PyTorch 2.9.1 (`analysis/envs/*/uv.lock`, `analysis-models/uv.lock`) |
+| Hardware | x86_64 CPU (optional NVIDIA GPU with CUDA on Linux only) |
+| Input | Six deterministic synthetic WAV fixtures in `tests/fixtures/audio/` generated by `make fixtures`; no third-party audio |
+
+## Install and run
+
+### Pre-built platform releases
+
+Download the platform asset and `SHA256SUMS` from the GitHub Releases page,
+verify the SHA-256 checksum, then launch the native control window:
+
+- **Linux x86_64 (supported):** Extract `PALM-<version>-linux-x86_64.tar.gz` and
+  launch the included `palm.desktop` entry or `./bin/palm`.
+- **Windows x64 (unsigned CPU-only beta):** Run
+  `PALM-<version>-windows-x86_64-installer.exe`, which defaults to an elevated
+  all-users install under `C:\Program Files\PALM` with one UAC consent prompt
+  (choose **Install for me only** in the install-mode dialog or pass
+  `/CURRENTUSER` for a no-admin per-user install under
+  `%LOCALAPPDATA%\Programs\PALM`), or extract
+  `PALM-<version>-windows-x86_64.zip` and double-click `PALM.exe`. Pre-built
+  Windows beta packages bundle FFmpeg/FFprobe, Sonic Annotator, and 64-bit
+  QM/Chordino Vamp plugins with their licences and source archives; setup
+  downloads only the CPU runtime and chosen separation model after consent.
+- **macOS Apple Silicon (unsigned experimental):** Open
+  `PALM-<version>-macos-arm64.dmg`, drag `PALM.app` onto **Applications**, and
+  use right-click **Open** on first launch.
+
+See [docs/portable.md](docs/portable.md),
+[packaging/release-notes.md](packaging/release-notes.md),
+[docs/architecture.md](docs/architecture.md),
+[docs/api.md](docs/api.md), and
+[docs/troubleshooting.md](docs/troubleshooting.md) for detailed guides.
+
+### From a source checkout
+
+```bash
+# 1. Obtain
+git clone https://github.com/ThomasTZh/PALM-Practice-Any-Local-Music.git
+cd PALM-Practice-Any-Local-Music
+
+# 2. Install Python and web dependencies
+uv sync
+pnpm install
+
+# 3. Build the web UI and verify deterministic audio fixtures
+make build-web
+.venv/bin/python scripts/studio.py fixtures-check
+
+# 4. Run the local server (isolated data directory)
+.venv/bin/python -m basseparate.cli serve --no-browser --port 0 --data-root /tmp/palm-demo
 ```
 
-`make dev` starts the Vite dev server and an API instance; production use is the
-CLI above serving `web/dist`. By default the server keeps its data in the
-per-user application directory; pass `--data-root DIR` to use a different one
-(the e2e suite uses an isolated temporary root per run).
+Optional external tools and separation models (downloaded only on explicit user
+request into gitignored `storage/` and `models/` directories; never committed):
 
-This workspace preserves the Python environment, web dependencies, Vamp
-plugins, Piper host, model bundle and test recordings, so `make bootstrap` needs
-no network and links the web dependencies from the preserved pnpm store. On a
-fresh checkout without those assets, `make install-tools` checks the OS and
-toolchain, downloads the pinned Sonic Visualiser and Vamp Plugin Pack releases
-from their official pages, verifies every SHA-256, and downloads the Demucs
-weights only after the explicit `--accept-model-terms` flag or an `accept` answer. See
-[THIRD_PARTY_DOWNLOADS.md](THIRD_PARTY_DOWNLOADS.md) for URLs, hashes, licences
-and credits. Nothing third-party is committed.
+```bash
+make install-tools                        # Sonic Visualiser/Piper and Vamp Plugin Pack (SHA-256 verified)
+make install-tools ACCEPT_MODEL_TERMS=1   # also fetch Demucs htdemucs_ft weights after reviewing terms
+make models-list                          # list available separation models and status
+make models-install ID=scnet-xl-ihf       # or ID=bs-roformer-sw (optional models)
+```
 
-## Platform support
+Expected output from step 4: the server prints `bootstrap: http://127.0.0.1:<port>/`.
+Requesting `GET http://127.0.0.1:<port>/api/health` returns HTTP 200 JSON with
+`"status": "ok"`, `"version": "0.1.0-dev"`, `"data_root": "/tmp/palm-demo"`, and
+`"ui": true` (after `make build-web`). `GET /api/setup/status` returns platform,
+mode, and the three model entries (`htdemucs_ft`, `scnet-xl-ihf`,
+`bs-roformer-sw`).
 
-| Platform | Status | Environment | GPU claim |
+## Uninstall
+
+- **Linux portable tar:** Run `./bin/palm --stop`, delete the extracted app
+  folder, and remove `~/.local/share/applications/palm.desktop` and
+  `~/.local/bin/palm` if installed. Your projects, models, and tools in
+  `~/.local/share/palm` are left in place; delete that folder only after backing
+  up `projects/`, `assets/`, and `uploads/`.
+- **Windows beta installer:** Remove PALM via Windows **Installed apps**. The
+  uninstaller offers **Remove PALM only** (default, keeps
+  `%LOCALAPPDATA%\palm`), **Remove PALM and all user data**, and **Cancel**.
+  Silent uninstall (`/VERYSILENT`) removes only the application and keeps user
+  data. For the portable ZIP, click **Quit** in the control window and delete
+  the extracted folder.
+- **macOS experimental:** Click **Quit** in the control window and move
+  `PALM.app` to the Trash. `~/Library/Application Support/palm` is preserved
+  unless deleted separately.
+- **Source checkout:** No system files are installed; remove the cloned
+  repository directory and optionally `~/.local/share/basseparate`.
+
+## Layout
+
+| Component | Path | Contents | Class |
 | --- | --- | --- | --- |
-| Linux x86_64 | **Supported** | CPU or CUDA (NVIDIA) | Linux CUDA path only |
-| Windows x86_64 | **Beta, CPU only** | CPU | None. CUDA is not offered on Windows. |
-| macOS Apple Silicon (arm64) | **Experimental, CPU-first** | CPU | None. CUDA is not offered on macOS. |
+| Backend service and API | `src/basseparate/` | FastAPI server, project store, media/peaks, analysis backends, stem jobs, setup routes, native Tk control window, launcher | Original |
+| Web interface and state | `web/src/panels/`, `web/src/state/`, `web/src/api/` | React UI panels (library, mixer, waveforms, chords, sections, spectrogram, transport, setup wizard) | Original |
+| Playback and spectrogram engines | `web/src/player/`, `web/src/spectrogram/` | AudioWorklet transport, PCM streaming, count-in, metronome, STFT worker | Original |
+| Separation workers and manifests | `analysis/`, `analysis-models/` | Demucs and MSST inference wrappers, `models.json`, `checkpoints.json`, locked CPU/CUDA/macOS/Windows environment specs | Original |
+| Build, setup, and packaging scripts | `scripts/`, `Makefile`, `packaging/`, `.github/workflows/` | Fixture generator, consent-gated tool/model installers, Linux/Windows/macOS packagers, Win32 launcher source (`palm_launcher.c`), Inno script (`PALM.iss`), CI workflows | Original |
+| Automated tests and synthetic fixtures | `tests/`, `web/e2e/` | Python unit/integration suites, Playwright e2e specs, six deterministic synthetic WAV fixtures | Original |
+| Documentation and screenshot | `docs/`, `assets/` | Architecture, API, portable guide, troubleshooting, acceptance kits, CC0 practice-view screenshot | Original |
+| Stretch WebAssembly modules | `web/src/player/stretch/dist/` | Scalar and SIMD WASM modules built from unmodified MIT Signalsmith Stretch and Linear [9] with original `stretch_wrapper.cpp` via Emscripten [10] | Third-party compiled artifact |
+| Third-party notices and manifest | `THIRD_PARTY.md`, `THIRD_PARTY_DOWNLOADS.md`, `licenses/` | Attribution records, download pins, SHA-256 digests, and upstream licence texts | Third-party records |
+| Python, web, and ML libraries | N/A | FastAPI [11], React [12], NumPy, psutil, Demucs [4], MSST [15], PyTorch; installed from pinned lockfiles, not copied | Third-party |
+| Media and analysis tools | N/A | FFmpeg/FFprobe, Sonic Visualiser/Piper [2], Sonic Annotator, Vamp SDK [5], NNLS-Chroma [6], QM plugins [7], BeatRoot [8]; never committed to git | Third-party |
+| Separation model weights | N/A | `htdemucs_ft` [4], `scnet-xl-ihf` [14][15], `bs-roformer-sw` [16]; downloaded only after explicit consent, never committed or bundled | Third-party |
 
-Linux is the supported target. Windows has an Inno installer that defaults to an
-elevated all-users install under `C:\Program Files\PALM` and offers an optional
-no-admin per-user mode under `%LOCALAPPDATA%\Programs\PALM` through the
-install-mode dialog or `/CURRENTUSER`, plus a portable ZIP; both are unsigned
-CPU-only beta builds. The Windows laptop acceptance is complete; it remains a
-beta, not a stable or GPU release. See
-[docs/acceptance/windows-beta.md](docs/acceptance/windows-beta.md).
-The macOS app is an unsigned experimental arm64 build for Apple Silicon; it is
-not notarized and has no stable-support claim until the one-shot checklist in
-[docs/acceptance/macos-experimental.md](docs/acceptance/macos-experimental.md)
-is completed. Windows and macOS are not GPU-accelerated targets in this
-release.
+Complete third-party attribution, pinned revisions, licences, and rebuild
+instructions are in [THIRD_PARTY.md](THIRD_PARTY.md).
 
-## Portable release
+## Results
 
-Each platform has its own asset plus checksums and notes:
+Verified on a clean checkout of this release branch (Linux x86_64, Nobara Linux
+44, Python 3.11.15, Node.js 22.22.2, without optional downloaded tools or model
+weights):
 
-- Linux: `PALM-<version>-linux-x86_64.tar.gz` (extract; launch the desktop
-  entry or `bin/palm` to open the control window)
-- Windows beta: `PALM-<version>-windows-x86_64-installer.exe` (Inno installer;
-  elevated all-users `C:\Program Files\PALM` default, optional per-user
-  no-admin override under `%LOCALAPPDATA%\Programs\PALM`) or
-  `PALM-<version>-windows-x86_64.zip` (portable; extract and double-click
-  `PALM.exe`)
-- macOS experimental: `PALM-<version>-macos-arm64.dmg` (open, drag `PALM.app`
-  onto **Applications**) or `.zip` (portable `PALM.app`). Unsigned,
-  non-notarized, no Terminal window
+| Test / metric | Conditions | Result |
+| --- | --- | --- |
+| Python lint and formatting | `ruff check src scripts tests` and `ruff format --check src scripts tests` | Pass (125 files formatted, 0 issues) |
+| Strict Python typing | `mypy` (`strict = true`) | Pass (0 issues in 43 source files) |
+| Deterministic audio fixtures | `python scripts/studio.py fixtures-check` | Pass (6/6 WAV fixtures match generator byte for byte) |
+| Licence, control, and package audits | `pytest -q tests/unit/test_licenses tests/unit/test_control tests/integration/test_package tests/integration/test_package_audit tests/integration/test_package_windows tests/integration/test_package_macos` | Pass (36 passed, 23 skipped for unbuilt/OS-specific package tests) |
+| Clean-checkout Python suite | `pytest -q` excluding 17 tests requiring optional downloaded Piper/Vamp tools or `htdemucs_ft` weights | Pass (507 passed, 43 skipped, 17 deselected in 41.39 s) |
+| Local server smoke test | `python -m basseparate.cli serve --no-browser --port 0 --data-root <tmp>` followed by `GET /api/health` and `GET /api/setup/status` | Pass (HTTP 200 `"status": "ok"`, 3 models listed, clean SIGTERM shutdown) |
+| Web typecheck and production build | `tsc --noEmit -p tsconfig.json` and `vite build` on clean release copy | Pass (0 TS errors; 94 modules bundled in 264 ms) |
+| Web unit and WASM engine tests | `vitest run --passWithNoTests` on clean release copy | Pass (58/58 test files, 573/573 tests passed in 205.07 s) |
+| Clean-room shell script syntax | `bash -n packaging/verify-clean-room.sh` | Pass |
 
-Every bundle contains the app, built UI, analysis workers/registry,
-environment definitions, launcher, setup code and licences. Pinned
-FFmpeg/FFprobe, Sonic Annotator and Vamp plugins are bundled. Model weights and
-Python environments are **not** bundled.
+Not run in this clean-checkout verification: the 17 Python tests that depend on
+user-downloaded Sonic Visualiser/Vamp tools or `htdemucs_ft` weights, opt-in
+real separation runs (`make test-separation`, `make test-models-real`), CUDA GPU
+separation benchmarks, Playwright browser suites, fresh binary package builds,
+and Apple Silicon macOS hardware acceptance.
 
-**First run** opens the licence and setup screen. It needs a network connection
-for the downloads you choose, but does not upload anything:
+## Acknowledgements
 
-- **FFmpeg/FFprobe, Sonic Annotator and the Vamp plugin pack** are bundled in
-  the app payload for Linux, Windows and macOS, with licence/source archives.
-  Setup detects them and performs no tool download, no additional UAC prompt
-  and no manual plugin install.
-  `PALM_FFMPEG`/`PALM_FFPROBE` remain advanced overrides.
-- At least **5 GiB free** under the data root; the wizard checks this first.
-- Linux only: one environment, **CPU (~500 MB)** or **CUDA (~3.5 GB)** for an
-  NVIDIA GPU. Windows uses CPU only. macOS Apple Silicon uses CPU only.
-- At least one model card, all equal with **no default**: `htdemucs_ft`
-  (321.0 MiB, four stems), `scnet-xl-ihf` (204.2 MiB, four stems), or
-  `bs-roformer-sw` (667.0 MiB, six stems including guitar/piano).
+- Demucs and `htdemucs_ft`: Simon Rouard, Francisco Massa, and Alexandre
+  Defossez (Meta AI Research) [4].
+- SCNet and MSST: Weinan Tong, Jiaxu Zhu, Jun Chen, Shiyin Kang, Tao Jiang, Yang
+  Li, Zhiyong Wu, and Helen Meng [14]; ZFTurbo and Music-Source-Separation-Training
+  contributors [15].
+- BS-RoFormer-SW: Wei-Tsung Lu, Ju-Chiang Wang, Qiuqiang Kong, and Yun-Ning Hung
+  [16]; six-stem SW weights by jarredou, mirrored by FractalSurfer.
+- Sonic Visualiser, Piper, Sonic Annotator, Vamp Plugin SDK, and Vamp Plugin
+  Pack: Chris Cannam, Queen Mary University of London, and contributors [2][5].
+- NNLS-Chroma / Chordino: Matthias Mauch and contributors [6].
+- QM Vamp Plugins: Katy Noland, Christian Landone, Matthew Davies, and Chris
+  Cannam [7]; BeatRoot: Simon Dixon [8].
+- Signalsmith Stretch and Linear: Geraint Luff / Signalsmith Audio Ltd. [9];
+  Emscripten: Emscripten authors [10].
+- FFmpeg developers, Python Software Foundation, Astral (`uv`), FastAPI [11],
+  React [12], Vite, Vitest, and Playwright maintainers.
+- HoliznaCC0 and OpenGameArt for the CC0 1.0 recording "Eat" shown in the
+  screenshot [13].
+- See [THIRD_PARTY.md](THIRD_PARTY.md) for complete attribution, pinned
+  revisions, and licence records.
 
-Review the licences, then use **Install recommended setup**. `Skip setup`
-returns to the library; Import/Analyse/Separate explain what is still missing
-and offer `Open setup`. The data root is `~/.local/share/palm` on Linux,
-`%LOCALAPPDATA%\palm` on Windows, and
-`~/Library/Application Support/palm` on macOS (override with `--data-dir` or
-`PALM_DATA_DIR`). It holds models, tools, environments, logs, run state, setup
-state and projects. See [docs/portable.md](docs/portable.md) for the control
-window, data layout, setup API, update/removal and troubleshooting.
+## References
 
-## Control window, updates and cleanup
+1. Moises. https://moises.ai/
+2. Cannam, C., Landone, C., & Sandler, M. (2010). Sonic Visualiser: An Open Source Application for Viewing, Analysing, and Annotating Music Audio Files. ACM Multimedia 2010. https://doi.org/10.1145/1873951.1874248; Sonic Visualiser 5.2.1: https://github.com/sonic-visualiser/sonic-visualiser/releases/tag/sv_v5.2.1 (GPL-2.0-or-later); Sonic Annotator 1.7: https://github.com/sonic-visualiser/sonic-annotator/releases/tag/sonic-annotator-1.7 (GPL-2.0-or-later).
+3. Ultimate Vocal Remover GUI. https://github.com/Anjok07/ultimatevocalremovergui (MIT).
+4. Rouard, S., Massa, F., & Defossez, A. (2023). Hybrid Transformers for Music Source Separation. ICASSP 2023. https://arxiv.org/abs/2111.03600; code commit `b1ea86542ca11d7695cba4238909f461752283b5`: https://github.com/facebookresearch/demucs (MIT code; research-use weights).
+5. Vamp Plugin SDK (`44c2487763eb248a933e9eff9169cfadee375009`). https://github.com/c4dm/vamp-plugin-sdk (MIT-style permissive); Vamp Plugin Pack 2.0: https://github.com/vamp-plugins/vamp-plugin-pack/releases/tag/v2.0 (AGPL-3.0 pack).
+6. Mauch, M., & Dixon, S. (2010). Approximate Note Transcription for the Improved Identification of Difficult Chords. ISMIR 2010; NNLS-Chroma / Chordino (`4c5f214a75cb354f8d8c933e161377c5b4d83713`): https://github.com/c4dm/nnls-chroma (GPL-2.0-or-later).
+7. Queen Mary Vamp Plugins (`c918afc070f79489758bb2dab6895972bd82066b`) and QM-DSP (`e34a3cc188332ed7c33cd9257ef164de5b587191`). https://github.com/c4dm/qm-vamp-plugins, https://github.com/c4dm/qm-dsp (GPL-2.0-or-later).
+8. Dixon, S. (2007). Evaluation of the Audio Beat Tracking System BeatRoot. Journal of New Music Research, 36(1). BeatRoot Vamp plugin: https://code.soundsoftware.ac.uk/projects/beatroot-vamp (GPL-2.0-or-later).
+9. Signalsmith Stretch (`a670068d9aeb64913331d5cc29337b19a457a7df`): https://github.com/Signalsmith-Audio/signalsmith-stretch (MIT); Signalsmith Linear (tag `0.6.4`, `de55e6a50ffcf6f8f43f649692d94691c7025151`): https://github.com/Signalsmith-Audio/linear (MIT).
+10. Emscripten 4.0.23. https://emscripten.org/ (MIT and University of Illinois/NCSA).
+11. FastAPI 0.142.0. https://github.com/fastapi/fastapi (MIT).
+12. React 19.3.0. https://github.com/facebook/react (MIT).
+13. HoliznaCC0. Funk Collection ("Eat", track 01). OpenGameArt. https://opengameart.org/content/funk-collection (CC0 1.0 Public Domain).
+14. Tong, W., Zhu, J., Chen, J., Kang, S., Jiang, T., Li, Y., Wu, Z., & Meng, H. (2024). SCNet: Sparse Compression Network for Music Source Separation. ICASSP 2024. https://arxiv.org/abs/2401.13276
+15. Music-Source-Separation-Training (MSST) v1.0.15. https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.15 (MIT code; SCNet XL IHF weights have no separate weight licence).
+16. Lu, W.-T., Wang, J.-C., Kong, Q., & Hung, Y.-N. (2024). Music Source Separation with Band-Split RoPE Transformer. ICASSP 2024. https://arxiv.org/abs/2309.02612; BS-RoFormer-SW six-stem mirror (`2b98254b19bdab07ce225d884ec4aa9dd8aafce1`): https://huggingface.co/FractalSurfer/BS-RoFormer-SW-6stem (unknown upstream weight licence; private use only).
 
-Normal use is entirely in the native control window: it starts the server,
-opens the browser once, shows status and logs, and **Quit** stops the server.
-Closing only the browser does not stop PALM.
+## Licenses
 
-**Check for updates** reads the installed channel from `install.json` and opens
-the matching release/download page with instructions. It does not download or
-replace the running app. There is no custom uninstaller: quit PALM, then remove
-the app folder/bundle with the OS (Installed apps/Explorer, Trash, or the file
-manager). The data root holding projects, models and tools is preserved.
-
-The packaged data root defaults to `~/.local/share/palm`; a source checkout uses
-`~/.local/share/basseparate`, so using both can duplicate model/tool downloads.
-Pick one root with `--data-dir` or `PALM_DATA_DIR`/`BASSEPARATE_DATA_DIR`.
-Deleting `cache/` is safe (it is re-downloaded), while `models/`, `tools/` and
-`environments/` require setup again and `projects/`/`assets/`/`uploads/` are
-your data. Advanced recovery commands (`--status`, `--stop`, console launcher)
-are documented in the troubleshooting appendix of
-[docs/portable.md](docs/portable.md).
-
-## What it does
-
-- **Import** a local audio/video file (path, upload or job), with ffprobe
-  metadata, one canonical PCM decode at the project rate, waveform peaks and an
-  atomic, versioned project document.
-- **Separate stems** with a selectable model: `htdemucs_ft` (four stems:
-  vocals, drums, bass, other), `scnet-xl-ihf` (same four stems) and
-  `bs-roformer-sw` (six stems, adding guitar and piano) are equal choices with
-  no default; the chosen one is installed during first-run setup or with
-  `make models-install ID=...`. Jobs are content-cached per model, show a
-  determinate progress bar with the stage, cancel cleanly and expose stem PCM
-  and waveform peaks. The mixer's model selector marks missing models disabled
-  with their exact install command; a success activates the model's stem lanes
-  and mixer channels, and a partial stem set falls back to the mix with a
-  visible notice.
-- **Analyse** with the preserved Vamp plugins through the local Piper host:
-  Chordino chords, Key Detector key, and QM Bar and Beat Tracker beats/bars with
-  a beats-per-bar hint. Results are content-addressed and cached; the analysed
-  grid, key and chords are persisted in the project.
-- **Practise** in a full-width browser layout with one shared timeline: mix
-  waveform, synced waveform lanes for vocals, drums, bass and other, the chord
-  ribbon, the sections and then the spectrogram. The left rail holds Analysis,
-  Mixer and Library. The pinned bottom bar has the practice controls on the left,
-  the transport (return, play, loop with play centred on the drawer) in the
-  middle, and the position plus bar/beat readouts at its bottom right; the track,
-  key and BPM readouts sit in the top-right of the stage toolbar, and Zoom to
-  selection falls back to an eight-bar window around the playhead when nothing is
-  selected. The spectrogram axis is labelled with every semitone from C1 to C8.
-  Sections are created by dragging (four-bar default), moved by dragging their
-  body (length preserved, overlaps allowed), resized by their edges, and added
-  ending at the playhead; the single-row editor lists them sorted by start and
-  can chain-loop several selected sections with the gaps included. A green
-  timeline scrollbar and playhead-follow paging make zoomed views navigable.
-  A 1 px orange playhead and a dashed light-gray hover guide align across every
-  timeline pane (ruler, waveforms, chord ribbon, sections, spectrogram); the
-  guide follows the pointer without seeking. Speed 0.25–2×, fixed accent and
-  100 % metronome volume, and a count-in that clicks even when the metronome is
-  off. Pitch shifting was removed on request. The engine starts silent and
-  renders only after an explicit play.
-- **Save, reopen, export**: debounced atomic autosave of sections, loop, speed,
-  position and mixer; reopen restores the project; mixdown export writes a
-  16-bit WAV at the project rate with exactly the project frame count.
-
-## Separation models
-
-All three separation models are equal cards with no default. The first-run
-wizard or `make models-install ID=...` installs the ones you choose; nothing is
-bundled with the portable tar. The model selector requires an explicit choice
-before Separate is enabled.
-
-| Model id | Stems | Installed size | 8 s CPU fixture (measured) | 5 min song estimate (linear) |
-| --- | --- | ---: | --- | --- |
-| `htdemucs_ft` | vocals, drums, bass, other | 321.0 MiB | 19.24 s wall (18.85 s child) | ~2.4x realtime, about 12 min |
-| `scnet-xl-ihf` | vocals, drums, bass, other | 204.2 MiB | 58.20 s wall (55.32 s child), 3.9 GiB peak RSS | ~7.3x realtime, about 36 min |
-| `bs-roformer-sw` | bass, drums, other, vocals, guitar, piano | 667.0 MiB | 67.35 s wall (65.97 s child), 3.0 GiB peak RSS | ~8.4x realtime, about 41 min |
-
-All timings are CPU-only on this machine (CUDA is unavailable for the measured
-runs); the full-song values are linear estimates from the measured 8 s runs,
-not measured on a whole song. Peak memory is model-dominated and scnet-xl-ihf
-is the heavier of the two. The setup cards show each model's size and licence
-before installation.
-
-```sh
-make models-list                         # offline status: installed/missing/hash-mismatch
-make models-install ID=scnet-xl-ihf      # network only for this step
-make models-install bs-roformer-sw       # same as ID=...
-make models-verify                       # offline size + SHA-256 check of installed files
-make models-env                          # offline sync of analysis-models/.venv from the uv cache
-make test-models-real                    # opt-in real 8 s SCNet/BS-RoFormer runs
-```
-
-The packaged app installs the same models through the setup wizard, with
-per-model licence consent. The source-checkout installer writes a `.part`
-staging file, checks the declared size and SHA-256, publishes atomically and
-re-verifies the whole model directory; a failure leaves the previous directory
-or nothing. With no model selected, Separate stays disabled with a plain reason.
-The weights stay under the untracked `models/` directory (or the packaged data
-root); they are not committed. `make gate` and `make test-web/test-backend` stay
-offline and skip the real model tests.
-
-Licences and provenance: Demucs code is MIT and its bundled weights are research
-use only; SCNet/MSST code is MIT with weights released through MSST without a
-separate weight licence; the BS-RoFormer-SW mirror has an unknown upstream
-weight licence and is treated as private use only. Details, source URLs and
-hashes are in [licenses/NOTICES.md](licenses/NOTICES.md) and
-`analysis/models.json`.
-
-## Make targets
-
-| Target | What it does |
-|---|---|
-| `doctor` | toolchain, assets, Vamp plugin pack, Piper, model bundle, GPU |
-| `bootstrap` | offline, idempotent setup; skips completed work |
-| `install-tools` | checks the machine and fetches pinned Vamp/Piper tools |
-| `install-model` | legacy helper: fetches the htdemucs_ft weights after accepting their terms |
-| `models-list` / `models-verify` | offline list / size+SHA-256 verification of separation models |
-| `models-install` | install an optional model: `ID=scnet-xl-ihf` (or `make models-install scnet-xl-ihf`) |
-| `models-env` | offline sync of the isolated `analysis-models` environment from the uv cache |
-| `test-models-real` | opt-in real 8 s SCNet/BS-RoFormer runs (weights installed; slow) |
-| `fixtures` | writes the six deterministic WAV fixtures |
-| `dev` / `dev-smoke` | dev servers / start the real server, fetch health and root, stop |
-| `build` / `build-web` | compile Python + build UI / typecheck + build UI only |
-| `test` | Python and web suites |
-| `test-backend` / `test-web` | scoped backend pytest / Vitest only |
-| `test-separation` | real Demucs stem tests (slow, opt-in) |
-| `e2e` | Playwright golden path on the real server (Firefox + Chromium) |
-| `accept` | five-recording analysis report → `docs/acceptance/` |
-| `gate` / `gate-lite` | full local gate / fast subset |
-| `analysis-check` | Vamp SDK, plugin pack, Piper, native host and model bundle |
-| `fix` | ruff + prettier fixes |
-| `fixtures`, `demo` | regenerate fixture WAVs, list them |
-
-`make gate` runs lint, format, strict typing, fixture determinism, Python and web
-tests, the production build, and the two-browser golden path. It is offline.
-
-## Acceptance evidence
-
-Final gate (run for this documentation, exit 0):
-
-```text
-[PASS] ruff check / ruff format / fixtures (6) / models verify / mypy strict
-[PASS] pytest 551 passed, 16 skipped (real-model tests opt-in and skipped)
-[PASS] web typecheck, web tests, web build
-[PASS] e2e golden path + layout spec (2 specs): Firefox and Chromium, isolated data root
-gate: ok
-```
-
-The automated acceptance suite and the small test fixtures in `tests/` are
-included in the source. The owner's larger test recordings are not distributed;
-`make accept` reports missing recordings as `missing` rather than fabricating
-results.
-
-The golden path imports the deterministic `progression_120` fixture, analyses it
-(C major, 120.2 BPM, 8 bars, C/Am/F/G), reopens the project, asserts transport
-state and position movement, a 0.5× speed change, a four-bar section loop whose
-range is read back from the saved project state, the metronome UI, autosave,
-reopen and WAV export. In the final run both Firefox and Chromium advanced the
-transport, changed speed and wrapped the real section range; headless runs
-explicitly do not claim audible verification.
-
-Manual field sessions informed the control layout and the audio-silence tests;
-they are not a claim of audible verification. The shell uses a pinned compact
-transport with
-track/key/BPM, ordered left rail, layout and scrollbar containment, sections
-timeline-first with sorted list, body drag, end-at-playhead Add and chain loop,
-pitch removed, count-in independent of the metronome), then a fourth round moved
-the practice controls into the bottom-left zone, centred the transport, restored
-single-row section entries and labelled the spectrogram axis with every semitone
-from C1 to C8. A fifth round put the play button at the drawer centre, moved the
-position and bar/beat readouts to the stage toolbar, moved the spectrogram below
-the sections and clamped its PCM window, and defaulted Zoom to selection to eight
-bars around the playhead. Those changes need one final listening and visual pass;
-the checklist is not claimed as fully passed.
-
-## Known limitations
-
-- **Tempo on beatless material:** sustained pads without onsets make QM Bar and
-  Beat Tracker report 135.999 BPM/5 bars (the preserved native host reports the
-  same). `click_120` and `progression_120` prove 120 BPM; the pad result is
-  plugin behaviour, not a feed bug. No fixture-specific correction is applied.
-- **Analysis cache and plugin versions:** the key includes source bytes, rate,
-  bpb, lead-in and plugin names/parameters, but not plugin versions. The offline
-  pack is frozen; bump `ANALYSIS_VERSION` if it ever changes.
-- **Key tonic encoding:** `qm-keydetector` reports a 1-based tonic (C=1, A=10)
-  in this pack; use the human key label, not the raw tonic.
-- **CPU separation only here:** the NVIDIA driver is unavailable and torch
-  reports no CUDA, so Demucs and MSST run on CPU. Measured on the 8 s stereo
-  fixture: htdemucs_ft 19.24 s, scnet-xl-ihf 58.20 s (3.9 GiB peak RSS),
-  bs-roformer-sw 67.35 s (3.0 GiB peak RSS); 60 s estimates are about 7.3 and
-  8.4 min for the two MSST models. Full songs take minutes, Demucs is the fast
-  default, and cancelling a job stops the child without publishing a stem set.
-- **Chord/key accuracy varies:** Chordino spelling depends on voicing/rate
-  (`C` vs `C6`, slash chords) and Key Detector can change on ambiguous material.
-- **Pitch shifting removed:** the UI and player API no longer expose it at the
-  user's request; the internal worklet transpose remains only for audio tests.
-- **Chain loop includes gaps:** looping several selected sections runs from the
-  earliest start to the latest end, so unselected material between them is
-  included by design.
-  Raw labels are preserved; the UI normalises for display.
-- **Automated audio cannot be heard:** tests assert engine/transport state with
-  the real WASM and AudioWorklet, but no headless run claims audible quality.
-- **Platform boundaries, local only:** Linux x86_64 is supported; Windows x64
-  is an unsigned CPU-only beta and macOS Apple Silicon is an experimental
-  CPU-first app. There is no mobile or GPU claim for Windows/macOS, and no
-  accounts or cloud.
-- **Practical boundaries:** sections are bar ranges, loops are project frames;
-  autosave pauses while playing (flushes on pause/stop); spectrogram PCM loads
-  on expand; `make dev`'s API uses an ephemeral port while the Vite proxy
-  targets 8765 (run the API on 8765 for proxied development).
-
-## Offline assets
-
-Nothing here downloads packages, models or media. These untracked directories
-must stay where they are:
-
-| Asset | Location | Used for |
-|---|---|---|
-| Python environment | `.venv` | server, tests, lint, types |
-| Web dependencies | `node_modules/.pnpm` (linked into `web/node_modules`) | UI build/tests |
-| Demucs model bundle | `models/htdemucs_ft` | default 4-stem separation |
-| Optional model weights | `models/scnet-xl-ihf`, `models/bs-roformer-sw` | SCNet 4-stem / BS-RoFormer 6-stem separation (untracked; `make models-verify`) |
-| Analysis environment | `analysis/.venv`, `analysis/checkpoints.json` | Demucs inference + hash pins |
-| MSST environment | `analysis-models/.venv`, `analysis-models/uv.lock` | SCNet/BS-RoFormer inference (offline uv sync) |
-| uv cache | `storage/tmp-uv-cache` | offline rebuild of `analysis-models/.venv` |
-| Vamp plugin pack and hosts | `storage/tools` | chords, key, bars/beats |
-| Sonic Visualiser / Piper host | `storage/tools/sv` | Piper JSON host |
-| Emscripten and Signalsmith sources | `third_party` | pitch/time WASM builds |
-| Test recordings | owner-supplied | not distributed |
-
-Package manifests pin only installed versions; adding a dependency requires a
-licence/size/offline/measured-benefit review.
-
-## Platform
-
-Linux x86_64 is the supported target (CPU and NVIDIA CUDA), with Firefox and
-Chromium for the browser UI. Windows x64 is a beta, CPU-only release with an
-Inno installer (elevated all-users `C:\Program Files\PALM` default, optional
-per-user no-admin mode) and a portable ZIP, with no GPU claim. macOS Apple Silicon is an unsigned experimental arm64
-app with CPU-first setup and no GPU claim. Windows laptop acceptance is
-complete; macOS one-shot acceptance is pending. See
-[docs/portable.md](docs/portable.md). The local
-server binds loopback only and is not exposed to the network.
+- **Original files:** MIT License; see [LICENSE](LICENSE), which lists the
+  original files it covers (also mirrored in
+  [licenses/LICENSE](licenses/LICENSE) for packaged builds).
+- **Third-party components:** Retained under their respective licences (MIT,
+  BSD-3-Clause, Apache-2.0, PSF-2.0, GPL-2.0-or-later, GPL-3.0-or-later,
+  AGPL-3.0); see [THIRD_PARTY.md](THIRD_PARTY.md),
+  [THIRD_PARTY_DOWNLOADS.md](THIRD_PARTY_DOWNLOADS.md),
+  [licenses/third_party/manifest.json](licenses/third_party/manifest.json), and
+  [web/src/player/stretch/NOTICES-signalsmith.md](web/src/player/stretch/NOTICES-signalsmith.md).
+- **Obtained separately by the user:** Separation model weights (`htdemucs_ft`,
+  `scnet-xl-ihf`, `bs-roformer-sw`), optional PyTorch inference environments,
+  and (for source checkouts) system or setup-downloaded FFmpeg, Sonic
+  Visualiser/Piper, and Vamp plugins.

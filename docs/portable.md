@@ -16,11 +16,12 @@ tests, `.git` and virtual environments are not bundled.
 | Windows | **Beta** | x64 | CPU only | No CUDA/GPU support |
 | macOS | **Experimental** | Apple Silicon arm64 | CPU-first | No CUDA/GPU support |
 
-Linux is the supported platform. The Windows build is an unsigned beta for a
-normal user account; Windows acceptance is pending the laptop checklist at
-[docs/acceptance/windows-beta.md](acceptance/windows-beta.md). The macOS build
-is an unsigned, non-notarized experimental app for Apple Silicon; it has no
-stable-support claim until the one-shot checklist at
+Linux is the supported platform. The Windows build is an unsigned CPU-only beta
+whose owner-laptop acceptance checklist has been exercised (see
+[docs/acceptance/windows-beta.md](acceptance/windows-beta.md)); it remains a
+beta, not a stable or GPU release. The macOS build is an unsigned,
+non-notarized experimental app for Apple Silicon; it has no stable-support
+claim until the one-shot checklist at
 [docs/acceptance/macos-experimental.md](acceptance/macos-experimental.md) is
 completed. Do not describe either as stable, signed, notarized or GPU-capable.
 
@@ -288,10 +289,10 @@ The downloaded size/SHA-256 must match the registry pins.
 
 ## Troubleshooting first-run failures
 
-- **ffmpeg missing / import fails**: open **Setup** and install managed
-  media tools; setup downloads/verifies FFmpeg and FFprobe under the data root.
-  Do not install a system FFmpeg as the normal fix; `PALM_FFMPEG` overrides are
-  advanced only.
+- **ffmpeg missing / import fails**: reinstall the packaged build (which
+  bundles FFmpeg/FFprobe under `tools/ffmpeg`) or, in an unbundled checkout,
+  open **Setup** to verify managed media tools. `PALM_FFMPEG` and
+  `PALM_FFPROBE` overrides are advanced only.
 - **Not enough disk / disk check fails**: free space under the data root; setup
   requires 5 GiB. Models are installed one at a time; remove unused models with
   `make models-*` only in source mode, or delete their directories in the data
@@ -370,9 +371,9 @@ the source or dependency set changed.
 
 ## AppImageLauncher
 
-PALM no longer ships an AppImage. The setup installer downloads the upstream
-Sonic Visualiser AppImage and extracts it into the data root itself; a desktop
-AppImage integration tool such as AppImageLauncher is not required. If an old
-AppImageLauncher intercepts the download during setup on a particular desktop,
-disable that integration for the setup run or install the tools manually under
-`<data>/tools`.
+PALM no longer ships an AppImage. In unbundled Linux builds or source
+checkouts where the optional Sonic Visualiser AppImage is downloaded by setup,
+PALM extracts it into the data root itself; a desktop AppImage integration tool
+such as AppImageLauncher is not required. If an old AppImageLauncher intercepts
+the download during setup on a particular desktop, disable that integration for
+the setup run or install the tools manually under `<data>/tools`.

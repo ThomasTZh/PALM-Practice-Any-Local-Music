@@ -19,3 +19,32 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+Scope of this licence
+
+This MIT licence applies only to the original files authored for PALM in this
+repository:
+
+- `src/basseparate/`
+- `web/` (excluding `web/src/player/stretch/dist/` and third-party licence
+  texts under `web/src/panels/setup/licences/`)
+- `analysis/` and `analysis-models/`
+- `scripts/`
+- `tests/` (including the generated synthetic fixtures under `tests/fixtures/`)
+- `packaging/` (excluding upstream licence texts under
+  `packaging/bundled-tools/licenses/`)
+- `.github/workflows/`
+- `docs/`
+- `assets/`
+- Root configuration and documentation files: `README.md`, `THIRD_PARTY.md`,
+  `THIRD_PARTY_DOWNLOADS.md`, `Makefile`, `pyproject.toml`, `uv.lock`,
+  `package.json`, `pnpm-workspace.yaml`, `palm.cmd`, `.editorconfig`,
+  `.gitignore`, `.node-version`, `.npmrc`, `.python-version`
+
+Third-party components, compiled WebAssembly modules in
+`web/src/player/stretch/dist/`, upstream licence texts in `licenses/third_party/`,
+`packaging/bundled-tools/licenses/`, and `web/src/panels/setup/licences/`,
+downloaded tools, and separation model weights remain under their own licences.
+See `THIRD_PARTY.md` and `licenses/third_party/manifest.json`.

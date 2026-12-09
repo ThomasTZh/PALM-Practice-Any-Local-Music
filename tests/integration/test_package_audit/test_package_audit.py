@@ -33,16 +33,12 @@ def test_no_third_party_binary_or_model_is_tracked() -> None:
         ".zip",
         ".tar.gz",
     )
-    allowed = {"packaging/windows/PALM.exe"}
-    offenders = [
-        name for name in tracked if name.lower().endswith(forbidden) and name not in allowed
-    ]
+    offenders = [name for name in tracked if name.lower().endswith(forbidden)]
     assert offenders == []
-    # The one first-party exception must stay buildable from committed source.
+    # The Windows native launcher stays buildable from committed source (not tracked as a binary).
     windows = ROOT / "packaging" / "windows"
     assert (windows / "palm_launcher.c").is_file()
     assert (windows / "build_launcher.ps1").is_file()
-    assert (windows / "PALM.exe").is_file()
 
 
 def test_built_packages_contain_no_tools_or_models() -> None:
