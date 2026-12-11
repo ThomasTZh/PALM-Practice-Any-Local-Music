@@ -127,13 +127,6 @@ class DoctorLayout:
     def analysis_python(self) -> Path:
         if self.runtime is not None:
             if self.runtime.packaged:
-                from basseparate.setup.environments import repair_relocated_venv
-
-                for variant in ("cuda", "cpu", "demucs"):
-                    repair_relocated_venv(
-                        self.runtime.environments_root / variant,
-                        self.runtime.bundled_python,
-                    )
                 if self.runtime.msst_python.is_file():
                     return self.runtime.msst_python
                 return self.runtime.demucs_python
@@ -305,13 +298,30 @@ def _check_python() -> DoctorCheck:
     return _check("python", "Python", True, f"Python {version}; {', '.join(modules)} importable")
 
 
-def _check_model_bundle(layout: DoctorLayout) -> DoctorCheck:
+def _check_model_bundle(
+    layout: DoctorLayout,
+    *,
+    model_states: tuple[ModelState, ...] = (),
+    required: bool = True,
+) -> DoctorCheck:
+    installed_models = [state for state in model_states if state.installed]
+    if installed_models:
+        names = ", ".join(state.entry.id for state in installed_models)
+        return _check(
+            "model_bundle",
+            "Separation model bundle",
+            True,
+            f"{len(installed_models)} of {len(model_states)} declared models installed ({names})",
+            required=required,
+            path=Path(installed_models[0].model_dir),
+        )
     if not layout.model_dir.is_dir():
         return _check(
             "model_bundle",
             "Demucs model bundle",
             False,
             f"missing {layout.model_dir}",
+            required=required,
             path=layout.model_dir,
         )
     checkpoints = sorted(
@@ -321,11 +331,20 @@ def _check_model_bundle(layout: DoctorLayout) -> DoctorCheck:
     ok = len(checkpoints) == 4 and preset.is_file()
     preset_state = "present" if preset.is_file() else "missing"
     detail = f"{len(checkpoints)} checkpoints; preset {preset_state}"
-    return _check("model_bundle", "Demucs model bundle", ok, detail, path=layout.model_dir)
+    return _check(
+        "model_bundle",
+        "Demucs model bundle",
+        ok,
+        detail,
+        required=required,
+        path=layout.model_dir,
+    )
 
 
 def _check_plugin_pack(layout: DoctorLayout) -> DoctorCheck:
-    plugin = layout.vamp_plugins / f"qm-vamp-plugins{plugin_suffix()}"
+    suffix = plugin_suffix()
+    qm_plugin = layout.vamp_plugins / f"qm-vamp-plugins{suffix}"
+    chordino_plugin = layout.vamp_plugins / f"nnls-chroma{suffix}"
     if not layout.vamp_plugins.is_dir():
         return _check(
             "vamp_plugins",
@@ -335,12 +354,21 @@ def _check_plugin_pack(layout: DoctorLayout) -> DoctorCheck:
             path=layout.vamp_plugins,
         )
     plugins = sorted(layout.vamp_plugins.glob(plugin_glob()))
-    plugin_state = "present" if plugin.is_file() else "missing"
+    qm_present = qm_plugin.is_file()
+    chordino_present = chordino_plugin.is_file()
+    require_chordino = WINDOWS or MACOS
+    ok = qm_present and (chordino_present if require_chordino else True)
+    qm_state = "present" if qm_present else "missing"
+    chordino_state = "present" if chordino_present else "missing"
+    detail = (
+        f"{len(plugins)} plugin libraries; qm-vamp-plugins{suffix} {qm_state}; "
+        f"nnls-chroma{suffix} {chordino_state}"
+    )
     return _check(
         "vamp_plugins",
         "Vamp plugin pack",
-        plugin.is_file(),
-        f"{len(plugins)} plugin libraries; qm-vamp-plugins{plugin_suffix()} {plugin_state}",
+        ok,
+        detail,
         path=layout.vamp_plugins,
     )
 
@@ -406,13 +434,14 @@ def _check_piper(layout: DoctorLayout) -> DoctorCheck:
     )
 
 
-def _check_analysis(layout: DoctorLayout) -> DoctorCheck:
+def _check_analysis(layout: DoctorLayout, *, required: bool = True) -> DoctorCheck:
     if not layout.analysis_python.is_file():
         return _check(
             "analysis_venv",
             "Analysis virtualenv",
             False,
             f"missing {layout.analysis_python}",
+            required=required,
             path=layout.analysis_python,
         )
     return _check(
@@ -420,6 +449,7 @@ def _check_analysis(layout: DoctorLayout) -> DoctorCheck:
         "Analysis virtualenv",
         True,
         str(layout.analysis_python),
+        required=required,
         path=layout.analysis_python,
     )
 
@@ -457,6 +487,46 @@ def diagnose(
         layout = DoctorLayout.default(data_root)
     probe = tool_probe if tool_probe is not None else default_tool_probe
     gpu = gpu_probe if gpu_probe is not None else default_gpu_probe
+    model_states: tuple[ModelState, ...] = ()
+    registry_check: DoctorCheck | None = None
+    registry_path = layout.analysis_dir / "models.json"
+    if registry_path.is_file():
+        try:
+            registry = load_registry(registry_path)
+            model_states = verify_registry(
+                registry,
+                layout.models_root,
+                app_root=layout.app_root,
+            )
+            registry_check = _check(
+                "model_registry",
+                "Separation model registry",
+                True,
+                f"{len(model_states)} models declared",
+                required=False,
+                path=registry_path,
+            )
+        except ModelRegistryError as error:
+            registry_check = _check(
+                "model_registry",
+                "Separation model registry",
+                False,
+                str(error),
+                required=False,
+                path=registry_path,
+            )
+    packaged = layout.runtime is not None and layout.runtime.packaged
+    any_env_dir = packaged and any(
+        (layout.runtime.environments_root / variant).exists()  # type: ignore[union-attr]
+        for variant in ("cuda", "cpu", "demucs")
+    )
+    any_model_installed = (
+        any(state.installed for state in model_states) or layout.model_dir.is_dir()
+    )
+    # In packaged installs, users who skip separation setup still have a fully
+    # functional playback + chord/beat analysis studio; only require the
+    # separation venv and model bundle once separation setup has been initiated.
+    separation_required = (not packaged) or any_env_dir or any_model_installed
     checks: list[DoctorCheck] = [
         _check_python(),
         _tool_check(
@@ -482,10 +552,14 @@ def diagnose(
             tool_probe=probe,
         ),
         _directory_check(layout, "data_root", "Data directory", layout.data_root, required=True),
-        _check_model_bundle(layout),
+        _check_model_bundle(
+            layout,
+            model_states=model_states,
+            required=separation_required,
+        ),
         _check_plugin_pack(layout),
         _check_sonic_annotator(layout) if (WINDOWS or MACOS) else _check_piper(layout),
-        _check_analysis(layout),
+        _check_analysis(layout, required=separation_required),
         _directory_check(layout, "vamp_sdk", "Vamp SDK", layout.vamp_sdk, required=False),
         _check_native_host(layout),
         _directory_check(layout, "emsdk", "Emscripten SDK", layout.emsdk, required=False),
@@ -498,48 +572,19 @@ def diagnose(
         ),
         _check_recordings(layout),
     ]
-    model_states: tuple[ModelState, ...] = ()
-    registry_path = layout.analysis_dir / "models.json"
-    if registry_path.is_file():
-        try:
-            registry = load_registry(registry_path)
-            model_states = verify_registry(
-                registry,
-                layout.models_root,
-                app_root=layout.app_root,
-            )
+    if registry_check is not None:
+        checks.append(registry_check)
+        for state in model_states:
+            entry = state.entry
             checks.append(
                 _check(
-                    "model_registry",
-                    "Separation model registry",
-                    True,
-                    f"{len(model_states)} models declared",
+                    f"model:{entry.id}",
+                    f"Separation model {entry.name}",
+                    state.installed,
+                    f"{state.status}; {len(entry.labels)} stems; {entry.engine}; "
+                    f"{format_size(entry.size_bytes)}; {state.detail}",
                     required=False,
-                    path=registry_path,
-                )
-            )
-            for state in model_states:
-                entry = state.entry
-                checks.append(
-                    _check(
-                        f"model:{entry.id}",
-                        f"Separation model {entry.name}",
-                        state.installed,
-                        f"{state.status}; {len(entry.labels)} stems; {entry.engine}; "
-                        f"{format_size(entry.size_bytes)}; {state.detail}",
-                        required=False,
-                        path=Path(state.model_dir),
-                    )
-                )
-        except ModelRegistryError as error:
-            checks.append(
-                _check(
-                    "model_registry",
-                    "Separation model registry",
-                    False,
-                    str(error),
-                    required=False,
-                    path=registry_path,
+                    path=Path(state.model_dir),
                 )
             )
     gpu_ok, gpu_detail = gpu()

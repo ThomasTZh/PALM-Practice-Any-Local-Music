@@ -27,22 +27,31 @@ this build.
 
 ## First launch
 
-The app is unsigned (ad-hoc signed only) and not notarized. On macOS 15
-(Sequoia) and newer:
+The Experimental app is **unsigned (ad-hoc signed only) and not notarized**.
+When downloaded through Safari, Chrome, or Firefox, macOS attaches the
+`com.apple.quarantine` attribute recursively to `PALM.app` and its nested
+Python, `uv`, and Vamp `.dylib` binaries.
+
+On macOS 15 (Sequoia) and newer, **System Settings > Privacy & Security > Open
+Anyway** approves only the top-level bundle and may still block nested ad-hoc
+libraries or executables loaded by `PALM.app`. Until Apple Developer ID signing
+and notarization are added:
 
 1. Open the DMG and drag `PALM.app` onto **Applications** (or `~/Applications`).
-2. Double-click `PALM.app`. When macOS shows the unidentified-developer dialog,
-   click **Done**.
-3. Open **System Settings > Privacy & Security**, scroll to **Security**, click
-   **Open Anyway** next to PALM, authenticate, and click **Open**.
-4. After this one-time approval, `PALM.app` launches normally on double-click.
-
-Troubleshooting appendix (optional terminal alternative only if needed):
+2. Clear quarantine once in Terminal:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/PALM.app
-open /Applications/PALM.app
 ```
+
+(Use `~/Applications/PALM.app` if you installed into your user Applications folder.)
+
+3. Double-click `PALM.app` in Finder. After this one-time quarantine removal,
+   `PALM.app` launches directly with no Terminal window.
+
+You can also try **System Settings > Privacy & Security > Open Anyway** first,
+but if macOS displays a library-load or developer verification error for a
+nested binary, run the `xattr` command above.
 
 To remove PALM, quit it (click **Quit** or press `Cmd+Q`) and move `PALM.app`
 to the Trash; projects, models and tools remain in

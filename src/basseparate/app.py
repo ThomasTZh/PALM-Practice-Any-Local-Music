@@ -21,7 +21,7 @@ from basseparate import __version__, analysis_jobs, setup, stems
 from basseparate.api import export_routes, import_routes, job_routes, project_routes
 from basseparate.api.errors import install_error_handlers
 from basseparate.api.import_routes import register_import_job
-from basseparate.config import Settings
+from basseparate.config import Settings, runtime_paths
 from basseparate.jobs import JobManager
 from basseparate.projects import ProjectStore
 from basseparate.setup.service import SetupService
@@ -62,6 +62,15 @@ def create_app(
 ) -> FastAPI:
     settings = settings if settings is not None else Settings()
     paths = settings.data_paths.ensure()
+    active_runtime = runtime_paths(data_root=settings.data_dir)
+    if active_runtime.packaged:
+        from basseparate.setup.environments import repair_relocated_venv
+
+        for variant in ("cuda", "cpu", "demucs"):
+            repair_relocated_venv(
+                active_runtime.environments_root / variant,
+                active_runtime.bundled_python,
+            )
     store = ProjectStore(paths.projects)
     jobs = JobManager()
     register_import_job(jobs, settings=settings, paths=paths, store=store)

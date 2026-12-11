@@ -64,7 +64,11 @@ from basseparate.peaks import (
     decode_peaks,
     encode_peaks,
 )
-from basseparate.platform_support import fsync_directory, hidden_process_kwargs
+from basseparate.platform_support import (
+    fsync_directory,
+    isolated_process_kwargs,
+    terminate_subprocess_tree,
+)
 from basseparate.projects import Project, ProjectStore, RevisionConflict
 
 DEFAULT_MODEL_ID = "htdemucs_ft"
@@ -105,7 +109,7 @@ MODEL_METRICS: dict[str, dict[str, object]] = {
 DEFAULT_WINDOW_SECONDS = 120.0
 DEFAULT_OVERLAP_SECONDS = 8.0
 DEFAULT_SHIFTS = 0
-CANCEL_GRACE_SECONDS = 10.0
+CANCEL_GRACE_SECONDS = 2.0
 STDERR_TAIL_LIMIT = 4096
 READ_POLL_SECONDS = 0.1
 BINARY_MEDIA_TYPE = "application/octet-stream"
@@ -819,6 +823,8 @@ def separate_asset(
     environment = dict(os.environ)
     environment.pop("PYTHONHOME", None)
     environment.pop("PYTHONEXECUTABLE", None)
+    environment.pop("TCL_LIBRARY", None)
+    environment.pop("TK_LIBRARY", None)
     environment.update(
         {
             "HF_HUB_OFFLINE": "1",
@@ -831,7 +837,11 @@ def separate_asset(
     process: subprocess.Popen[bytes] | None = None
     published = False
     started = time.monotonic()
-    deadline = started + timeout_seconds
+    effective_timeout = timeout_seconds
+    if entry.engine == "msst" and device != "cuda" and timeout_seconds >= 3600.0:
+        duration_seconds = frames / float(sample_rate)
+        effective_timeout = max(timeout_seconds, min(14400.0, duration_seconds * 20.0))
+    deadline = started + effective_timeout
     child_error: str | None = None
     cancelled = False
     try:
@@ -844,7 +854,7 @@ def separate_asset(
             stderr=stderr_stream,
             env=environment,
             bufsize=0,
-            **hidden_process_kwargs(),
+            **isolated_process_kwargs(),
         )
         if process.stdout is None:
             raise StemError("separation worker exposed no stdout")
@@ -855,8 +865,7 @@ def separate_asset(
                 cancelled = True
                 break
             if time.monotonic() > deadline:
-                process.kill()
-                process.wait()
+                terminate_subprocess_tree(process, grace_seconds=0.0)
                 raise StemError("separation timed out" + _stderr_tail(stderr_stream))
             event, eof = _read_worker_line(lines, deadline)
             if event is None:
@@ -886,24 +895,15 @@ def separate_asset(
         if cancelled:
             with contextlib.suppress(OSError):
                 cancel_path.write_text("cancel\n", encoding="utf-8")
-            # Send SIGTERM in addition to cancel.flag so workers that trap
-            # SIGTERM (such as MSST, which does not poll cancel.flag) exit
-            # cleanly within the 2 s cancellation budget instead of waiting
-            # for CANCEL_GRACE_SECONDS before SIGKILL.
-            if process.poll() is None:
-                with contextlib.suppress(OSError):
-                    process.terminate()
-            try:
-                process.wait(timeout=CANCEL_GRACE_SECONDS)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+            # Terminate the worker's process group (SIGTERM -> SIGKILL after
+            # CANCEL_GRACE_SECONDS) so CPU-bound PyTorch workers cannot outlive
+            # server shutdown or orphan child processes.
+            terminate_subprocess_tree(process, grace_seconds=CANCEL_GRACE_SECONDS)
             raise StemsCancelled("separation cancelled")
         try:
             code = process.wait(timeout=max(1.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired as error:
-            process.kill()
-            process.wait()
+            terminate_subprocess_tree(process, grace_seconds=0.0)
             raise StemError("separation timed out" + _stderr_tail(stderr_stream)) from error
         tail = _stderr_tail(stderr_stream)
         if code == 2:
@@ -942,8 +942,7 @@ def separate_asset(
         return replace(result, cached=False)
     finally:
         if process is not None and process.poll() is None:
-            process.kill()
-            process.wait()
+            terminate_subprocess_tree(process, grace_seconds=0.0)
         if not published:
             shutil.rmtree(stage, ignore_errors=True)
         stderr_stream.close()

@@ -581,4 +581,108 @@ describe("AudioContext autoplay resume and hardware sampleRate (C1, C2)", () => 
     expect(transport.state).toBe("playing");
     transport.dispose();
   });
+
+  it("resumes the worklet (and count-in) when play() is called during seeking (H1)", async () => {
+    const { transport, node } = await makeRig();
+    transport.setCountIn(1);
+    node.clear();
+
+    // Reproduces replay-after-end and stem-ready auto-resume: seek() followed
+    // immediately by play() while stateValue is synchronously "seeking".
+    transport.seek(0);
+    expect(transport.state).toBe("seeking");
+    transport.play();
+    expect(node.messagesOf("resume")).toHaveLength(0);
+
+    await finishSeek(node);
+    expect(transport.state).toBe("playing");
+    expect(node.messagesOf("count-in")).toHaveLength(1);
+    expect(node.messagesOf("resume")).toHaveLength(1);
+
+    // Seeking while ALREADY playing must not re-trigger count-in or duplicate resume.
+    node.clear();
+    transport.seek(RATE);
+    await finishSeek(node);
+    expect(transport.state).toBe("playing");
+    expect(node.messagesOf("count-in")).toHaveLength(0);
+    expect(node.messagesOf("resume")).toHaveLength(0);
+
+    // After natural track end, replay (seek(0) + play()) must pause on end and resume cleanly.
+    node.clear();
+    node.post({ type: "ended", generation: 1 });
+    expect(transport.state).toBe("paused");
+    expect(node.messagesOf("pause")).toHaveLength(1);
+    node.clear();
+    transport.seek(0);
+    transport.play();
+    await finishSeek(node);
+    expect(transport.state).toBe("playing");
+    expect(node.messagesOf("count-in")).toHaveLength(1);
+    expect(node.messagesOf("resume")).toHaveLength(1);
+    transport.dispose();
+  });
+
+  it("pauses cleanly when Safari AudioContext transitions to interrupted or suspended (H1)", async () => {
+    const listeners = new Set<() => void>();
+    const context: AudioContextLike = {
+      currentTime: 0,
+      sampleRate: 48_000,
+      state: "running",
+      destination: null,
+      resume: () => {
+        context.state = "running";
+        return Promise.resolve();
+      },
+      addEventListener: (_type, listener) => {
+        listeners.add(listener);
+      },
+      removeEventListener: (_type, listener) => {
+        listeners.delete(listener);
+      },
+    };
+    const node = new FakeNode();
+    const transport = new PcmTransport({
+      contextFactory: () => context,
+      workletFactory: () => node,
+      fetchBytes: async (_url, start, end) => applyRange(BYTES, start, end),
+      workerFactory: null,
+      stretchBytes: new ArrayBuffer(8),
+      prebufferFrames: 1024,
+      lookaheadFrames: 2048,
+      chunkFrames: 1024,
+      preRollFrames: 0,
+      capacityFrames: 4096,
+    });
+    await transport.load({
+      url: "memory://source",
+      sampleRate: RATE,
+      channelCount: 2,
+      frameCount: FRAMES,
+    });
+    transport.play();
+    expect(transport.state).toBe("playing");
+    node.clear();
+
+    // Simulate macOS Safari audio route interruption (e.g. AirPods disconnect / lid close).
+    context.state = "interrupted";
+    for (const listener of listeners) listener();
+    expect(transport.state).toBe("paused");
+    expect(node.messagesOf("pause")).toHaveLength(1);
+
+    // Explicit Play resumes cleanly.
+    node.clear();
+    transport.play();
+    expect(transport.state).toBe("playing");
+    expect(node.messagesOf("resume")).toHaveLength(1);
+
+    // Also handle running -> suspended transition.
+    node.clear();
+    context.state = "suspended";
+    for (const listener of listeners) listener();
+    expect(transport.state).toBe("paused");
+    expect(node.messagesOf("pause")).toHaveLength(1);
+
+    transport.dispose();
+    expect(listeners.size).toBe(0);
+  });
 });

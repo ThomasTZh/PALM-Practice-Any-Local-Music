@@ -330,9 +330,27 @@ jobs:
               Path(os.environ["SONIC_FIXTURE"]),
               cache_dir=Path(os.environ["SONIC_CACHE"]),
               backend=default_backend(),
+              bpb=4,
           )
           assert result.bpm > 0 and result.key.label and len(result.chords) >= 2
-          print("bundled Sonic analysis ok", result.bpm, result.key.label, len(result.chords), len(result.grid.beats))
+          result_3 = analyze_file(
+              Path(os.environ["SONIC_FIXTURE"]),
+              cache_dir=Path(os.environ["SONIC_CACHE"]) / "bpb3",
+              backend=default_backend(),
+              bpb=3,
+          )
+          assert result_3.grid.bpb == 3, result_3.grid
+          assert len(result_3.grid.bars) > len(result.grid.bars), (
+              len(result_3.grid.bars),
+              len(result.grid.bars),
+          )
+          print(
+              "bundled Sonic analysis ok",
+              result.bpm,
+              result.key.label,
+              len(result.chords),
+              f"bars(4/4)={len(result.grid.bars)} bars(3/4)={len(result_3.grid.bars)}",
+          )
           PY
       - name: LaunchServices, space-in-path, -psn_*, and read-only DMG smoke
         shell: bash
@@ -343,18 +361,20 @@ jobs:
           spaced_root=$(mktemp -d)/"PALM Test Dir"
           dmg_mnt=$(mktemp -d)
           dmg_data=$(mktemp -d)
+          win_data=$(mktemp -d)
           default_data="$HOME/Library/Application Support/palm"
           mkdir -p "$spaced_root"
           rm -rf "$default_data"
           cleanup() {
             if [ -x "$spaced_root/PALM.app/Contents/MacOS/palm" ]; then
               "$spaced_root/PALM.app/Contents/MacOS/palm" --stop --data-dir "$default_data" >/dev/null 2>&1 || true
+              "$spaced_root/PALM.app/Contents/MacOS/palm" --stop --data-dir "$win_data" >/dev/null 2>&1 || true
             fi
             if [ -x "$dmg_mnt/PALM.app/Contents/MacOS/palm" ]; then
               "$dmg_mnt/PALM.app/Contents/MacOS/palm" --stop --data-dir "$dmg_data" >/dev/null 2>&1 || true
             fi
             hdiutil detach "$dmg_mnt" -quiet || true
-            rm -rf "$(dirname "$spaced_root")" "$dmg_mnt" "$dmg_data" "$default_data"
+            rm -rf "$(dirname "$spaced_root")" "$dmg_mnt" "$dmg_data" "$win_data" "$default_data"
           }
           trap cleanup EXIT
 
@@ -403,6 +423,32 @@ jobs:
 
           terminals_after=$(pgrep -x Terminal | wc -l | tr -d ' ' || true)
           test "$terminals_after" -le "$terminals_before"
+
+          # Real --window Finder-equivalent smoke via Contents/MacOS/palm (C1 + H4):
+          # verifies dlopen(libpython3.11) + TCL_LIBRARY/TK_LIBRARY + real ControlWindow
+          # + real LauncherController.start() on background thread + SIGTERM --stop cleanup.
+          PALM_NO_GUI_ALERT=1 "$app/Contents/MacOS/palm" --window --no-browser --port 0 --data-dir "$win_data" >/tmp/palm-window.out 2>&1 &
+          win_pid=$!
+          for _ in $(seq 1 120); do
+            [ -f "$win_data/run/server.json" ] && break
+            kill -0 "$win_pid" 2>/dev/null || break
+            sleep 0.5
+          done
+          if [ ! -f "$win_data/run/server.json" ]; then
+            echo "=== /tmp/palm-window.out ==="
+            cat /tmp/palm-window.out || true
+            echo "=== win_data/logs/launcher.log ==="
+            cat "$win_data/logs/launcher.log" 2>/dev/null || true
+            exit 1
+          fi
+          win_url=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["url"])' "$win_data/run/server.json")
+          curl -fsS "${win_url%/}/api/health" | grep -q '"status":"ok"'
+          "$app/Contents/MacOS/palm" --doctor --data-dir "$win_data"
+          "$app/Contents/MacOS/palm" --stop --data-dir "$win_data"
+          for _ in $(seq 1 40); do [ ! -f "$win_data/run/server.json" ] && break; sleep 0.25; done
+          test ! -f "$win_data/run/server.json"
+          wait "$win_pid" || true
+          echo "Real --window ControlWindow + LauncherController + SIGTERM smoke ok"
 
           # Launch directly from read-only mounted DMG (models App Translocation read-only contract).
           for attempt in 1 2 3 4 5 6; do
@@ -508,18 +554,24 @@ jobs:
           print(f".DS_Store tolerance ok for {target['id']}")
           PY
 
-          if [ "${{ matrix.model }}" = "htdemucs_ft" ]; then
-            # Verify --doctor and /api/doctor report ok on a healthy packaged macOS install (M1).
+          # Verify --doctor and /api/doctor report ok for BOTH Demucs and MSST-only installs (M4).
+          if [ "${{ matrix.model }}" = "htdemucs_ft" ] || [ "${{ matrix.model }}" = "scnet-xl-ihf" ]; then
             "$app/Contents/MacOS/palm" --doctor --data-dir "$data_dir"
             DOCTOR_JSON=$(curl -fsS "${url%/}/api/doctor") python -c 'import json, os; doc = json.loads(os.environ["DOCTOR_JSON"]); assert doc["status"] == "ok" and doc["ok"] is True, doc; print("packaged macOS /api/doctor ok")'
+          fi
 
-            # Relocate read-only PALM.app after setup and verify dangling venv symlinks auto-heal (H1).
+          if [ "${{ matrix.model }}" = "htdemucs_ft" ]; then
+            # Relocate read-only PALM.app after setup and verify:
+            # 1) --doctor stays strictly read-only on a dangling venv (M4),
+            # 2) booting the relocated PALM.app auto-heals the dangling venv symlinks (H1).
             "$app/Contents/MacOS/palm" --stop --data-dir "$data_dir"
             for _ in $(seq 1 40); do [ ! -f "$data_dir/run/server.json" ] && break; sleep 0.25; done
             chmod u+w "$app"
             mv "$app" "$moved_dir/PALM.app"
             moved_app="$moved_dir/PALM.app"
             chmod a-w "$moved_app"
+            test ! -e "$data_dir/environments/cpu/bin/python"
+            ! "$moved_app/Contents/MacOS/palm" --doctor --data-dir "$data_dir" >/dev/null
             test ! -e "$data_dir/environments/cpu/bin/python"
             "$moved_app/Contents/MacOS/palm" --console --no-browser --no-terminal --port 0 --data-dir "$data_dir" >/tmp/palm-moved.out 2>&1 &
             for _ in $(seq 1 120); do [ -f "$data_dir/run/server.json" ] && break; sleep 0.5; done

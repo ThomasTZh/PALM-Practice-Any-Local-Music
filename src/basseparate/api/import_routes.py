@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import re
@@ -218,7 +219,8 @@ async def _import_upload(
         effective_rate = validate_sample_rate_value(sample_rate)
         if effective_rate is None:
             effective_rate = parse_sample_rate_text(form.fields.get("sample_rate"))
-        project = import_source(
+        project = await asyncio.to_thread(
+            import_source,
             settings=settings,
             paths=paths,
             store=store,

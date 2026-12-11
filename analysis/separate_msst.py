@@ -405,9 +405,10 @@ def main(argv: list[str] | None = None) -> int:
                     del win_outputs
                 emit({"type": "progress", "stage": "resampling", "fraction": 0.85})
                 safe_weights = np.maximum(weight_sum, 1e-6)[None, :]
-                stems: dict[str, np.ndarray] = {
-                    label: accum[label] / safe_weights for label in entry.labels
-                }
+                for label in entry.labels:
+                    accum[label] /= safe_weights
+                del weight_sum, safe_weights
+                stems: dict[str, np.ndarray] = accum
             else:
                 emit(
                     {
@@ -439,10 +440,13 @@ def main(argv: list[str] | None = None) -> int:
                         args.sample_rate,
                         source_frames,
                     )
+                del outputs
             stage.mkdir(parents=True, exist_ok=True)
             emit({"type": "progress", "stage": "writing", "fraction": 0.9})
-            for label, stem in stems.items():
+            for label in entry.labels:
+                stem = stems.pop(label)
                 _write_stem(stage / f"{label}.f32", stem)
+                del stem
             elapsed = time.monotonic() - started
             peak_rss = peak_rss_kb()
             meta = {

@@ -48,6 +48,14 @@ static int is_regular_file(const char *path) {
     return S_ISREG(st.st_mode);
 }
 
+static int is_directory(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        return 0;
+    }
+    return S_ISDIR(st.st_mode);
+}
+
 static void show_error_alert(const char *header, const char *message) {
     fprintf(stderr, "palm: %s: %s\n", header, message);
     if (isatty(STDERR_FILENO)) {
@@ -205,6 +213,34 @@ static int configure_environment(const char *app_root) {
     (void)unsetenv("DYLD_FALLBACK_LIBRARY_PATH");
     (void)unsetenv("TCL_LIBRARY");
     (void)unsetenv("TK_LIBRARY");
+
+    /* Explicitly bind Tcl/Tk scripts inside the bundled Python tree so
+     * embedded dlopen(libpython3.11.dylib) never resolves init.tcl relative
+     * to Contents/MacOS/palm. */
+    static const char *const tcl_candidates[] = {
+        "python/lib/tcl9.0",
+        "python/lib/tcl8.6",
+    };
+    for (size_t i = 0; i < sizeof(tcl_candidates) / sizeof(tcl_candidates[0]); ++i) {
+        char tcl_dir[PATH_MAX * 2];
+        if (join_path(tcl_dir, sizeof(tcl_dir), app_root, tcl_candidates[i]) &&
+            is_directory(tcl_dir)) {
+            (void)setenv("TCL_LIBRARY", tcl_dir, 1);
+            break;
+        }
+    }
+    static const char *const tk_candidates[] = {
+        "python/lib/tk9.0",
+        "python/lib/tk8.6",
+    };
+    for (size_t i = 0; i < sizeof(tk_candidates) / sizeof(tk_candidates[0]); ++i) {
+        char tk_dir[PATH_MAX * 2];
+        if (join_path(tk_dir, sizeof(tk_dir), app_root, tk_candidates[i]) &&
+            is_directory(tk_dir)) {
+            (void)setenv("TK_LIBRARY", tk_dir, 1);
+            break;
+        }
+    }
     return 1;
 }
 

@@ -436,14 +436,19 @@ def export_mixdown(
         temporary.unlink(missing_ok=True)
         raise
 
-    payload = destination.read_bytes()
+    hasher = hashlib.sha256()
+    total_bytes = 0
+    with destination.open("rb") as digest_handle:
+        while chunk := digest_handle.read(1 << 20):
+            hasher.update(chunk)
+            total_bytes += len(chunk)
     return MixdownResult(
         path=destination,
         frames=frames,
         sample_rate=sample_rate,
         channels=channels,
-        bytes=len(payload),
-        sha256=hashlib.sha256(payload).hexdigest(),
+        bytes=total_bytes,
+        sha256=hasher.hexdigest(),
         layer_ids=tuple(layer.id for layer in layers),
     )
 

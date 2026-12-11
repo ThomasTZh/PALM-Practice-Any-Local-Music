@@ -116,6 +116,7 @@ class JobManager:
         self._cancel_events: dict[str, threading.Event] = {}
         self._runners: dict[str, JobRunner] = {}
         self._threads: dict[str, threading.Thread] = {}
+        self._shutting_down = threading.Event()
 
     def register(self, kind: str, runner: JobRunner) -> None:
         with self._lock:
@@ -175,7 +176,8 @@ class JobManager:
         return self._update(job_id, message="cancellation requested")
 
     def cancel_all(self, *, wait_timeout: float = 5.0) -> int:
-        """Cancel every active job and wait briefly for worker threads to clean up."""
+        """Cancel every active job, close SSE streams, and wait briefly for cleanup."""
+        self._shutting_down.set()
         with self._lock:
             active_ids = [
                 job_id for job_id, job in self._jobs.items() if job.state not in TERMINAL_STATES
@@ -274,7 +276,11 @@ class JobManager:
                 last_change = time.monotonic()
                 if job.state in TERMINAL_STATES:
                     return
+            elif self._shutting_down.is_set():
+                return
             elif time.monotonic() - last_change >= self.heartbeat_seconds:
                 yield heartbeat()
                 last_change = time.monotonic()
+            if self._shutting_down.is_set():
+                return
             await asyncio.sleep(self.poll_seconds)

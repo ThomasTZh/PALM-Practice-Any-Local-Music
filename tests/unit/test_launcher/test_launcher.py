@@ -743,3 +743,30 @@ def test_open_url_in_browser_uses_usr_bin_open_on_macos(
     monkeypatch.setattr(launcher.subprocess, "run", fake_run)
     assert launcher.open_url_in_browser("http://127.0.0.1:4321/") is True
     assert seen == [["/usr/bin/open", "http://127.0.0.1:4321/"]]
+
+
+def test_show_macos_window_error_suppresses_timeout_expired(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("PALM_NO_GUI_ALERT", raising=False)
+    monkeypatch.setattr(launcher.shutil, "which", lambda name: "/usr/bin/osascript")
+
+    def slow_run(*_args: object, **_kwargs: object) -> Any:
+        raise launcher.subprocess.TimeoutExpired(["osascript"], 30)
+
+    monkeypatch.setattr(launcher.subprocess, "run", slow_run)
+    launcher._show_macos_window_error(tmp_path / "launcher.log")
+
+
+def test_launcher_environment_strips_tcl_and_tk_library(runtime: RuntimePaths) -> None:
+    env = launcher.launcher_environment(
+        runtime,
+        base={
+            "TCL_LIBRARY": "/opt/tcl",
+            "TK_LIBRARY": "/opt/tk",
+            "PYTHONEXECUTABLE": "/tmp/python",
+        },
+    )
+    assert "TCL_LIBRARY" not in env
+    assert "TK_LIBRARY" not in env
+    assert "PYTHONEXECUTABLE" not in env

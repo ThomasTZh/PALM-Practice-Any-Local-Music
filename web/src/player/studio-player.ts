@@ -174,7 +174,13 @@ export function studioPlayerOptionsFromProject(
     id: string;
     durationSeconds: number;
     asset: { sampleRate: number; channels: number };
-    stems: Array<{ id: string; role?: string; audioUrl?: string }>;
+    stems: Array<{
+      id: string;
+      role?: string;
+      audioUrl?: string;
+      channels?: number;
+      frames?: number;
+    }>;
     grid?: { bpm: number; meter: { numerator: number } } | null;
   },
   extras: {
@@ -202,6 +208,10 @@ export function studioPlayerOptionsFromProject(
       url:
         stem.audioUrl ??
         joinUrl(base, `/api/projects/${project.id}/stems/${label}/pcm`),
+      ...(stem.channels && stem.channels >= 1
+        ? { channelCount: stem.channels }
+        : {}),
+      ...(stem.frames && stem.frames > 0 ? { frameCount: stem.frames } : {}),
     };
   });
   return {

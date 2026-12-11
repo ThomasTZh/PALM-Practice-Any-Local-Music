@@ -410,6 +410,7 @@ def test_windows_bundled_tools_resolve_from_app_payload(
     (app / "tools" / "ffmpeg" / "ffprobe.exe").write_bytes(b"MZ")
     (app / "tools" / "sonic-annotator" / "sonic-annotator.exe").write_bytes(b"MZ")
     (app / "tools" / "vamp-plugins" / "qm-vamp-plugins.dll").write_bytes(b"MZ")
+    (app / "tools" / "vamp-plugins" / "nnls-chroma.dll").write_bytes(b"MZ")
     (app / "tools" / "bundled-tools.json").write_text('{"ffmpeg":{"version":"9.0.2"}}')
     monkeypatch.setattr(platform_support, "WINDOWS", True)
     monkeypatch.setattr(tool_assets, "plugin_suffix", lambda: ".dll")
@@ -420,3 +421,33 @@ def test_windows_bundled_tools_resolve_from_app_payload(
     media = media_tools.media_tools_status(runtime)
     assert media["ffmpeg"]["installed"] is True
     assert media["ffmpeg"]["version"] == "9.0.2"
+
+    # Missing nnls-chroma.dll must mark vamp_plugin_pack as not installed (M4).
+    (app / "tools" / "vamp-plugins" / "nnls-chroma.dll").unlink()
+    assert tools.tools_status(runtime)["vamp_plugin_pack"]["installed"] is False
+
+
+def test_macos_disk_check_uses_important_available_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for M3: APFS purgeable space reported via CoreFoundation avoids false lockout."""
+    from types import SimpleNamespace
+
+    from basseparate.setup import checks
+
+    app = tmp_path / "app"
+    data = tmp_path / "data"
+    app.mkdir()
+    data.mkdir()
+    runtime = RuntimePaths.from_environment(mode="packaged", app_root=app, data_root=data)
+    monkeypatch.setattr(checks, "MACOS", True)
+    monkeypatch.setattr(checks, "WINDOWS", False)
+    monkeypatch.setattr(
+        checks.shutil,
+        "disk_usage",
+        lambda _p: SimpleNamespace(total=100 * 1024**3, used=98 * 1024**3, free=2 * 1024**3),
+    )
+    monkeypatch.setattr(checks, "_macos_important_available_bytes", lambda _p: 20 * 1024**3)
+    report = checks.system_checks(runtime)
+    assert report["disk"]["ok"] is True
+    assert "20480 MiB" in str(report["disk"]["detail"])

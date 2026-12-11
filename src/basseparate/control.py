@@ -12,9 +12,13 @@ from __future__ import annotations
 
 import contextlib
 import json
+import queue
+import signal
 import sys
 import threading
+import traceback
 from collections.abc import Callable
+from types import FrameType
 from typing import Any
 
 from basseparate.launcher import (
@@ -60,6 +64,7 @@ class ControlWindow:
         self._starting = False
         self._quitting = False
         self._start_thread: threading.Thread | None = None
+        self._start_queue: queue.Queue[tuple[str | None, Exception | None]] = queue.Queue()
         self._log_window: Any | None = None
         self._update_action = update_action
         root.title("PALM — Practice Any Local Music")
@@ -133,17 +138,39 @@ class ControlWindow:
                 url = self.controller.start()
             except (LauncherError, OSError) as exc:
                 error = exc
+            except Exception as exc:  # noqa: BLE001 - surface unexpected boot errors in UI
+                error = exc
+                paths = getattr(self.controller, "paths", None)
+                if isinstance(paths, LauncherPaths):
+                    _log_control_error(
+                        paths,
+                        f"palm: unexpected startup failure: {exc}\n{traceback.format_exc()}",
+                    )
             if self._quitting:
                 if url is not None and getattr(self.controller, "owns_instance", True):
                     with contextlib.suppress(Exception):
                         self.controller.stop()
                 return
-            with contextlib.suppress(Exception):
-                self.root.after(0, lambda: self._finish_start(url, error))
+            self._start_queue.put((url, error))
 
         thread = threading.Thread(target=worker, name="palm-control-start", daemon=True)
         self._start_thread = thread
         thread.start()
+        with contextlib.suppress(Exception):
+            self.root.after(50, self._poll_start_queue)
+
+    def _poll_start_queue(self) -> None:
+        """Drain background startup results strictly on the Tk main thread."""
+        if self._quitting:
+            return
+        try:
+            url, error = self._start_queue.get_nowait()
+        except queue.Empty:
+            if self._starting and not self._quitting:
+                with contextlib.suppress(Exception):
+                    self.root.after(50, self._poll_start_queue)
+            return
+        self._finish_start(url, error)
 
     def _finish_start(self, url: str | None, error: Exception | None) -> None:
         self._starting = False
@@ -223,8 +250,18 @@ class ControlWindow:
         if self._quitting:
             return
         self._quitting = True
+        start_thread = self._start_thread
+        was_starting = (
+            start_thread is not None
+            and start_thread.is_alive()
+            and start_thread is not threading.current_thread()
+        )
         try:
             self.controller.stop()
+            if was_starting and start_thread is not None:
+                start_thread.join(timeout=2.0)
+                if getattr(self.controller, "owns_instance", False):
+                    self.controller.stop()
         finally:
             self.root.destroy()
 
@@ -314,14 +351,46 @@ def run_control(
         def update_action() -> str:
             return check_for_updates(paths)
 
-        ControlWindow(
+        window = ControlWindow(
             root,
             controller,
             ttk=ttk,
             tk=tk,
             update_action=update_action,
         )
-        root.mainloop()
+        shutdown_event = threading.Event()
+        previous_handlers: dict[int, Any] = {}
+        if threading.current_thread() is threading.main_thread():
+
+            def _handle_shutdown(_signum: int, _frame: FrameType | None) -> None:
+                shutdown_event.set()
+
+            for sig_name in ("SIGTERM", "SIGINT"):
+                signum = getattr(signal, sig_name, None)
+                if signum is not None:
+                    previous_handlers[signum] = signal.signal(signum, _handle_shutdown)
+
+            def _poll_shutdown() -> None:
+                if window._quitting:
+                    return
+                if shutdown_event.is_set():
+                    window.quit()
+                    return
+                with contextlib.suppress(Exception):
+                    root.after(100, _poll_shutdown)
+
+            with contextlib.suppress(Exception):
+                root.after(100, _poll_shutdown)
+        try:
+            root.mainloop()
+        finally:
+            if threading.current_thread() is threading.main_thread():
+                for signum, previous in previous_handlers.items():
+                    if previous is not None:
+                        signal.signal(signum, previous)
+            if not window._quitting:
+                with contextlib.suppress(Exception):
+                    controller.stop()
         return 0
     except Exception as error:
         message = f"palm: control window failed: {error}; Logs: {paths.server_log}"

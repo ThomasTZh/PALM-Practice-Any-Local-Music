@@ -14,7 +14,12 @@ from pathlib import Path
 from typing import Literal
 
 from basseparate.config import RuntimePaths, runtime_paths
-from basseparate.platform_support import hidden_process_kwargs, venv_python
+from basseparate.platform_support import (
+    hidden_process_kwargs,
+    isolated_process_kwargs,
+    terminate_subprocess_tree,
+    venv_python,
+)
 from basseparate.setup.errors import SetupCancelled, SetupInstallError
 
 EnvVariant = Literal["cpu", "cuda"]
@@ -252,6 +257,7 @@ def _default_run_uv(
         tempfile.TemporaryFile(mode="w+") as stdout_file,
         tempfile.TemporaryFile(mode="w+") as stderr_file,
     ):
+        popen_kwargs = {**isolated_process_kwargs(), **hidden_process_kwargs()}
         process = subprocess.Popen(
             command,
             cwd=cwd,
@@ -259,19 +265,14 @@ def _default_run_uv(
             stdout=stdout_file,
             stderr=stderr_file,
             text=True,
-            **hidden_process_kwargs(),
+            **popen_kwargs,
         )
         if progress is not None:
             progress(0.25, "uv sync running")
         try:
             while process.poll() is None:
                 if cancel is not None and cancel():
-                    process.terminate()
-                    try:
-                        process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait(timeout=5)
+                    terminate_subprocess_tree(process, grace_seconds=2.0)
                     raise SetupCancelled("environment creation cancelled")
                 try:
                     process.wait(timeout=0.1)
@@ -279,8 +280,7 @@ def _default_run_uv(
                     continue
         finally:
             if process.poll() is None:
-                process.kill()
-                process.wait()
+                terminate_subprocess_tree(process, grace_seconds=0.0)
         stdout_file.seek(0)
         stderr_file.seek(0)
         stdout = stdout_file.read()

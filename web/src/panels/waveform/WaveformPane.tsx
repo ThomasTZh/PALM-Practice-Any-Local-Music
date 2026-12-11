@@ -157,9 +157,71 @@ export function WaveformPane({
         }
       }
     }
-    element.addEventListener("wheel", handleWheel, { passive: false });
+    // On macOS Safari, trackpad pinch gestures emit proprietary WebKit
+    // gesturestart/gesturechange events in addition to (or instead of) wheel.
+    // Preventing them suppresses native full-page zoom over the waveform while
+    // smoothly zooming the timeline when wheel+ctrlKey was not already handled.
+    let lastGestureScale = 1;
+    let lastWheelPinchAt = 0;
+    function handleWheelWithStamp(event: WheelEvent): void {
+      if (event.ctrlKey || event.metaKey) {
+        lastWheelPinchAt = Date.now();
+      }
+      handleWheel(event);
+    }
+    function handleGestureStart(event: Event): void {
+      event.preventDefault();
+      const scale = Number((event as { scale?: unknown }).scale);
+      lastGestureScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
+    }
+    function handleGestureChange(event: Event): void {
+      event.preventDefault();
+      // If Safari also delivered a ctrl+wheel event for this pinch, avoid double-zooming.
+      if (Date.now() - lastWheelPinchAt < 60) {
+        const scale = Number((event as { scale?: unknown }).scale);
+        if (Number.isFinite(scale) && scale > 0) {
+          lastGestureScale = scale;
+        }
+        return;
+      }
+      const scale = Number((event as { scale?: unknown }).scale);
+      if (!Number.isFinite(scale) || scale <= 0 || lastGestureScale <= 0) {
+        return;
+      }
+      const ratio = clamp(scale / lastGestureScale, 0.75, 1.35);
+      lastGestureScale = scale;
+      if (Math.abs(ratio - 1) < 1e-4) {
+        return;
+      }
+      const rect = pane.getBoundingClientRect();
+      const width = rect.width > 0 ? rect.width : widthPx;
+      const clientX = Number((event as { clientX?: unknown }).clientX);
+      const anchor = Number.isFinite(clientX)
+        ? clamp(clientX - rect.left, 0, width)
+        : width / 2;
+      onViewportChange(
+        zoomViewport(viewport, durationSeconds, widthPx, ratio, anchor),
+      );
+    }
+    function handleGestureEnd(event: Event): void {
+      event.preventDefault();
+      lastGestureScale = 1;
+    }
+    element.addEventListener("wheel", handleWheelWithStamp, { passive: false });
+    element.addEventListener("gesturestart", handleGestureStart, {
+      passive: false,
+    });
+    element.addEventListener("gesturechange", handleGestureChange, {
+      passive: false,
+    });
+    element.addEventListener("gestureend", handleGestureEnd, {
+      passive: false,
+    });
     return () => {
-      element.removeEventListener("wheel", handleWheel);
+      element.removeEventListener("wheel", handleWheelWithStamp);
+      element.removeEventListener("gesturestart", handleGestureStart);
+      element.removeEventListener("gesturechange", handleGestureChange);
+      element.removeEventListener("gestureend", handleGestureEnd);
     };
   }, [viewport, durationSeconds, widthPx, onViewportChange]);
 

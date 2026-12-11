@@ -148,6 +148,8 @@ def test_native_wrapper_sources_and_desktop_entry() -> None:
         "CFUserNotificationDisplayAlert",
         "TCL_LIBRARY",
         "TK_LIBRARY",
+        "python/lib/tcl9.0",
+        "python/lib/tk9.0",
         "PYTHONHOME",
         "DYLD_LIBRARY_PATH",
         "getpwuid",
@@ -549,3 +551,289 @@ def test_check_for_updates_macos_copy_and_dev_releases_url(paths: LauncherPaths)
 def test_check_for_updates_reports_metadata_error(paths: LauncherPaths) -> None:
     message = control.check_for_updates(paths, open_url=lambda _url: True)
     assert message.startswith("Update check failed")
+
+
+def test_control_window_starts_real_launcher_off_main_thread(paths: LauncherPaths) -> None:
+    """Regression for C1: real LauncherController.start() off main thread must not raise."""
+    import threading
+    import time
+
+    from basseparate.launcher import Launcher
+
+    class Var:
+        def __init__(self, _root: Any, value: str = "") -> None:
+            self.value = value
+
+        def set(self, value: str) -> None:
+            self.value = value
+
+    class Widget:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def grid(self, **_kwargs: Any) -> None:
+            pass
+
+        def configure(self, **_kwargs: Any) -> None:
+            pass
+
+        def delete(self, *_args: Any) -> None:
+            pass
+
+        def insert(self, *_args: Any) -> None:
+            pass
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+    class Root:
+        def __init__(self) -> None:
+            self.destroyed = False
+            self.callbacks: list[Any] = []
+
+        def title(self, _value: str) -> None:
+            pass
+
+        def minsize(self, *_args: Any) -> None:
+            pass
+
+        def protocol(self, *_args: Any) -> None:
+            pass
+
+        def after(self, _delay: int, callback: Any) -> None:
+            self.callbacks.append(callback)
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def destroy(self) -> None:
+            self.destroyed = True
+
+    class Ttk:
+        Frame = Widget
+        Label = Widget
+        Button = Widget
+
+    class Tk:
+        StringVar = Var
+        Toplevel = Widget
+        Text = Widget
+
+    class FakeStream:
+        def __init__(self) -> None:
+            self._lines = iter(["bootstrap: http://127.0.0.1:4321/\n"])
+
+        def __iter__(self) -> FakeStream:
+            return self
+
+        def __next__(self) -> str:
+            return next(self._lines)
+
+        def close(self) -> None:
+            pass
+
+    class FakeProcess:
+        pid = 9999
+
+        def __init__(self) -> None:
+            self.stdout = FakeStream()
+            self.returncode: int | None = None
+            self.terminated = False
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def send_signal(self, _signum: int) -> None:
+            self.terminated = True
+            self.returncode = 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.returncode = 0
+            return 0
+
+        def kill(self) -> None:
+            self.terminated = True
+            self.returncode = -9
+
+    fake_process = FakeProcess()
+    start_tids: list[int] = []
+
+    def popen_factory(_command: list[str], **_kwargs: Any) -> FakeProcess:
+        start_tids.append(threading.get_ident())
+        return fake_process
+
+    controller = LauncherController(
+        paths,
+        open_browser=False,
+        launcher_factory=lambda p, **kw: Launcher(
+            p,
+            popen_factory=popen_factory,
+            startup_timeout=2,
+            state_timeout=0.5,
+            **kw,
+        ),
+        health_check=lambda _url: True,
+        health_timeout=2,
+        sleep=lambda _: None,
+    )
+    root = Root()
+    window = control.ControlWindow(root, controller, ttk=Ttk, tk=Tk)  # type: ignore[arg-type]
+    # Run scheduled _start_in_background on main thread.
+    root.callbacks.pop(0)()
+    assert window._start_thread is not None
+    window._start_thread.join(timeout=5)
+    assert start_tids and start_tids[0] != threading.get_ident()
+    # Drain main-thread poll queue.
+    deadline = time.monotonic() + 2.0
+    while root.callbacks and time.monotonic() < deadline and not window._started:
+        root.callbacks.pop(0)()
+    assert window._started is True
+    assert "Running at http://127.0.0.1:4321/" in window.status.value
+    assert paths.state_file.is_file()
+    window.quit()
+    assert fake_process.terminated is True
+    assert not paths.state_file.exists()
+    assert root.destroyed is True
+
+
+def test_control_window_surfaces_unexpected_startup_error_and_handles_early_quit(
+    paths: LauncherPaths,
+) -> None:
+    """Regression for C1/H4: unexpected errors surface in UI; early quit aborts startup."""
+    import threading
+
+    class Var:
+        def __init__(self, _root: Any, value: str = "") -> None:
+            self.value = value
+
+        def set(self, value: str) -> None:
+            self.value = value
+
+    class Widget:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def grid(self, **_kwargs: Any) -> None:
+            pass
+
+        def configure(self, **_kwargs: Any) -> None:
+            pass
+
+        def delete(self, *_args: Any) -> None:
+            pass
+
+        def insert(self, *_args: Any) -> None:
+            pass
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+    class Root:
+        def __init__(self) -> None:
+            self.destroyed = False
+            self.callbacks: list[Any] = []
+
+        def title(self, _value: str) -> None:
+            pass
+
+        def minsize(self, *_args: Any) -> None:
+            pass
+
+        def protocol(self, *_args: Any) -> None:
+            pass
+
+        def after(self, _delay: int, callback: Any) -> None:
+            self.callbacks.append(callback)
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def destroy(self) -> None:
+            self.destroyed = True
+
+    class Ttk:
+        Frame = Widget
+        Label = Widget
+        Button = Widget
+
+    class Tk:
+        StringVar = Var
+        Toplevel = Widget
+        Text = Widget
+
+    class ExplodingController:
+        def __init__(self, launcher_paths: LauncherPaths) -> None:
+            self.paths = launcher_paths
+            self.owns_instance = True
+
+        def start(self) -> str:
+            raise ValueError("simulated unexpected failure")
+
+        def log_tail(self, _lines: int = 40) -> str:
+            return ""
+
+        def stop(self) -> None:
+            pass
+
+    root = Root()
+    window = control.ControlWindow(
+        root,
+        ExplodingController(paths),  # type: ignore[arg-type]
+        ttk=Ttk,
+        tk=Tk,
+    )
+    root.callbacks.pop(0)()
+    assert window._start_thread is not None
+    window._start_thread.join(timeout=5)
+    root.callbacks.pop(0)()
+    assert window.status.value == "PALM could not start"
+    assert "simulated unexpected failure" in window.detail.value
+    assert "simulated unexpected failure" in paths.launcher_log.read_text(encoding="utf-8")
+
+    # Early quit while worker thread is blocked must stop and join cleanly.
+    entered = threading.Event()
+    release = threading.Event()
+    stopped = threading.Event()
+
+    class BlockingController:
+        def __init__(self, launcher_paths: LauncherPaths) -> None:
+            self.paths = launcher_paths
+            self.owns_instance = True
+
+        def start(self) -> str:
+            entered.set()
+            release.wait(timeout=5.0)
+            return "http://127.0.0.1:4321/"
+
+        def log_tail(self, _lines: int = 40) -> str:
+            return ""
+
+        def stop(self) -> None:
+            stopped.set()
+            release.set()
+
+    root2 = Root()
+    window2 = control.ControlWindow(
+        root2,
+        BlockingController(paths),  # type: ignore[arg-type]
+        ttk=Ttk,
+        tk=Tk,
+    )
+    root2.callbacks.pop(0)()
+    assert entered.wait(timeout=2.0)
+    window2.quit()
+    assert stopped.is_set()
+    assert root2.destroyed is True
+    assert window2._start_thread is not None and not window2._start_thread.is_alive()

@@ -28,3 +28,57 @@ def test_decode_upload_text_recovers_utf8_and_normalizes_apfs_nfd_to_nfc() -> No
 def test_decode_rfc5987_value_decodes_percent_encoded_utf8() -> None:
     assert decode_rfc5987_value("UTF-8''100%25%20Caf%C3%A9.mp3") == "100% Café.mp3"
     assert decode_rfc5987_value("utf-8'en'Track%20%2520%20Demo.wav") == "Track %20 Demo.wav"
+
+
+def test_import_upload_runs_import_source_off_event_loop(
+    tmp_path: object, monkeypatch: object
+) -> None:
+    """Regression for M6: synchronous import_source runs via asyncio.to_thread."""
+    import asyncio
+    import threading
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from basseparate.api import import_routes
+    from basseparate.config import DataPaths, Settings
+
+    root = Path(str(tmp_path))
+    settings = Settings(data_dir=root / "data")
+    paths = DataPaths.from_root(root / "data").ensure()
+    uploaded = root / "sample.wav"
+    uploaded.write_bytes(b"RIFF")
+
+    loop_tid = threading.get_ident()
+    worker_tids: list[int] = []
+
+    async def fake_parse(*_args: object, **_kwargs: object) -> object:
+        return SimpleNamespace(
+            files={"file": SimpleNamespace(path=uploaded, filename="sample.wav")},
+            fields={},
+        )
+
+    def fake_import_source(**_kwargs: object) -> object:
+        worker_tids.append(threading.get_ident())
+        return SimpleNamespace(id="p1")
+
+    monkeypatch.setattr(import_routes, "parse_multipart_upload", fake_parse)  # type: ignore[attr-defined]
+    monkeypatch.setattr(import_routes, "import_source", fake_import_source)  # type: ignore[attr-defined]
+    monkeypatch.setattr(import_routes, "library_entry", lambda p: {"id": p.id})  # type: ignore[attr-defined]
+    monkeypatch.setattr(import_routes, "project_response", lambda p: {"id": p.id})  # type: ignore[attr-defined]
+
+    async def run() -> dict[str, object]:
+        nonlocal loop_tid
+        loop_tid = threading.get_ident()
+        return await import_routes._import_upload(
+            object(),  # type: ignore[arg-type]
+            settings=settings,
+            paths=paths,
+            store=object(),  # type: ignore[arg-type]
+            name=None,
+            sample_rate=None,
+        )
+
+    payload = asyncio.run(run())
+    assert payload == {"entry": {"id": "p1"}, "project": {"id": "p1"}}
+    assert len(worker_tids) == 1
+    assert worker_tids[0] != loop_tid

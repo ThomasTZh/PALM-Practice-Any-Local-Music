@@ -8,9 +8,10 @@ the Mac; fixes belong in the Linux/CI tree and are re-tested there.
 Target time: **45 to 60 minutes**. Stop at 60 minutes, keep the evidence and
 report the blocker rather than extending the session.
 
-This kit tests the unsigned **`PALM.app` control window**. Do not use Terminal,
-a shell, a system installer or an administrator install. The app must be
-usable entirely from the control window and the browser.
+This kit tests the unsigned, un-notarized **`PALM.app` control window**
+(Experimental). Do not use a system installer or an administrator install; once
+macOS quarantine is cleared on first launch (see Step 1), the app must be
+usable entirely from the control window and the browser without Terminal.
 
 ## Artifact and prerequisites
 
@@ -50,15 +51,27 @@ command is required for this kit.
 
 1. In Finder, open the downloaded DMG (or extract the ZIP) and drag `PALM.app`
    onto **Applications** (or `~/Applications`). Do not use `sudo`.
-2. Double-click `PALM.app`. On macOS 15 (Sequoia) and newer, Gatekeeper shows
-   an unidentified-developer warning without a right-click bypass: click
-   **Done**, open **System Settings > Privacy & Security**, scroll to
-   **Security**, click **Open Anyway** next to PALM, authenticate, and click
-   **Open**.
-3. Do not remove quarantine with a terminal command; record the exact
-   Gatekeeper/Privacy dialogs if the graphical approval flow cannot proceed.
-   After this one-time approval, subsequent double-clicks must open `PALM.app`
-   directly.
+2. Double-click `PALM.app`. Because this Experimental build is ad-hoc signed
+   and not Apple-notarized, browser downloads attach `com.apple.quarantine`
+   recursively to `PALM.app` and its bundled Mach-O libraries/executables.
+   On macOS 15 (Sequoia) and newer:
+   - First try the GUI approval flow (**Done** -> **System Settings > Privacy &
+     Security > Security > Open Anyway** -> authenticate -> **Open**) and
+     record whether macOS allows nested `.dylib`/executable loads or blocks
+     them.
+   - If Gatekeeper blocks nested ad-hoc libraries or executables (expected on
+     un-notarized Sequoia builds because **Open Anyway** only approves the
+     top-level app bundle), run the one-time unquarantine command in Terminal:
+
+     ```sh
+     xattr -dr com.apple.quarantine /Applications/PALM.app
+     ```
+
+     (Adjust the path if you dragged `PALM.app` to `~/Applications`.) Record
+     whether `xattr` was needed in `evidence/02-control/gatekeeper.txt`, then
+     close Terminal and double-click `PALM.app` in Finder.
+3. After this one-time quarantine approval/removal, subsequent double-clicks
+   must open `PALM.app` directly with no Terminal window.
 
 Expected:
 
@@ -241,8 +254,9 @@ evidence/macos-experimental/
 
 Mark PASS, FAIL or BLOCKED with the evidence filename:
 
-- [ ] Artifact size/SHA-256 recorded; extraction and launch use no admin and
-      no Terminal.
+- [ ] Artifact size/SHA-256 recorded; extraction uses no admin; Gatekeeper
+      outcome recorded (whether GUI **Open Anyway** succeeded or one-time
+      `xattr -dr com.apple.quarantine` was required for this unsigned build).
 - [ ] `PALM.app` opens the control window with no Terminal; the browser opens.
 - [ ] Licence summary lists every component with licence, source, size and
       Required/Optional; group consents gate installation.
@@ -263,8 +277,9 @@ Mark PASS, FAIL or BLOCKED with the evidence filename:
 - [ ] Check for updates opens the release/download page with instructions.
 - [ ] OS-level removal (Trash) removes PALM.app and keeps the data root; no
       custom Uninstall button is expected.
-- [ ] No Terminal, shell command, manual FFmpeg install or manual plugin copy
-      was required.
+- [ ] Beyond the optional one-time `xattr -dr com.apple.quarantine` step for
+      unsigned Experimental builds, no Terminal, shell command, manual FFmpeg
+      install or manual plugin copy was required.
 
 The target is 45 to 60 minutes total; stop at 60 and report. If any step fails,
 do not debug or patch on the Mac: capture the step, exact GUI text, **View

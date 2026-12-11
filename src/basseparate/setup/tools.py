@@ -87,6 +87,8 @@ def tools_status(runtime: RuntimePaths | None = None) -> dict[str, dict[str, obj
         # Windows analysis requires the bundled 64-bit plugin payload.
         return {}
     executable, plugin = tool_paths(active)
+    chordino = plugin.parent / f"nnls-chroma{plugin_suffix()}"
+    vamp_installed = plugin.is_file() and (selected == "linux" or chordino.is_file())
     return {
         "sonic_visualiser": {
             "name": "Sonic Annotator" if selected != "linux" else "Sonic Visualiser / Piper",
@@ -95,7 +97,7 @@ def tools_status(runtime: RuntimePaths | None = None) -> dict[str, dict[str, obj
             "license": "GPL-2.0-or-later",
         },
         "vamp_plugin_pack": {
-            "installed": plugin.is_file(),
+            "installed": vamp_installed,
             "path": str(plugin),
             "license": "AGPL-3.0 (pack); individual plugins GPL/AGPL",
         },

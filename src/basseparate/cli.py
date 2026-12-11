@@ -173,6 +173,7 @@ def serve(args: argparse.Namespace) -> int:
         log_level=args.log_level,
         access_log=False,
         lifespan="on",
+        timeout_graceful_shutdown=3,
     )
     server = uvicorn.Server(config)
     failure: list[BaseException] = []
@@ -225,18 +226,26 @@ def serve(args: argparse.Namespace) -> int:
         previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
         installed_sigterm = True
 
+    def _begin_shutdown() -> None:
+        jobs = getattr(app.state, "jobs", None)
+        if jobs is not None and hasattr(jobs, "cancel_all"):
+            # Unblock SSE streams and signal active subprocesses before uvicorn
+            # waits for graceful connection teardown.
+            jobs.cancel_all(wait_timeout=0.0)
+        server.should_exit = True
+
     try:
         while thread.is_alive():
             if shutdown_requested.is_set():
                 print("basseparate: stopping (SIGTERM)", file=sys.stderr)
-                server.should_exit = True
-                thread.join(timeout=10)
+                _begin_shutdown()
+                thread.join(timeout=6)
                 break
             thread.join(timeout=0.25)
     except KeyboardInterrupt:
         print("basseparate: stopping", file=sys.stderr)
-        server.should_exit = True
-        thread.join(timeout=10)
+        _begin_shutdown()
+        thread.join(timeout=6)
     finally:
         if installed_sigterm and previous_sigterm is not None:
             signal.signal(signal.SIGTERM, previous_sigterm)

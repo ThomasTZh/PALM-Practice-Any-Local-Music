@@ -277,4 +277,25 @@ describe("WaveformPane follow", () => {
       0,
     );
   });
+
+  it("prevents Safari gesturestart/gesturechange native zoom and zooms smoothly (M5)", () => {
+    const { pane, onViewportChange } = setup();
+    const startEvent = new Event("gesturestart", { cancelable: true });
+    Object.defineProperty(startEvent, "scale", { value: 1 });
+    pane.dispatchEvent(startEvent);
+    expect(startEvent.defaultPrevented).toBe(true);
+
+    const changeEvent = new Event("gesturechange", { cancelable: true });
+    Object.defineProperty(changeEvent, "scale", { value: 1.2 });
+    Object.defineProperty(changeEvent, "clientX", { value: 480 });
+    pane.dispatchEvent(changeEvent);
+    expect(changeEvent.defaultPrevented).toBe(true);
+    expect(onViewportChange).toHaveBeenCalledTimes(1);
+    const next = onViewportChange.mock.calls[0][0] as Viewport;
+    expect(next.secondsPerPixel).toBeLessThan(FIT.secondsPerPixel);
+
+    const endEvent = new Event("gestureend", { cancelable: true });
+    pane.dispatchEvent(endEvent);
+    expect(endEvent.defaultPrevented).toBe(true);
+  });
 });

@@ -74,6 +74,27 @@ describe("separation setup gates", () => {
     expect(gates.canSeparate).toBe(false);
   });
 
+  it("allows import and analysis when low-disk check fails on APFS while still gating separation (M3)", () => {
+    const lowDisk = status({}, "macos");
+    lowDisk.checks = {
+      ffmpeg: { ok: true, status: "ok", detail: "ffmpeg ok" },
+      ffprobe: { ok: true, status: "ok", detail: "ffprobe ok" },
+      glibc: { ok: true, status: "ok", detail: "not required on macOS" },
+      disk: {
+        ok: false,
+        status: "missing",
+        detail: "3000 MiB free; 5120 MiB required",
+      },
+    };
+    const gates = setupGates(lowDisk);
+    expect(gates.canImport).toBe(true);
+    expect(gates.importReason).toBeNull();
+    expect(gates.canAnalyze).toBe(true);
+    expect(gates.analyzeReason).toBeNull();
+    expect(gates.canSeparate).toBe(false);
+    expect(gates.separateReason).toContain("system checks");
+  });
+
   it("disables Separate with a model setup path", () => {
     const gates = setupGates(status({ model_ready: false }));
     expect(gates.canSeparate).toBe(false);

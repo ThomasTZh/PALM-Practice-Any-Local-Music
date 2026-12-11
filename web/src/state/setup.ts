@@ -539,6 +539,13 @@ export function setupGates(status: SetupStatus | null): SetupGates {
   const coreChecksOk = Object.entries(status.checks)
     .filter(([name]) => name !== "ffmpeg" && name !== "ffprobe")
     .every(([, check]) => check.ok);
+  // Reserve the 5 GiB free-disk gate for separation/model downloads so APFS
+  // purgeable-space reporting never blocks importing a song or running analysis.
+  const lightweightChecksOk = Object.entries(status.checks)
+    .filter(
+      ([name]) => name !== "ffmpeg" && name !== "ffprobe" && name !== "disk",
+    )
+    .every(([, check]) => check.ok);
   const mediaReady =
     status.readiness.media_tools_ready ??
     (status.checks.ffmpeg?.ok === true && status.checks.ffprobe?.ok === true);
@@ -553,14 +560,14 @@ export function setupGates(status: SetupStatus | null): SetupGates {
   const separationEnvironmentReason = environmentRepair
     ? "Stem separation needs the installed inference environment repaired. Open Setup and choose Repair environment."
     : "Stem separation needs the CPU or CUDA inference environment. Open Setup to create it.";
-  const canImport = coreChecksOk && mediaReady;
+  const canImport = lightweightChecksOk && mediaReady;
   const windowsAnalysisBlocked =
     status.platform === "windows" &&
     Object.keys(status.tools ?? {}).length === 0;
   // Chord, key, and beat analysis uses Sonic Annotator / Vamp plugins and does
   // not depend on the PyTorch separation environment.
   const canAnalyze =
-    !windowsAnalysisBlocked && coreChecksOk && mediaReady && toolsReady;
+    !windowsAnalysisBlocked && lightweightChecksOk && mediaReady && toolsReady;
   const canSeparate =
     coreChecksOk && mediaReady && environmentReady && modelReady;
   return {
@@ -569,12 +576,12 @@ export function setupGates(status: SetupStatus | null): SetupGates {
     canSeparate,
     importReason: canImport
       ? null
-      : !coreChecksOk
+      : !lightweightChecksOk
         ? "Importing needs the system checks to pass. Open Setup to see what is missing."
         : "Importing needs the managed FFmpeg/FFprobe media tools. Open Setup to install them.",
     analyzeReason: canAnalyze
       ? null
-      : !coreChecksOk
+      : !lightweightChecksOk
         ? "Analysis needs the system checks to pass. Open Setup to get the studio ready."
         : !mediaReady
           ? "Analysis needs the managed FFmpeg/FFprobe media tools. Open Setup to install them."

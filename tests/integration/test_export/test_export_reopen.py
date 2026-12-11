@@ -387,3 +387,22 @@ def test_export_accepts_asset_id_and_explicit_asset_path(client: TestClient, set
     export = client.post(f"/api/projects/{project['id']}/exports", json={})
     assert export.status_code == 201, export.text
     assert export.json()["layers"] == ["bass"]
+
+
+def test_export_download_uses_project_name_and_matches_streamed_sha256(
+    client: TestClient,
+) -> None:
+    """Regression for M6: export uses human-readable title and streamed SHA-256."""
+    import hashlib
+
+    project = import_fixture(client, TONE_44K, "Autumn Leaves Take 2")
+    export = client.post(f"/api/projects/{project['id']}/exports", json={})
+    assert export.status_code == 201, export.text
+    meta = export.json()
+    downloaded = client.get(meta["download_url"])
+    assert downloaded.status_code == 200
+    disposition = downloaded.headers.get("content-disposition", "")
+    assert "Autumn-Leaves-Take-2.wav" in disposition
+    assert project["id"] not in disposition
+    assert len(downloaded.content) == meta["bytes"]
+    assert hashlib.sha256(downloaded.content).hexdigest() == meta["sha256"]
