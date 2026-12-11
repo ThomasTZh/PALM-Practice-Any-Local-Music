@@ -30,6 +30,51 @@ def test_decode_rfc5987_value_decodes_percent_encoded_utf8() -> None:
     assert decode_rfc5987_value("utf-8'en'Track%20%2520%20Demo.wav") == "Track %20 Demo.wav"
 
 
+def test_header_parameter_preserves_semicolons_and_escaped_quotes_in_filenames(
+    tmp_path: object,
+) -> None:
+    """Regression for F10: legal macOS filenames with ';' must not truncate or lose suffix."""
+    import asyncio
+    from pathlib import Path
+
+    from basseparate.api.uploads import header_parameter, parse_multipart_upload
+
+    disposition = 'form-data; name="file"; filename="Bach; Cello Suite No. 1.flac"'
+    assert header_parameter(disposition, "name") == "file"
+    assert header_parameter(disposition, "filename") == "Bach; Cello Suite No. 1.flac"
+
+    escaped = 'form-data; name="file"; filename="Take \\"A\\"; Part 2.wav"'
+    assert header_parameter(escaped, "filename") == 'Take "A"; Part 2.wav'
+
+    boundary = "----PalmTestBoundary"
+    body = (
+        f"--{boundary}\r\n"
+        f"Content-Disposition: {disposition}\r\n"
+        "Content-Type: audio/flac\r\n"
+        "\r\n"
+        "fLaC-payload\r\n"
+        f"--{boundary}--\r\n"
+    ).encode()
+
+    class FakeRequest:
+        headers = {"content-type": f"multipart/form-data; boundary={boundary}"}
+
+        async def stream(self):
+            yield body
+
+    parsed = asyncio.run(
+        parse_multipart_upload(
+            FakeRequest(),  # type: ignore[arg-type]
+            target_dir=Path(str(tmp_path)),
+            max_bytes=1024,
+        )
+    )
+    uploaded = parsed.files["file"]
+    assert uploaded.filename == "Bach; Cello Suite No. 1.flac"
+    assert uploaded.path.suffix == ".flac"
+    assert uploaded.path.read_bytes() == b"fLaC-payload"
+
+
 def test_import_upload_runs_import_source_off_event_loop(
     tmp_path: object, monkeypatch: object
 ) -> None:

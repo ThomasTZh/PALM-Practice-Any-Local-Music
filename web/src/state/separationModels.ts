@@ -110,5 +110,10 @@ export function modelCpuEstimate(
     songSeconds >= 60
       ? `${Math.round(songSeconds / 60)} min`
       : `${Math.round(songSeconds)} s`;
-  return `CPU ${label} min for this ${songLabel} song`;
+  const peakRssMib = model.metrics.peak_rss_mib;
+  const ramNote =
+    typeof peakRssMib === "number" && peakRssMib >= 1024
+      ? ` (~${(peakRssMib / 1024).toFixed(1)} GB RAM)`
+      : "";
+  return `CPU ${label} min for this ${songLabel} song${ramNote}`;
 }

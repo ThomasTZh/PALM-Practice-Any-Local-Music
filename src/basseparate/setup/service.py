@@ -74,6 +74,9 @@ class SetupService:
         state = self.state.load()
         skipped = state.get("skipped") is True
         checks_ok = all(bool(check.get("ok")) for check in checks.values())
+        runtime_checks_ok = all(
+            bool(check.get("ok")) for name, check in checks.items() if name != "disk"
+        )
         env_installed = any(bool(item.get("installed")) for item in environments.values())
         env_complete = any(
             bool(item.get("installed")) and bool(item.get("complete"))
@@ -89,7 +92,10 @@ class SetupService:
         media_ready = media_tools_ready(self.runtime) or (
             bool(checks.get("ffmpeg", {}).get("ok")) and bool(checks.get("ffprobe", {}).get("ok"))
         )
-        ready = checks_ok and env_ready and model_ready and media_ready and not skipped
+        # Keep the 5 GiB free-disk gate in checks_ok for setup downloads, but
+        # do not reopen Setup or lock out local separation once the runtime,
+        # media tools, and at least one model are already installed.
+        ready = runtime_checks_ok and env_ready and model_ready and media_ready and not skipped
         return {
             "mode": self.runtime.mode,
             "platform": platform_name(),

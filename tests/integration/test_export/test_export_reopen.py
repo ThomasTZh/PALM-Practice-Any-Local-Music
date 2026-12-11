@@ -406,3 +406,54 @@ def test_export_download_uses_project_name_and_matches_streamed_sha256(
     assert project["id"] not in disposition
     assert len(downloaded.content) == meta["bytes"]
     assert hashlib.sha256(downloaded.content).hexdigest() == meta["sha256"]
+
+
+def test_export_downmixes_stereo_stem_to_mono_and_preserves_unicode_name(
+    client: TestClient, settings
+) -> None:
+    """Regression for F12: stereo stem onto mono project averages L+R; Unicode names preserved."""
+    project = import_fixture(client, TONE_44K, "Café — 夜曲")
+    assert project["audio"]["channels"] == 1
+    frames = project["audio"]["frames"]
+
+    # Create a stereo stem with L=0.6, R=0.2; downmix must average to 0.4, not drop R (0.6).
+    stem_dir = settings.data_paths.assets / "stem-stereo"
+    stem_dir.mkdir(parents=True, exist_ok=True)
+    stereo = np.empty((frames, 2), dtype="<f4")
+    stereo[:, 0] = 0.6
+    stereo[:, 1] = 0.2
+    (stem_dir / "pcm.f32").write_bytes(stereo.tobytes())
+
+    updated = client.put(
+        f"/api/projects/{project['id']}",
+        json={
+            "document": {
+                "stems": [
+                    {
+                        "id": "bass",
+                        "name": "Bass",
+                        "asset_id": "stem-stereo",
+                        "channels": 2,
+                        "gain": 1.0,
+                    }
+                ]
+            }
+        },
+    )
+    assert updated.status_code == 200, updated.text
+
+    export = client.post(f"/api/projects/{project['id']}/exports", json={})
+    assert export.status_code == 201, export.text
+    meta = export.json()
+    assert "Café" in meta["display_name"]
+    assert "夜曲" in meta["display_name"]
+
+    wav_path = settings.data_paths.root / "exports" / project["id"] / meta["filename"]
+    _rate, channels, wav_frames, samples = read_wav(wav_path)
+    assert channels == 1
+    assert wav_frames == frames
+    assert np.max(np.abs(samples.astype(np.float64) / 32767.0 - 0.4)) < 2 / 32767.0
+
+    downloaded = client.get(meta["download_url"])
+    assert downloaded.status_code == 200
+    assert "filename*=" in downloaded.headers.get("content-disposition", "")

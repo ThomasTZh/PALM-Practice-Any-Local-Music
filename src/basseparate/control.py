@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import queue
 import signal
 import sys
@@ -20,6 +21,7 @@ import traceback
 from collections.abc import Callable
 from types import FrameType
 from typing import Any
+from urllib.request import urlopen
 
 from basseparate.launcher import (
     DEFAULT_PORT,
@@ -63,8 +65,11 @@ class ControlWindow:
         self._started = False
         self._starting = False
         self._quitting = False
+        self._mainloop_active = False
         self._start_thread: threading.Thread | None = None
+        self._stop_thread: threading.Thread | None = None
         self._start_queue: queue.Queue[tuple[str | None, Exception | None]] = queue.Queue()
+        self._stop_done = threading.Event()
         self._log_window: Any | None = None
         self._update_action = update_action
         root.title("PALM — Practice Any Local Music")
@@ -246,22 +251,101 @@ class ControlWindow:
         self.log.insert("end", message + "\n")
         self.log.configure(state="disabled")
 
-    def quit(self) -> None:
-        if self._quitting:
-            return
-        self._quitting = True
+    def _active_jobs_count(self) -> int:
+        """Query the local loopback server for running/queued jobs (bounded, best-effort)."""
+        if not self._started:
+            return 0
+        url = getattr(self.controller, "url", None)
+        if not isinstance(url, str) or not url:
+            return 0
+        try:
+            with urlopen(url.rstrip("/") + "/api/jobs", timeout=0.35) as response:  # noqa: S310
+                payload = json.loads(response.read().decode("utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            return 0
+        jobs = payload.get("jobs", []) if isinstance(payload, dict) else []
+        if not isinstance(jobs, list):
+            return 0
+        return sum(
+            1
+            for item in jobs
+            if isinstance(item, dict) and item.get("state") in {"queued", "running"}
+        )
+
+    def _confirm_quit_if_busy(self) -> bool:
+        """Ask before cancelling active separation/analysis jobs on interactive close."""
+        if os.environ.get("PALM_NO_GUI_ALERT"):
+            return True
+        active = self._active_jobs_count()
+        if active <= 0:
+            return True
+        askyesno = None
+        try:
+            from tkinter import messagebox
+
+            askyesno = messagebox.askyesno
+        except Exception:  # noqa: BLE001
+            return True
+        noun = "job is" if active == 1 else "jobs are"
+        try:
+            return bool(
+                askyesno(
+                    "Quit PALM?",
+                    f"{active} background {noun} still running and will be cancelled.\n\n"
+                    "Quit PALM and stop the local server?",
+                    parent=self.root,
+                )
+            )
+        except Exception:  # noqa: BLE001 - fake/headless Tk roots
+            return True
+
+    def _stop_controller(self) -> None:
         start_thread = self._start_thread
         was_starting = (
             start_thread is not None
             and start_thread.is_alive()
             and start_thread is not threading.current_thread()
         )
+        self.controller.stop()
+        if was_starting and start_thread is not None:
+            start_thread.join(timeout=2.0)
+            if getattr(self.controller, "owns_instance", False):
+                self.controller.stop()
+
+    def _poll_stop_done(self) -> None:
+        if self._stop_done.is_set():
+            with contextlib.suppress(Exception):
+                self.root.destroy()
+            return
+        with contextlib.suppress(Exception):
+            self.root.after(50, self._poll_stop_done)
+
+    def quit(self, *, force: bool = False) -> None:
+        if self._quitting:
+            return
+        if not force and not self._confirm_quit_if_busy():
+            return
+        self._quitting = True
+        if self._mainloop_active:
+            with contextlib.suppress(Exception):
+                self.status.set("Stopping…")
+                self.detail.set("Shutting down the local server and active jobs")
+            self._stop_done.clear()
+
+            def stopper() -> None:
+                try:
+                    self._stop_controller()
+                finally:
+                    self._stop_done.set()
+
+            thread = threading.Thread(target=stopper, name="palm-control-stop", daemon=True)
+            self._stop_thread = thread
+            thread.start()
+            with contextlib.suppress(Exception):
+                self.root.after(50, self._poll_stop_done)
+            return
         try:
-            self.controller.stop()
-            if was_starting and start_thread is not None:
-                start_thread.join(timeout=2.0)
-                if getattr(self.controller, "owns_instance", False):
-                    self.controller.stop()
+            self._stop_controller()
         finally:
             self.root.destroy()
 
@@ -374,7 +458,7 @@ def run_control(
                 if window._quitting:
                     return
                 if shutdown_event.is_set():
-                    window.quit()
+                    window.quit(force=True)
                     return
                 with contextlib.suppress(Exception):
                     root.after(100, _poll_shutdown)
@@ -382,8 +466,12 @@ def run_control(
             with contextlib.suppress(Exception):
                 root.after(100, _poll_shutdown)
         try:
+            window._mainloop_active = True
             root.mainloop()
         finally:
+            window._mainloop_active = False
+            if window._stop_thread is not None and window._stop_thread.is_alive():
+                window._stop_thread.join(timeout=12.0)
             if threading.current_thread() is threading.main_thread():
                 for signum, previous in previous_handlers.items():
                     if previous is not None:

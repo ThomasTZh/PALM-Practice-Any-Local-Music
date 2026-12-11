@@ -25,7 +25,16 @@ def test_default_web_dir_is_the_vite_build_output() -> None:
 
 
 def test_default_sample_rate_is_a_supported_value() -> None:
-    assert DEFAULT_SAMPLE_RATE in {44_100, 48_000, 88_200, 96_000}
+    from basseparate.media import canonical_sample_rate
+
+    assert DEFAULT_SAMPLE_RATE in {44_100, 48_000}
+    assert canonical_sample_rate(44_100) == 44_100
+    assert canonical_sample_rate(48_000) == 48_000
+    assert canonical_sample_rate(88_200) == 44_100
+    assert canonical_sample_rate(96_000) == 48_000
+    assert canonical_sample_rate(176_400) == 44_100
+    assert canonical_sample_rate(192_000) == 48_000
+    assert canonical_sample_rate(96_000, requested_rate=44_100) == 44_100
 
 
 def test_settings_are_immutable_during_use_and_ignore_unknown_env(

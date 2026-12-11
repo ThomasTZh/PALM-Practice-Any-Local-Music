@@ -522,11 +522,12 @@ def _run_attempt(
         )
 
     weights = weights.clamp_min(1e-8)
-    stems = accumulator / weights
+    accumulator /= weights
+    del weights
     out_dir.mkdir(parents=True, exist_ok=True)
     written: list[int] = []
     for index, label in enumerate(labels):
-        stem = stems[index]
+        stem = accumulator[index]
         if sample_rate != MODEL_SAMPLE_RATE:
             stem = convert_audio(stem, MODEL_SAMPLE_RATE, sample_rate, MODEL_CHANNELS)
         if int(stem.shape[-1]) < source_frames:
@@ -535,7 +536,9 @@ def _run_attempt(
         elif int(stem.shape[-1]) > source_frames:
             stem = stem[:, :source_frames]
         _write_stem(out_dir / f"{label}.f32", stem)
+        del stem
         written.append(source_frames)
+    del accumulator
     if len(set(written)) != 1:
         raise RuntimeError(f"stem frame counts differ: {written}")
     return written[0]

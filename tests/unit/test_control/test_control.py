@@ -837,3 +837,153 @@ def test_control_window_surfaces_unexpected_startup_error_and_handles_early_quit
     assert stopped.is_set()
     assert root2.destroyed is True
     assert window2._start_thread is not None and not window2._start_thread.is_alive()
+
+
+def test_control_window_prompts_on_active_jobs_and_stops_async_during_mainloop(
+    paths: LauncherPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for F11: active-job confirmation and non-blocking stop during mainloop."""
+    import threading
+    from tkinter import messagebox
+
+    monkeypatch.delenv("PALM_NO_GUI_ALERT", raising=False)
+
+    class Var:
+        def __init__(self, _root: Any, value: str = "") -> None:
+            self.value = value
+
+        def set(self, value: str) -> None:
+            self.value = value
+
+    class Widget:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def grid(self, **_kwargs: Any) -> None:
+            pass
+
+        def configure(self, **_kwargs: Any) -> None:
+            pass
+
+        def delete(self, *_args: Any) -> None:
+            pass
+
+        def insert(self, *_args: Any) -> None:
+            pass
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+    class Root:
+        def __init__(self) -> None:
+            self.destroyed = False
+            self.callbacks: list[Any] = []
+
+        def title(self, _value: str) -> None:
+            pass
+
+        def minsize(self, *_args: Any) -> None:
+            pass
+
+        def protocol(self, _name: str, _callback: Any) -> None:
+            pass
+
+        def createcommand(self, _name: str, _callback: Any) -> None:
+            pass
+
+        def after(self, _delay: int, callback: Any) -> None:
+            self.callbacks.append(callback)
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def destroy(self) -> None:
+            self.destroyed = True
+
+    class Ttk:
+        Frame = Widget
+        Label = Widget
+        Button = Widget
+
+    class Tk:
+        StringVar = Var
+        Toplevel = Widget
+        Text = Widget
+
+    stop_thread_ids: list[int] = []
+
+    class FakeController:
+        def __init__(self) -> None:
+            self.paths = paths
+            self.url = "http://127.0.0.1:8765"
+            self.stopped = 0
+
+        def stop(self) -> None:
+            stop_thread_ids.append(threading.get_ident())
+            self.stopped += 1
+
+        def log_tail(self, _lines: int = 40) -> str:
+            return ""
+
+    prompts: list[str] = []
+    answer = {"confirm": False}
+    monkeypatch.setattr(
+        messagebox,
+        "askyesno",
+        lambda title, msg, **_kwargs: prompts.append(f"{title}: {msg}") or answer["confirm"],
+    )
+
+    root = Root()
+    controller = FakeController()
+    window = control.ControlWindow(root, controller, ttk=Ttk, tk=Tk)  # type: ignore[arg-type]
+    window._started = True
+    window._mainloop_active = True
+    monkeypatch.setattr(window, "_active_jobs_count", lambda: 1)
+
+    # Declining the active-job prompt leaves PALM running and window visible.
+    window.quit()
+    assert len(prompts) == 1
+    assert "1 background job is still running" in prompts[0]
+    assert controller.stopped == 0
+    assert root.destroyed is False
+
+    # Accepting runs controller.stop() off the main thread and updates status to Stopping.
+    answer["confirm"] = True
+    root.callbacks.clear()
+    window.quit()
+    assert window.status.value == "Stopping…"
+    assert window._stop_thread is not None
+    window._stop_thread.join(timeout=2.0)
+    assert controller.stopped == 1
+    assert stop_thread_ids == [window._stop_thread.ident]
+    assert stop_thread_ids[0] != threading.get_ident()
+    # Polling callback destroys root once stop completes.
+    while root.callbacks and not root.destroyed:
+        root.callbacks.pop(0)()
+    assert root.destroyed is True
+
+
+def test_macos_packaging_guards_for_launcher_plist_and_shell_wrapper() -> None:
+    """Regressions for F3, F8, and F11 in macOS launcher/plist/shell wrapper."""
+    import plistlib
+
+    repo = Path(__file__).resolve().parents[3]
+    launcher_c = (repo / "packaging" / "macos" / "palm_launcher.c").read_text(encoding="utf-8")
+    assert "dlerror()" in launcher_c
+    assert "is_gatekeeper_dlerror" in launcher_c
+    assert "xattr -dr com.apple.quarantine /Applications/PALM.app" in launcher_c
+
+    plist = plistlib.loads(
+        (repo / "packaging" / "macos" / "PALM.app" / "Contents" / "Info.plist").read_bytes()
+    )
+    assert plist.get("NSAppSleepDisabled") is True
+
+    shell_launcher = (repo / "packaging" / "launcher" / "palm").read_text(encoding="utf-8")
+    assert "Darwin" in shell_launcher
+    assert "Library/Application Support/palm" in shell_launcher

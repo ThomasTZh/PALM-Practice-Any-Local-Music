@@ -74,9 +74,9 @@ describe("separation setup gates", () => {
     expect(gates.canSeparate).toBe(false);
   });
 
-  it("allows import and analysis when low-disk check fails on APFS while still gating separation (M3)", () => {
-    const lowDisk = status({}, "macos");
-    lowDisk.checks = {
+  it("keeps import, analysis, and already-installed separation working when low-disk check fails on APFS (M3, F4)", () => {
+    const lowDiskInstalled = status({}, "macos");
+    lowDiskInstalled.checks = {
       ffmpeg: { ok: true, status: "ok", detail: "ffmpeg ok" },
       ffprobe: { ok: true, status: "ok", detail: "ffprobe ok" },
       glibc: { ok: true, status: "ok", detail: "not required on macOS" },
@@ -86,13 +86,22 @@ describe("separation setup gates", () => {
         detail: "3000 MiB free; 5120 MiB required",
       },
     };
-    const gates = setupGates(lowDisk);
-    expect(gates.canImport).toBe(true);
-    expect(gates.importReason).toBeNull();
-    expect(gates.canAnalyze).toBe(true);
-    expect(gates.analyzeReason).toBeNull();
-    expect(gates.canSeparate).toBe(false);
-    expect(gates.separateReason).toContain("system checks");
+    const installedGates = setupGates(lowDiskInstalled);
+    expect(installedGates.canImport).toBe(true);
+    expect(installedGates.importReason).toBeNull();
+    expect(installedGates.canAnalyze).toBe(true);
+    expect(installedGates.analyzeReason).toBeNull();
+    expect(installedGates.canSeparate).toBe(true);
+    expect(installedGates.separateReason).toBeNull();
+
+    // Before a model/env is installed, low disk still gates separation downloads.
+    const lowDiskUninstalled = status({ model_ready: false }, "macos");
+    lowDiskUninstalled.checks = lowDiskInstalled.checks;
+    const uninstalledGates = setupGates(lowDiskUninstalled);
+    expect(uninstalledGates.canImport).toBe(true);
+    expect(uninstalledGates.canAnalyze).toBe(true);
+    expect(uninstalledGates.canSeparate).toBe(false);
+    expect(uninstalledGates.separateReason).toContain("system checks");
   });
 
   it("disables Separate with a model setup path", () => {

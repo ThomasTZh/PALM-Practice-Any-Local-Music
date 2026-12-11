@@ -254,3 +254,36 @@ def test_non_linux_default_is_sonic(monkeypatch: pytest.MonkeyPatch) -> None:
         backend = default_backend()
         assert isinstance(backend, SonicAnnotatorBackend)
         backend.close()
+
+
+def test_analyze_signal_closes_owned_backend_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Regression for F12: analyze_signal closes backends it creates, not caller-owned ones."""
+    closed: list[str] = []
+
+    class ClosingBackend(FakeBackend):
+        def close(self) -> None:
+            closed.append(self.id)
+
+    owned = ClosingBackend("owned")
+    monkeypatch.setattr(analysis_backend, "resolve_backend", lambda b, **_kw: b or owned)
+    signal = np.zeros(8, dtype=np.float32)
+
+    features.analyze_signal(signal, sample_rate=8, source_sha256="c" * 64, cache_dir=tmp_path)
+    assert closed == ["owned"]
+
+    # Cache hit still closes the owned backend cleanly.
+    features.analyze_signal(signal, sample_rate=8, source_sha256="c" * 64, cache_dir=tmp_path)
+    assert closed == ["owned", "owned"]
+
+    # Caller-provided backend must NOT be closed by analyze_signal.
+    caller_owned = ClosingBackend("caller")
+    features.analyze_signal(
+        signal,
+        sample_rate=8,
+        source_sha256="d" * 64,
+        cache_dir=tmp_path,
+        backend=caller_owned,
+    )
+    assert closed == ["owned", "owned"]

@@ -116,8 +116,44 @@ jobs:
           min_os=$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$app/Contents/Info.plist")
           echo "LSMinimumSystemVersion=$min_os"
           test "$min_os" = "12.0"
+          sleep_disabled=$(/usr/libexec/PlistBuddy -c "Print :NSAppSleepDisabled" "$app/Contents/Info.plist")
+          echo "NSAppSleepDisabled=$sleep_disabled"
+          test "$sleep_disabled" = "true"
           test -L "$app_root/python/bin/python3"
           test -s "$app_root/tools/bundled-tools.json"
+
+          # Verify no Mach-O binary or dylib inside PALM.app links /opt/homebrew or /usr/local (F12).
+          APP_PATH="$app" python - <<'PY'
+          import os
+          import subprocess
+          from pathlib import Path
+
+          app = Path(os.environ["APP_PATH"])
+          macho_magics = {
+              b"\xcf\xfa\xed\xfe",
+              b"\xfe\xed\xfa\xcf",
+              b"\xca\xfe\xba\xbe",
+              b"\xbe\xba\xfe\xca",
+          }
+          bad: list[tuple[str, str]] = []
+          checked = 0
+          for path in sorted(app.rglob("*")):
+              if not path.is_file() or path.is_symlink():
+                  continue
+              with path.open("rb") as fh:
+                  magic = fh.read(4)
+              if magic not in macho_magics:
+                  continue
+              checked += 1
+              output = subprocess.check_output(["otool", "-L", str(path)], text=True)
+              for line in output.splitlines()[1:]:
+                  dep = line.strip().split(" ", 1)[0]
+                  if dep.startswith(("/opt/homebrew/", "/usr/local/")):
+                      bad.append((str(path.relative_to(app)), dep))
+          assert checked > 0, "no Mach-O binaries found inside PALM.app"
+          assert not bad, f"non-portable Homebrew/local dylib links: {bad}"
+          print(f"otool -L linkage audit ok: {checked} Mach-O files clean")
+          PY
 
           # Verify Developer ID signatures on bundled FFmpeg/FFprobe were preserved (C4).
           for signed_bin in "$app_root/tools/ffmpeg/ffmpeg" "$app_root/tools/ffmpeg/ffprobe"; do
@@ -531,6 +567,12 @@ jobs:
           }
           trap cleanup EXIT
 
+          if [ "${{ matrix.model }}" = "bs-roformer-sw" ]; then
+            # Exercise the real multi-window memmap CPU overlap-add loop on the 16 s fixture (F8).
+            export PALM_MSST_CPU_WINDOW_SECONDS=8
+            export PALM_MSST_CPU_OVERLAP_SECONDS=2
+          fi
+
           "$app/Contents/MacOS/palm" --console --no-browser --no-terminal --port 0 --data-dir "$data_dir" >/tmp/palm-pipeline.out 2>&1 &
           for _ in $(seq 1 120); do [ -f "$data_dir/run/server.json" ] && break; sleep 0.5; done
           test -f "$data_dir/run/server.json"
@@ -561,11 +603,66 @@ jobs:
           fi
 
           if [ "${{ matrix.model }}" = "htdemucs_ft" ]; then
+            # Verify 96 kHz Hi-Res import downsamples to 48 kHz (F2) and preserves ';' in filenames (F10).
+            hires_wav="${RUNNER_TEMP}/Bach; HiRes 96k.wav"
+            "$app/Contents/Resources/app/tools/ffmpeg/ffmpeg" -y -loglevel error \
+              -f lavfi -i "sine=frequency=440:sample_rate=96000:duration=2" \
+              -ac 2 -ar 96000 -c:a pcm_s16le "$hires_wav"
+            HIRES_WAV="$hires_wav" BASE_URL="$url" python - <<'PY'
+          import json
+          import os
+          import urllib.request
+          from pathlib import Path
+
+          wav_bytes = Path(os.environ["HIRES_WAV"]).read_bytes()
+          boundary = "----PalmMacosHiRes96k"
+          body = (
+              f"--{boundary}\r\n"
+              'Content-Disposition: form-data; name="file"; filename="Bach; HiRes 96k.wav"\r\n'
+              "Content-Type: audio/wav\r\n"
+              "\r\n"
+          ).encode() + wav_bytes + f"\r\n--{boundary}--\r\n".encode()
+          req = urllib.request.Request(
+              os.environ["BASE_URL"].rstrip("/") + "/api/library/import",
+              data=body,
+              headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=60) as resp:
+              payload = json.loads(resp.read().decode("utf-8"))
+          project = payload["project"]
+          assert project["audio"]["sample_rate"] == 48_000, project["audio"]
+          assert project["audio"]["channels"] == 2, project["audio"]
+          assert project["name"] == "Bach; HiRes 96k", project
+          print("96 kHz Hi-Res resample (48 kHz) + semicolon filename import ok")
+          PY
+
             # Relocate read-only PALM.app after setup and verify:
-            # 1) --doctor stays strictly read-only on a dangling venv (M4),
-            # 2) booting the relocated PALM.app auto-heals the dangling venv symlinks (H1).
+            # 1) Copying to a new location while the old bundle STILL EXISTS (mounted DMG / ~/Downloads)
+            #    repoints the venv symlink to the running bundle immediately (F7),
+            # 2) --doctor stays strictly read-only on a dangling venv (M4),
+            # 3) booting the moved PALM.app auto-heals dangling venv symlinks (H1).
             "$app/Contents/MacOS/palm" --stop --data-dir "$data_dir"
             for _ in $(seq 1 40); do [ ! -f "$data_dir/run/server.json" ] && break; sleep 0.25; done
+            copy_app="$moved_dir/PALM-copy.app"
+            cp -R "$app" "$copy_app"
+            "$copy_app/Contents/MacOS/palm" --console --no-browser --no-terminal --port 0 --data-dir "$data_dir" >/tmp/palm-copy.out 2>&1 &
+            for _ in $(seq 1 120); do [ -f "$data_dir/run/server.json" ] && break; sleep 0.5; done
+            test -f "$data_dir/run/server.json"
+            COPY_APP="$copy_app" DATA_DIR="$data_dir" python - <<'PY'
+          import os
+          from pathlib import Path
+
+          venv_py = Path(os.environ["DATA_DIR"]) / "environments" / "cpu" / "bin" / "python"
+          expected = Path(os.environ["COPY_APP"]) / "Contents/Resources/app/python/bin/python3.11"
+          assert venv_py.resolve() == expected.resolve(), (venv_py.resolve(), expected.resolve())
+          print("live-bundle-still-present relocation auto-repair ok (F7)")
+          PY
+            "$copy_app/Contents/MacOS/palm" --stop --data-dir "$data_dir"
+            for _ in $(seq 1 40); do [ ! -f "$data_dir/run/server.json" ] && break; sleep 0.25; done
+            chmod -R u+w "$copy_app"
+            rm -rf "$copy_app"
+
             chmod u+w "$app"
             mv "$app" "$moved_dir/PALM.app"
             moved_app="$moved_dir/PALM.app"
@@ -644,12 +741,38 @@ jobs:
 
           # Analysis must work immediately after "Skip for now" using bundled
           # Sonic Annotator + Vamp without installing the PyTorch CPU env (M2).
+          # Emit JSON alongside list reporter so Playwright annotations (including
+          # WebKit headless AudioContext advance status) are always printed in CI logs.
           BASSEPARATE_E2E_BASE_URL="$url" \
           PLAYWRIGHT_USE_BUNDLED_CHROMIUM=1 \
+          PLAYWRIGHT_JSON_OUTPUT_NAME=/tmp/macos-e2e-results.json \
             pnpm --dir web exec playwright test \
               --config e2e/playwright.config.ts \
               golden-path.spec.ts layout.spec.ts \
-              --project=webkit --project=chromium
+              --project=webkit --project=chromium \
+              --reporter=list,json
+
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          report = json.loads(Path("/tmp/macos-e2e-results.json").read_text(encoding="utf-8"))
+          def walk(suite):
+              for spec in suite.get("specs", []):
+                  for test in spec.get("tests", []):
+                      project = test.get("projectName", "")
+                      annotations = [
+                          f"{a.get('type')}: {a.get('description', '')}"
+                          for a in test.get("annotations", [])
+                      ]
+                      status = test.get("status", "")
+                      note = f" | annotations={annotations}" if annotations else ""
+                      print(f"e2e [{project}] {spec.get('title')} -> {status}{note}")
+              for child in suite.get("suites", []):
+                  walk(child)
+          for suite in report.get("suites", []):
+              walk(suite)
+          PY
       - name: Upload Playwright report on failure
         if: failure()
         uses: actions/upload-artifact@v4

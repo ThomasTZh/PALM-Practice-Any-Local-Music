@@ -127,11 +127,13 @@ verify the SHA-256 checksum, then launch the native control window:
   QM/Chordino Vamp plugins with their licences and source archives; setup
   downloads only the CPU runtime and chosen separation model after consent.
 - **macOS Apple Silicon (unsigned experimental):** Open
-  `PALM-<version>-macos-arm64.dmg`, drag `PALM.app` onto **Applications**, and
-  double-click it. On macOS 15+ when the unidentified-developer warning appears,
-  click **Done**, open **System Settings > Privacy & Security**, scroll to
-  **Security**, click **Open Anyway** next to PALM, authenticate, and click
-  **Open** (one-time approval; subsequent double-clicks open directly).
+  `PALM-<version>-macos-arm64.dmg` and drag `PALM.app` onto **Applications**.
+  Because this experimental build is ad-hoc signed and not notarized, macOS 15+
+  attaches `com.apple.quarantine` to nested libraries/executables on browser
+  downloads and **System Settings > Privacy & Security > Open Anyway** may still
+  block nested libraries. Run once in Terminal:
+  `xattr -dr com.apple.quarantine /Applications/PALM.app`, then double-click
+  `PALM.app` in Finder (subsequent launches open directly with no Terminal).
 
 See [docs/portable.md](docs/portable.md),
 [packaging/release-notes.md](packaging/release-notes.md),

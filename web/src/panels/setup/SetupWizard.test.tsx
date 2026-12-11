@@ -692,12 +692,15 @@ describe("SetupWizard", () => {
     expect(screen.queryByTestId("setup-media-install")).toBeNull();
     expect(screen.queryByTestId("setup-tools-install")).toBeNull();
     expect(screen.queryByLabelText("CUDA environment")).toBeNull();
+    expect(screen.getByTestId("setup-environments")).not.toHaveTextContent(
+      "NVIDIA",
+    );
+    expect(screen.getByLabelText("CPU environment")).toBeChecked();
     expect(screen.getByTestId("setup-tools")).toHaveTextContent(
       "Bundled analysis tools",
     );
     expect(screen.getByTestId("setup-recommended-install")).toBeDisabled();
 
-    fireEvent.click(screen.getByLabelText("CPU environment"));
     fireEvent.click(screen.getByLabelText("Accept CPU environment licence"));
     fireEvent.click(screen.getByLabelText("Accept Demucs htdemucs_ft licence"));
 
@@ -710,5 +713,11 @@ describe("SetupWizard", () => {
     );
     expect(client.startMediaTools).not.toHaveBeenCalled();
     expect(client.startTools).not.toHaveBeenCalled();
+
+    // Skipped banner on macOS accurately states bundled import & analysis are ready (F12).
+    renderWizard(createFakeSetupClient({ ...macStatus, skipped: true }));
+    expect(screen.getByTestId("setup-skipped")).toHaveTextContent(
+      "Importing and analysis are ready with bundled tools",
+    );
   });
 });

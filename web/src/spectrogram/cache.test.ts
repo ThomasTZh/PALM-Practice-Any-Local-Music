@@ -23,14 +23,16 @@ describe("spectrogramCacheKey", () => {
     expect(spectrogramCacheKey(12.5, 640, 1024)).toBe("12.5:640:1024");
   });
 
-  it("keeps different views apart", () => {
+  it("keeps different views and zoom levels apart (F9)", () => {
     const keys = new Set([
       spectrogramCacheKey(0, 1280, 2048),
       spectrogramCacheKey(1, 1280, 2048),
       spectrogramCacheKey(0, 640, 2048),
       spectrogramCacheKey(0, 1280, 1024),
+      spectrogramCacheKey(0, 1280, 2048, 0.1),
+      spectrogramCacheKey(0, 1280, 2048, 0.02),
     ]);
-    expect(keys.size).toBe(4);
+    expect(keys.size).toBe(6);
   });
 });
 

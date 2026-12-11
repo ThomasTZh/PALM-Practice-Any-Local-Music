@@ -76,7 +76,7 @@ export function LibraryPanel({
           <span>{importing ? "Importing…" : "Import"}</span>
           <input
             type="file"
-            accept="audio/*,video/*"
+            accept="audio/*,video/*,.mp3,.wav,.flac,.m4a,.aac,.ogg,.opus,.aif,.aiff,.caf,.wma,.mp4,.mov,.mkv,.webm"
             aria-label="Import recording"
             disabled={importing || !canImport}
             onChange={handleImport}

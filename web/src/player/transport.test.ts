@@ -33,6 +33,7 @@ type Message = Record<string, unknown>;
 class FakeNode implements WorkletNodeLike {
   readonly posted: Message[] = [];
   readonly port: WorkletNodeLike["port"];
+  onprocessorerror: ((event: unknown) => void) | null = null;
   connect(): void {}
   disconnect(): void {}
   constructor() {
@@ -544,8 +545,9 @@ describe("AudioContext autoplay resume and hardware sampleRate (C1, C2)", () => 
     transport.dispose();
   });
 
-  it("keeps transport usable if context.resume() rejects", async () => {
+  it("reverts to paused non-error state if context.resume() rejects or stays suspended (F5)", async () => {
     let resumeCalls = 0;
+    let shouldReject = true;
     const context: AudioContextLike = {
       currentTime: 0,
       sampleRate: 48_000,
@@ -553,7 +555,11 @@ describe("AudioContext autoplay resume and hardware sampleRate (C1, C2)", () => 
       destination: null,
       resume: () => {
         resumeCalls += 1;
-        return Promise.reject(new Error("user gesture required"));
+        if (shouldReject) {
+          return Promise.reject(new Error("user gesture required"));
+        }
+        context.state = "running";
+        return Promise.resolve();
       },
     };
     const node = new FakeNode();
@@ -575,11 +581,109 @@ describe("AudioContext autoplay resume and hardware sampleRate (C1, C2)", () => 
       channelCount: 2,
       frameCount: FRAMES,
     });
+    node.clear();
     transport.play();
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(resumeCalls).toBe(1);
+    expect(transport.state).toBe("paused");
+    expect(transport.error).toBeNull();
+    expect(node.messagesOf("pause").length).toBeGreaterThanOrEqual(1);
+
+    // Safari autoplay can also resolve resume() while leaving context suspended.
+    shouldReject = false;
+    context.resume = () => {
+      resumeCalls += 1;
+      return Promise.resolve();
+    };
+    transport.play();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(resumeCalls).toBe(2);
+    expect(transport.state).toBe("paused");
+    expect(transport.error).toBeNull();
+
+    // Once a user gesture unlocks AudioContext, play() succeeds cleanly.
+    context.resume = () => {
+      resumeCalls += 1;
+      context.state = "running";
+      return Promise.resolve();
+    };
+    transport.play();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(resumeCalls).toBe(3);
     expect(transport.state).toBe("playing");
     transport.dispose();
+  });
+
+  it("transitions to error state when AudioWorklet fires onprocessorerror (F2)", async () => {
+    const { transport, node } = await makeRig();
+    expect(typeof node.onprocessorerror).toBe("function");
+    node.onprocessorerror?.(new Event("processorerror"));
+    expect(transport.state).toBe("error");
+    expect(transport.error).toContain("audio worklet");
+    transport.dispose();
+  });
+
+  it("reuses a shared AudioContext across reloads without re-registering the worklet module (F5)", async () => {
+    let addModuleCalls = 0;
+    let closeCalls = 0;
+    const sharedContext = {
+      currentTime: 0,
+      sampleRate: 48_000,
+      state: "running" as const,
+      destination: null,
+      audioWorklet: {
+        addModule: async () => {
+          addModuleCalls += 1;
+        },
+      },
+      resume: async () => undefined,
+      close: async () => {
+        closeCalls += 1;
+      },
+    } as unknown as AudioContextLike;
+    const prevAudioWorkletNode = (
+      globalThis as unknown as { AudioWorkletNode?: unknown }
+    ).AudioWorkletNode;
+    (globalThis as unknown as { AudioWorkletNode: unknown }).AudioWorkletNode =
+      class MockAudioWorkletNode extends FakeNode {
+        connect(): void {
+          /* noop */
+        }
+      };
+    try {
+      const transport = new PcmTransport({
+        contextFactory: () => sharedContext,
+        fetchBytes: async (_url, start, end) => applyRange(BYTES, start, end),
+        workerFactory: null,
+        stretchBytes: new ArrayBuffer(8),
+        prebufferFrames: 1024,
+        lookaheadFrames: 2048,
+        chunkFrames: 1024,
+        preRollFrames: 0,
+        capacityFrames: 4096,
+      });
+      const source = {
+        url: "memory://source",
+        sampleRate: RATE,
+        channelCount: 2,
+        frameCount: FRAMES,
+      };
+      await transport.load(source);
+      await transport.load(source);
+      expect(addModuleCalls).toBe(1);
+      expect(closeCalls).toBe(0);
+      transport.dispose();
+      expect(closeCalls).toBe(0);
+    } finally {
+      if (prevAudioWorkletNode === undefined) {
+        delete (globalThis as unknown as { AudioWorkletNode?: unknown })
+          .AudioWorkletNode;
+      } else {
+        (
+          globalThis as unknown as { AudioWorkletNode: unknown }
+        ).AudioWorkletNode = prevAudioWorkletNode;
+      }
+    }
   });
 
   it("resumes the worklet (and count-in) when play() is called during seeking (H1)", async () => {

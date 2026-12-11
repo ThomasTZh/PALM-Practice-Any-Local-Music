@@ -54,14 +54,20 @@ rights are used. `palm.cmd` is only the diagnostic fallback in the appendix.
 
 ### macOS experimental
 
-Open the DMG and drag **`PALM.app`** onto the **Applications** shortcut, then
-double-click it. On macOS 15 (Sequoia) and newer, Gatekeeper blocks unsigned
-apps on first launch without a right-click bypass: click **Done** on the
-warning dialog, open **System Settings > Privacy & Security**, scroll to
-**Security**, click **Open Anyway** next to PALM, authenticate, and click
-**Open**. After this one-time approval, `PALM.app` launches directly on
-double-click. Finder starts the control window directly, with no
-Terminal.app window.
+Open the DMG and drag **`PALM.app`** onto the **Applications** shortcut. Because
+this experimental build is ad-hoc signed and not notarized, browser downloads
+attach `com.apple.quarantine` recursively to `PALM.app` and its nested bundled
+libraries/executables. On macOS 15 (Sequoia) and newer, **System Settings >
+Privacy & Security > Open Anyway** approves only the top-level bundle and may
+still block nested ad-hoc libraries; run once in Terminal:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/PALM.app
+```
+
+Then double-click **`PALM.app`** in Finder. After this one-time quarantine
+removal, `PALM.app` launches the control window directly on double-click, with
+no Terminal.app window.
 
 ## Appendix: diagnostic console and recovery commands
 

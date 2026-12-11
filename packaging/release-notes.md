@@ -74,11 +74,13 @@ PyTorch inference environments, recordings, tests, caches or `.git`.
 
 - Asset: `PALM-0.1.0-dev-macos-arm64.zip` or `.dmg`, plus `SHA256SUMS`.
 - Apple Silicon arm64 only. Unsigned (ad-hoc signed) and not notarized. Open
-  the DMG, drag **PALM.app** onto **Applications**, and double-click it. On
-  macOS 15+, click **Done** on the unidentified-developer warning, then open
-  **System Settings > Privacy & Security > Security > Open Anyway**,
-  authenticate, and click **Open** (one-time approval). Optional terminal
-  troubleshooting fallback: `xattr -dr com.apple.quarantine /Applications/PALM.app`.
+  the DMG and drag **PALM.app** onto **Applications**. Because browser
+  downloads attach `com.apple.quarantine` recursively and **Open Anyway** on
+  macOS 15+ approves only the outer app bundle, run
+  `xattr -dr com.apple.quarantine /Applications/PALM.app` once in Terminal
+  (or try **System Settings > Privacy & Security > Open Anyway** first and run
+  `xattr` if macOS blocks nested bundled libraries), then double-click
+  **PALM.app** in Finder.
 - CPU-first setup. No CUDA/GPU claim. FFmpeg/FFprobe, Sonic Annotator and Vamp
   plugins are bundled with licence/source archives; no tool download/UAC and
   they are not external prerequisites.

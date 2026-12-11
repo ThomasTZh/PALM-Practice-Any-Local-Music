@@ -59,9 +59,14 @@ export function SetupWizard({
   onClose,
   pollIntervalMs = 350,
 }: SetupWizardProps) {
+  const availableVariants = (["cpu", "cuda"] as const).filter(
+    (choice) => status.environments[choice] !== undefined,
+  );
+  const singleVariant =
+    availableVariants.length === 1 ? availableVariants[0] : null;
   const [mediaConsent, setMediaConsent] = useState(false);
   const [toolsConsent, setToolsConsent] = useState(false);
-  const [variant, setVariant] = useState<"cpu" | "cuda" | null>(null);
+  const [variant, setVariant] = useState<"cpu" | "cuda" | null>(singleVariant);
   const [environmentConsent, setEnvironmentConsent] = useState<
     "cpu" | "cuda" | null
   >(null);
@@ -83,6 +88,12 @@ export function SetupWizard({
       runTokenRef.current += 1;
     };
   }, []);
+
+  useEffect(() => {
+    if (variant === null && singleVariant !== null) {
+      setVariant(singleVariant);
+    }
+  }, [singleVariant, variant]);
 
   function toggle(list: string[], value: string): string[] {
     return list.includes(value)
@@ -346,7 +357,11 @@ export function SetupWizard({
     status.environments.cpu?.complete !== true &&
     environmentConsent !== "cpu"
   ) {
-    recommendedMissing.push("select CPU and accept its environment licence");
+    recommendedMissing.push(
+      singleVariant === "cpu"
+        ? "accept the CPU environment licence"
+        : "select CPU and accept its environment licence",
+    );
   }
   if (demucs?.installed !== true && !modelConsents.includes("htdemucs_ft")) {
     recommendedMissing.push("accept the Demucs licence");
@@ -426,8 +441,9 @@ export function SetupWizard({
         )}
         {status.skipped && !status.ready && (
           <p className="setup-note" data-testid="setup-skipped">
-            Setup was skipped. Analysis, separation and import stay unavailable
-            until their requirements are installed.
+            {mediaToolsInstalled && toolsInstalled
+              ? "Setup was skipped. Importing and analysis are ready with bundled tools; stem separation stays unavailable until an inference environment and a model are installed."
+              : "Setup was skipped. Analysis, separation and import stay unavailable until their requirements are installed."}
           </p>
         )}
         {error !== null && (
@@ -902,13 +918,12 @@ export function SetupWizard({
         <section className="setup-section" data-testid="setup-environments">
           <h2>Inference environment</h2>
           <p className="setup-note">
-            Choose one PyTorch environment. CPU works everywhere; CUDA needs an
-            NVIDIA GPU and driver.
+            {singleVariant === "cpu"
+              ? "Install the local CPU PyTorch environment for stem separation."
+              : "Choose one PyTorch environment. CPU works everywhere; CUDA needs an NVIDIA GPU and driver."}
           </p>
           <div className="setup-environment-options">
-            {(["cpu", "cuda"] as const)
-              .filter((choice) => status.environments[choice] !== undefined)
-              .map((choice) => (
+            {availableVariants.map((choice) => (
                 <label key={choice} className="setup-environment-card">
                   <input
                     type="radio"

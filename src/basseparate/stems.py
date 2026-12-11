@@ -65,6 +65,7 @@ from basseparate.peaks import (
     encode_peaks,
 )
 from basseparate.platform_support import (
+    MACOS,
     fsync_directory,
     isolated_process_kwargs,
     terminate_subprocess_tree,
@@ -675,6 +676,25 @@ def _read_worker_line(
     return dict(payload), False
 
 
+def _start_macos_sleep_guard(worker_pid: int) -> subprocess.Popen[bytes] | None:
+    """Keep macOS awake during active separation jobs without blocking shutdown."""
+    if not MACOS or worker_pid <= 0:
+        return None
+    caffeinate = Path("/usr/bin/caffeinate")
+    if not caffeinate.is_file():
+        return None
+    try:
+        return subprocess.Popen(
+            [str(caffeinate), "-i", "-w", str(worker_pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **isolated_process_kwargs(),
+        )
+    except OSError:
+        return None
+
+
 def _separation_analysis(runtime: RuntimePaths, engine: str) -> Path:
     if runtime.packaged:
         from basseparate.setup.environments import repair_relocated_venv
@@ -835,6 +855,7 @@ def separate_asset(
     )
     stderr_stream = tempfile.TemporaryFile()  # noqa: SIM115 - spans the child
     process: subprocess.Popen[bytes] | None = None
+    sleep_guard: subprocess.Popen[bytes] | None = None
     published = False
     started = time.monotonic()
     effective_timeout = timeout_seconds
@@ -856,6 +877,7 @@ def separate_asset(
             bufsize=0,
             **isolated_process_kwargs(),
         )
+        sleep_guard = _start_macos_sleep_guard(process.pid)
         if process.stdout is None:
             raise StemError("separation worker exposed no stdout")
         lines = _start_worker_reader(process.stdout)
@@ -943,6 +965,12 @@ def separate_asset(
     finally:
         if process is not None and process.poll() is None:
             terminate_subprocess_tree(process, grace_seconds=0.0)
+        if sleep_guard is not None:
+            if sleep_guard.poll() is None:
+                terminate_subprocess_tree(sleep_guard, grace_seconds=1.0)
+            else:
+                with contextlib.suppress(OSError):
+                    sleep_guard.wait(timeout=0.5)
         if not published:
             shutil.rmtree(stage, ignore_errors=True)
         stderr_stream.close()

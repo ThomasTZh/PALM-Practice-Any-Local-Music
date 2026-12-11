@@ -231,8 +231,30 @@ def _entry(model_id: str, registry_path: Path) -> ModelEntry:
     return entry
 
 
-CPU_WINDOW_SECONDS = 60.0
-CPU_OVERLAP_SECONDS = 6.0
+CPU_WINDOW_SECONDS = 30.0
+CPU_OVERLAP_SECONDS = 4.0
+MEMMAP_NORMALIZE_CHUNK_FRAMES = 524_288
+
+
+def _env_positive_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _close_memmap(array: object) -> None:
+    if isinstance(array, np.memmap):
+        with contextlib.suppress(Exception):
+            array.flush()
+        handle = getattr(array, "_mmap", None)
+        if handle is not None:
+            with contextlib.suppress(Exception):
+                handle.close()
 
 
 def window_schedule(
@@ -327,152 +349,188 @@ def main(argv: list[str] | None = None) -> int:
         input_path = Path(args.input)
         if not input_path.is_file():
             raise MsstError(f"input PCM is missing: {input_path}")
-        raw = np.fromfile(input_path, dtype="<f4")
-        if raw.size == 0 or raw.size % args.channels:
+        input_bytes = input_path.stat().st_size
+        frame_bytes = args.channels * 4
+        if input_bytes == 0 or input_bytes % frame_bytes:
             raise MsstError(f"input PCM is empty or not aligned to {args.channels} channels")
-        audio = raw.reshape(-1, args.channels).T.astype(np.float32, copy=False)
-        source_frames = int(audio.shape[-1])
-        device = resolve_device(args.device, cuda_available=cuda_available())
-        emit({"type": "progress", "stage": "loading", "fraction": 0.05, "model_id": entry.id})
-
+        source_frames = input_bytes // frame_bytes
+        input_mm = np.memmap(
+            input_path, dtype="<f4", mode="r", shape=(source_frames, args.channels)
+        )
         try:
-            from msst.inference import Separator
-        except ImportError as error:
-            raise MsstError(
-                "msst is not importable; run `uv sync --directory analysis-models --offline`"
-            ) from error
+            device = resolve_device(args.device, cuda_available=cuda_available())
+            emit({"type": "progress", "stage": "loading", "fraction": 0.05, "model_id": entry.id})
 
-        # MSST prints model-load chatter on stdout; keep stdout JSONL-only.
-        with contextlib.redirect_stdout(sys.stderr):
-            separator = Separator(
-                config_path=config,
-                checkpoint_path=checkpoint,
-                model_type=model_type,
-                force_cpu=device == "cpu",
-                detailed_progress=False,
-            )
-        try:
-            instruments = tuple(separator.instruments)
-            validate_instruments(entry, instruments)
-            window_frames = int(round(CPU_WINDOW_SECONDS * args.sample_rate))
-            overlap_frames = int(round(CPU_OVERLAP_SECONDS * args.sample_rate))
-            if device == "cpu" and source_frames > window_frames:
-                windows = window_schedule(source_frames, window_frames, overlap_frames)
-                accum = {
-                    label: np.zeros((2, source_frames), dtype=np.float32) for label in entry.labels
-                }
-                weight_sum = np.zeros(source_frames, dtype=np.float32)
-                for idx, (start, end) in enumerate(windows, start=1):
-                    frac = 0.2 + 0.65 * ((idx - 1) / len(windows))
+            try:
+                from msst.inference import Separator
+            except ImportError as error:
+                raise MsstError(
+                    "msst is not importable; run `uv sync --directory analysis-models --offline`"
+                ) from error
+
+            # MSST prints model-load chatter on stdout; keep stdout JSONL-only.
+            with contextlib.redirect_stdout(sys.stderr):
+                separator = Separator(
+                    config_path=config,
+                    checkpoint_path=checkpoint,
+                    model_type=model_type,
+                    force_cpu=device == "cpu",
+                    detailed_progress=False,
+                )
+            try:
+                instruments = tuple(separator.instruments)
+                validate_instruments(entry, instruments)
+                window_seconds = _env_positive_float(
+                    "PALM_MSST_CPU_WINDOW_SECONDS", CPU_WINDOW_SECONDS
+                )
+                overlap_seconds = _env_positive_float(
+                    "PALM_MSST_CPU_OVERLAP_SECONDS", CPU_OVERLAP_SECONDS
+                )
+                window_frames = int(round(window_seconds * args.sample_rate))
+                overlap_frames = int(round(overlap_seconds * args.sample_rate))
+                stage.mkdir(parents=True, exist_ok=True)
+                if device == "cpu" and source_frames > window_frames:
+                    windows = window_schedule(source_frames, window_frames, overlap_frames)
+                    # Back CPU overlap-add accumulators directly by staged
+                    # interleaved .f32 memmaps so 6-stem full-length songs do
+                    # not pin ~1.4+ GB of anonymous RAM on 8 GB Macs.
+                    accum: dict[str, np.memmap[Any, Any]] = {}
+                    try:
+                        for label in entry.labels:
+                            stem_path = stage / f"{label}.f32"
+                            stem_path.unlink(missing_ok=True)
+                            accum[label] = np.memmap(
+                                stem_path, dtype="<f4", mode="w+", shape=(source_frames, 2)
+                            )
+                        weight_sum = np.zeros(source_frames, dtype=np.float32)
+                        for idx, (start, end) in enumerate(windows, start=1):
+                            frac = 0.2 + 0.65 * ((idx - 1) / len(windows))
+                            emit(
+                                {
+                                    "type": "progress",
+                                    "stage": "separating",
+                                    "fraction": round(frac, 4),
+                                    "model_id": entry.id,
+                                    "device": device,
+                                    "window": idx,
+                                    "windows": len(windows),
+                                }
+                            )
+                            window_audio = np.ascontiguousarray(
+                                input_mm[start:end].T, dtype=np.float32
+                            )
+                            with contextlib.redirect_stdout(sys.stderr):
+                                win_outputs = separator.separate(
+                                    window_audio,
+                                    sample_rate=args.sample_rate,
+                                    channels_first=True,
+                                )
+                            del window_audio
+                            w = _window_weights(
+                                end - start,
+                                overlap_frames,
+                                fade_in=start > 0,
+                                fade_out=end < source_frames,
+                            )
+                            for label in entry.labels:
+                                if label not in win_outputs:
+                                    raise MsstError(
+                                        f"{entry.id}: separator returned {sorted(win_outputs)} "
+                                        f"but no {label!r} stem"
+                                    )
+                                stem_win = _normalize_stem(
+                                    win_outputs[label],
+                                    label,
+                                    separator.sample_rate,
+                                    args.sample_rate,
+                                    end - start,
+                                )
+                                accum[label][start:end, :] += (stem_win * w[None, :]).T
+                                del stem_win
+                            weight_sum[start:end] += w
+                            del win_outputs
+                        emit({"type": "progress", "stage": "resampling", "fraction": 0.85})
+                        safe_weights = np.maximum(weight_sum, 1e-6)
+                        del weight_sum
+                        emit({"type": "progress", "stage": "writing", "fraction": 0.9})
+                        for label in entry.labels:
+                            mm = accum[label]
+                            for offset in range(0, source_frames, MEMMAP_NORMALIZE_CHUNK_FRAMES):
+                                stop = min(source_frames, offset + MEMMAP_NORMALIZE_CHUNK_FRAMES)
+                                mm[offset:stop, :] /= safe_weights[offset:stop, None]
+                            mm.flush()
+                        del safe_weights
+                    finally:
+                        for mm in accum.values():
+                            _close_memmap(mm)
+                        accum.clear()
+                else:
                     emit(
                         {
                             "type": "progress",
                             "stage": "separating",
-                            "fraction": round(frac, 4),
+                            "fraction": 0.2,
                             "model_id": entry.id,
                             "device": device,
-                            "window": idx,
-                            "windows": len(windows),
                         }
                     )
+                    audio = np.ascontiguousarray(input_mm.T, dtype=np.float32)
                     with contextlib.redirect_stdout(sys.stderr):
-                        win_outputs = separator.separate(
-                            audio[:, start:end],
+                        outputs = separator.separate(
+                            audio,
                             sample_rate=args.sample_rate,
                             channels_first=True,
                         )
-                    w = _window_weights(
-                        end - start,
-                        overlap_frames,
-                        fade_in=start > 0,
-                        fade_out=end < source_frames,
-                    )
+                    del audio
                     for label in entry.labels:
-                        if label not in win_outputs:
+                        if label not in outputs:
                             raise MsstError(
-                                f"{entry.id}: separator returned {sorted(win_outputs)} "
+                                f"{entry.id}: separator returned {sorted(outputs)} "
                                 f"but no {label!r} stem"
                             )
-                        stem_win = _normalize_stem(
-                            win_outputs[label],
+                    emit({"type": "progress", "stage": "resampling", "fraction": 0.85})
+                    emit({"type": "progress", "stage": "writing", "fraction": 0.9})
+                    for label in entry.labels:
+                        stem = _normalize_stem(
+                            outputs.pop(label),
                             label,
                             separator.sample_rate,
                             args.sample_rate,
-                            end - start,
+                            source_frames,
                         )
-                        accum[label][:, start:end] += stem_win * w[None, :]
-                    weight_sum[start:end] += w
-                    del win_outputs
-                emit({"type": "progress", "stage": "resampling", "fraction": 0.85})
-                safe_weights = np.maximum(weight_sum, 1e-6)[None, :]
-                for label in entry.labels:
-                    accum[label] /= safe_weights
-                del weight_sum, safe_weights
-                stems: dict[str, np.ndarray] = accum
-            else:
-                emit(
-                    {
-                        "type": "progress",
-                        "stage": "separating",
-                        "fraction": 0.2,
-                        "model_id": entry.id,
-                        "device": device,
-                    }
+                        _write_stem(stage / f"{label}.f32", stem)
+                        del stem
+                    del outputs
+                elapsed = time.monotonic() - started
+                peak_rss = peak_rss_kb()
+                meta = {
+                    "status": "complete",
+                    "model_id": entry.id,
+                    "labels": list(entry.labels),
+                    "frames": source_frames,
+                    "sample_rate": args.sample_rate,
+                    "channels": 2,
+                    "device": device,
+                    "elapsed_seconds": round(elapsed, 3),
+                    "peak_rss_kb": peak_rss,
+                    "engine": "msst",
+                    "model_type": model_type,
+                }
+                (stage / "meta.json").write_text(
+                    json.dumps(meta, indent=2) + "\n", encoding="utf-8"
                 )
-                with contextlib.redirect_stdout(sys.stderr):
-                    outputs = separator.separate(
-                        audio,
-                        sample_rate=args.sample_rate,
-                        channels_first=True,
-                    )
-                emit({"type": "progress", "stage": "resampling", "fraction": 0.85})
-                stems = {}
+                out_dir.mkdir(parents=True, exist_ok=True)
                 for label in entry.labels:
-                    if label not in outputs:
-                        raise MsstError(
-                            f"{entry.id}: separator returned {sorted(outputs)} "
-                            f"but no {label!r} stem"
-                        )
-                    stems[label] = _normalize_stem(
-                        outputs[label],
-                        label,
-                        separator.sample_rate,
-                        args.sample_rate,
-                        source_frames,
-                    )
-                del outputs
-            stage.mkdir(parents=True, exist_ok=True)
-            emit({"type": "progress", "stage": "writing", "fraction": 0.9})
-            for label in entry.labels:
-                stem = stems.pop(label)
-                _write_stem(stage / f"{label}.f32", stem)
-                del stem
-            elapsed = time.monotonic() - started
-            peak_rss = peak_rss_kb()
-            meta = {
-                "status": "complete",
-                "model_id": entry.id,
-                "labels": list(entry.labels),
-                "frames": source_frames,
-                "sample_rate": args.sample_rate,
-                "channels": 2,
-                "device": device,
-                "elapsed_seconds": round(elapsed, 3),
-                "peak_rss_kb": peak_rss,
-                "engine": "msst",
-                "model_type": model_type,
-            }
-            (stage / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-            out_dir.mkdir(parents=True, exist_ok=True)
-            for label in entry.labels:
-                (stage / f"{label}.f32").replace(out_dir / f"{label}.f32")
-            (stage / "meta.json").replace(out_dir / "meta.json")
-            stage.rmdir()
-            emit({"type": "done", **meta})
-            return EXIT_OK
+                    (stage / f"{label}.f32").replace(out_dir / f"{label}.f32")
+                (stage / "meta.json").replace(out_dir / "meta.json")
+                stage.rmdir()
+                emit({"type": "done", **meta})
+                return EXIT_OK
+            finally:
+                with contextlib.suppress(Exception):
+                    separator.close()
         finally:
-            with contextlib.suppress(Exception):
-                separator.close()
+            _close_memmap(input_mm)
     except Terminated as error:
         with contextlib.suppress(Exception):
             import shutil

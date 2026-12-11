@@ -213,8 +213,10 @@ def test_msst_cpu_outer_windowing_overlap_add_and_in_place_normalization(
     fake_msst.inference = fake_inference  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "msst", fake_msst)
     monkeypatch.setitem(sys.modules, "msst.inference", fake_inference)
-    monkeypatch.setattr(worker, "CPU_WINDOW_SECONDS", 0.2)
-    monkeypatch.setattr(worker, "CPU_OVERLAP_SECONDS", 0.05)
+    monkeypatch.setattr(worker, "CPU_WINDOW_SECONDS", 30.0)
+    monkeypatch.setattr(worker, "CPU_OVERLAP_SECONDS", 4.0)
+    monkeypatch.setenv("PALM_MSST_CPU_WINDOW_SECONDS", "0.2")
+    monkeypatch.setenv("PALM_MSST_CPU_OVERLAP_SECONDS", "0.05")
 
     out_dir = tmp_path / "out"
     code = worker.main(
@@ -245,3 +247,4 @@ def test_msst_cpu_outer_windowing_overlap_add_and_in_place_normalization(
     drums = np.fromfile(out_dir / "drums.f32", dtype="<f4").reshape(source_frames, 2)
     assert np.allclose(drums[:, 0], 0.125, atol=1e-5)
     assert np.allclose(drums[:, 1], -0.25, atol=1e-5)
+    assert not list(out_dir.glob(".msst-stage-*"))

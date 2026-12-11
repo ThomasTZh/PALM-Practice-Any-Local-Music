@@ -144,6 +144,7 @@ export interface WorkletNodeLike {
     postMessage(message: unknown, transfer?: Transferable[]): void;
     onmessage: ((event: { data: unknown }) => void) | null;
   };
+  onprocessorerror?: ((event: unknown) => void) | null;
   connect?(destination: unknown): void;
   disconnect?(): void;
 }
@@ -222,22 +223,40 @@ async function loadStretchBytes(): Promise<ArrayBuffer> {
   return response.arrayBuffer();
 }
 
+const registeredWorkletContexts = new WeakMap<AudioContextLike, Promise<void>>();
+
+async function ensureWorkletRegistered(context: AudioContextLike): Promise<void> {
+  const existing = registeredWorkletContexts.get(context);
+  if (existing) {
+    await existing;
+    return;
+  }
+  const real = context as unknown as BaseAudioContext;
+  if (!real.audioWorklet)
+    throw new Error("AudioWorklet is not available in this context");
+  const blob = new Blob([stretchWorkletSource, processorSource], {
+    type: "application/javascript",
+  });
+  const url = URL.createObjectURL(blob);
+  const registration = real.audioWorklet
+    .addModule(url)
+    .catch((error: unknown) => {
+      registeredWorkletContexts.delete(context);
+      throw error;
+    })
+    .finally(() => {
+      URL.revokeObjectURL(url);
+    });
+  registeredWorkletContexts.set(context, registration);
+  await registration;
+}
+
 async function defaultWorkletFactory(
   context: AudioContextLike,
   processorOptions: Record<string, unknown>,
 ): Promise<WorkletNodeLike> {
   const real = context as unknown as BaseAudioContext;
-  const blob = new Blob([stretchWorkletSource, processorSource], {
-    type: "application/javascript",
-  });
-  const url = URL.createObjectURL(blob);
-  try {
-    if (!real.audioWorklet)
-      throw new Error("AudioWorklet is not available in this context");
-    await real.audioWorklet.addModule(url);
-  } finally {
-    URL.revokeObjectURL(url);
-  }
+  await ensureWorkletRegistered(context);
   const node = new AudioWorkletNode(real, "basseparate-player", {
     numberOfInputs: 0,
     numberOfOutputs: 1,
@@ -587,6 +606,17 @@ export class PcmTransport {
       const factory = this.options.workletFactory ?? defaultWorkletFactory;
       this.node = await factory(context, processorOptions);
       this.node.port.onmessage = (event) => this.onMessage(event.data);
+      this.node.onprocessorerror = (event) => {
+        const message =
+          event &&
+          typeof event === "object" &&
+          "message" in event &&
+          typeof (event as { message?: unknown }).message === "string" &&
+          (event as { message: string }).message.trim()
+            ? (event as { message: string }).message
+            : "audio worklet failed to initialize or process audio";
+        this.fail(new Error(message));
+      };
       // Explicit silence first: the core starts paused, and this message
       // keeps a load silent even if the worklet default ever changes.
       this.workletPaused = true;
@@ -747,6 +777,15 @@ export class PcmTransport {
     this.lastContextState = null;
   }
 
+  private revertBlockedPlay(context: AudioContextLike): void {
+    if (this.context !== context || !this.loaded) return;
+    if (!this.desiredPlaying || this.stateValue === "error") return;
+    this.desiredPlaying = false;
+    this.workletPaused = true;
+    this.node?.port.postMessage({ type: "pause" });
+    this.setState("paused");
+  }
+
   private resumeContext(): void {
     const context = this.context;
     if (!context?.resume) return;
@@ -766,18 +805,26 @@ export class PcmTransport {
       if (pending && typeof pending.then === "function") {
         void pending.then(
           () => {
-            if (this.context === context) {
-              this.lastContextState = context.state ?? "running";
+            if (this.context !== context) return;
+            const resolvedState = context.state as
+              | AudioContextState
+              | "interrupted"
+              | undefined;
+            this.lastContextState = resolvedState ?? "running";
+            if (resolvedState !== undefined && resolvedState !== "running") {
+              this.revertBlockedPlay(context);
             }
           },
           () => {
-            // Keep transport alive so the next explicit Play gesture can unlock
-            // audio if the browser rejected an earlier resume attempt.
+            // Keep transport alive (non-error) and revert to paused so UI never
+            // displays "Playing" in silence when Safari autoplay or a route
+            // interruption rejects resume(); the next Play click retries cleanly.
+            this.revertBlockedPlay(context);
           },
         );
       }
     } catch {
-      // Ignore synchronous rejection from a locked AudioContext.
+      this.revertBlockedPlay(context);
     }
   }
 
@@ -925,6 +972,10 @@ export class PcmTransport {
     this.detachContextStateListener();
     for (const source of this.loadedSources) source.pcm.dispose();
     this.loadedSources = [];
+    if (this.node) {
+      this.node.onprocessorerror = null;
+      this.node.port.onmessage = null;
+    }
     this.node?.disconnect?.();
     this.node = null;
     this.stretchReady = null;

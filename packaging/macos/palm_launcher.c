@@ -251,7 +251,28 @@ static int is_cocoa_defaults_flag(const char *arg) {
     return strncmp(arg, "-Apple", 6) == 0 || strncmp(arg, "-NS", 3) == 0;
 }
 
-static int run_embedded_python(const char *app_root, const char *python_bin, int py_argc, char **py_argv) {
+static int is_gatekeeper_dlerror(const char *err) {
+    if (err == NULL || err[0] == '\0') {
+        return 0;
+    }
+    return strstr(err, "code signature") != NULL ||
+           strstr(err, "system policy") != NULL ||
+           strstr(err, "quarantine") != NULL ||
+           strstr(err, "not valid for use in process") != NULL ||
+           strstr(err, "library load disallowed") != NULL;
+}
+
+static int run_embedded_python(
+    const char *app_root,
+    const char *python_bin,
+    int py_argc,
+    char **py_argv,
+    char *err_buf,
+    size_t err_size
+) {
+    if (err_buf != NULL && err_size > 0) {
+        err_buf[0] = '\0';
+    }
     char libpython_path[PATH_MAX * 2];
     if (!join_path(libpython_path, sizeof(libpython_path), app_root, "python/lib/libpython3.11.dylib") ||
         !is_regular_file(libpython_path)) {
@@ -259,11 +280,25 @@ static int run_embedded_python(const char *app_root, const char *python_bin, int
     }
     void *handle = dlopen(libpython_path, RTLD_NOW | RTLD_GLOBAL);
     if (handle == NULL) {
+        const char *reason = dlerror();
+        if (reason != NULL) {
+            fprintf(stderr, "palm: dlopen(%s) failed: %s\n", libpython_path, reason);
+            if (err_buf != NULL && err_size > 0) {
+                (void)snprintf(err_buf, err_size, "%s", reason);
+            }
+        }
         return -1;
     }
     py_bytes_main_fn bytes_main = NULL;
     *(void **)(&bytes_main) = dlsym(handle, "Py_BytesMain");
     if (bytes_main == NULL) {
+        const char *reason = dlerror();
+        if (reason != NULL) {
+            fprintf(stderr, "palm: dlsym(Py_BytesMain) failed: %s\n", reason);
+            if (err_buf != NULL && err_size > 0) {
+                (void)snprintf(err_buf, err_size, "%s", reason);
+            }
+        }
         (void)dlclose(handle);
         return -1;
     }
@@ -391,26 +426,56 @@ int main(int argc, char *argv[]) {
     }
     exec_argv[idx] = NULL;
 
+    char dl_err[512];
+    dl_err[0] = '\0';
     if (use_python) {
-        int embedded_status = run_embedded_python(app_root, python_bin, (int)idx, exec_argv);
+        int embedded_status = run_embedded_python(
+            app_root, python_bin, (int)idx, exec_argv, dl_err, sizeof(dl_err)
+        );
         if (embedded_status >= 0) {
             free(exec_argv);
             free(filtered);
             return embedded_status;
         }
         (void)unsetenv("PYTHONEXECUTABLE");
+        if (is_gatekeeper_dlerror(dl_err)) {
+            char gk_msg[1024];
+            (void)snprintf(
+                gk_msg,
+                sizeof(gk_msg),
+                "macOS blocked a bundled unsigned library (%s). Run "
+                "\"xattr -dr com.apple.quarantine /Applications/PALM.app\" in Terminal once, "
+                "then reopen PALM.app.",
+                dl_err
+            );
+            show_error_alert("PALM blocked by macOS Gatekeeper", gk_msg);
+            free(exec_argv);
+            free(filtered);
+            return 1;
+        }
     }
 
     execv(target, exec_argv);
 
-    char message[PATH_MAX * 2 + 128];
-    (void)snprintf(
-        message,
-        sizeof(message),
-        "Failed to execute %s: %s",
-        target,
-        strerror(errno)
-    );
+    char message[PATH_MAX * 2 + 640];
+    if (dl_err[0] != '\0') {
+        (void)snprintf(
+            message,
+            sizeof(message),
+            "Failed to load embedded Python (%s) and failed to execute %s: %s",
+            dl_err,
+            target,
+            strerror(errno)
+        );
+    } else {
+        (void)snprintf(
+            message,
+            sizeof(message),
+            "Failed to execute %s: %s",
+            target,
+            strerror(errno)
+        );
+    }
     show_error_alert("PALM could not start", message);
     free(exec_argv);
     free(filtered);

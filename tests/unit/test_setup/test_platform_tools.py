@@ -418,6 +418,8 @@ def test_windows_bundled_tools_resolve_from_app_payload(
     status = tools.tools_status(runtime)
     assert status["sonic_visualiser"]["installed"] is True
     assert status["vamp_plugin_pack"]["installed"] is True
+    assert status["vamp_plugin_pack"]["license"] == "GPL-2.0-or-later"
+    assert status["vamp_plugin_pack"]["name"] == "QM Vamp & NNLS-Chroma Plugins"
     media = media_tools.media_tools_status(runtime)
     assert media["ffmpeg"]["installed"] is True
     assert media["ffmpeg"]["version"] == "9.0.2"
@@ -425,6 +427,14 @@ def test_windows_bundled_tools_resolve_from_app_payload(
     # Missing nnls-chroma.dll must mark vamp_plugin_pack as not installed (M4).
     (app / "tools" / "vamp-plugins" / "nnls-chroma.dll").unlink()
     assert tools.tools_status(runtime)["vamp_plugin_pack"]["installed"] is False
+
+
+def test_msst_macos_environment_pins_psutil() -> None:
+    """Regression for F12: analysis/envs/msst-macos includes psutil==7.2.2 in lockfile."""
+    project, lock = _managed_environment_project("msst-macos")
+    assert "psutil==7.2.2" in project["project"]["dependencies"]
+    packages = {entry["name"]: entry for entry in lock["package"]}
+    assert packages["psutil"]["version"] == "7.2.2"
 
 
 def test_macos_disk_check_uses_important_available_capacity(

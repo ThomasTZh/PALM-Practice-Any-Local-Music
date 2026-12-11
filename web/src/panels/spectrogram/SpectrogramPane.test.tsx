@@ -269,6 +269,27 @@ describe("SpectrogramPane", () => {
 
     expect(compute).toHaveBeenCalledTimes(2);
     expect(loadPcm).toHaveBeenCalledTimes(2);
+
+    // Zooming at fixed startSeconds = 0 must recompute rather than reusing Fit cache (F9).
+    view.rerender(
+      <SpectrogramPane
+        {...props}
+        viewport={{ startSeconds: 0, secondsPerPixel: VIEWPORT.secondsPerPixel / 4 }}
+      />,
+    );
+    await waitFor(() => expect(compute).toHaveBeenCalledTimes(3));
+    expect(loadPcm).toHaveBeenCalledTimes(3);
+  });
+
+  it("asks the user to zoom in instead of loading huge PCM ranges (F9)", async () => {
+    const { compute, loadPcm } = setup({
+      sampleRate: 48_000,
+      frameCount: 48_000 * 600,
+      viewport: { startSeconds: 0, secondsPerPixel: 600 / 1280 },
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Zoom in");
+    expect(loadPcm).not.toHaveBeenCalled();
+    expect(compute).not.toHaveBeenCalled();
   });
 
   it("does not compute while collapsed and starts on expand", async () => {

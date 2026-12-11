@@ -539,8 +539,9 @@ export function setupGates(status: SetupStatus | null): SetupGates {
   const coreChecksOk = Object.entries(status.checks)
     .filter(([name]) => name !== "ffmpeg" && name !== "ffprobe")
     .every(([, check]) => check.ok);
-  // Reserve the 5 GiB free-disk gate for separation/model downloads so APFS
-  // purgeable-space reporting never blocks importing a song or running analysis.
+  // Reserve the 5 GiB free-disk gate for initial setup downloads so APFS
+  // purgeable-space reporting or normal post-setup disk usage never blocks
+  // importing, analysis, or separation with already-installed local models.
   const lightweightChecksOk = Object.entries(status.checks)
     .filter(
       ([name]) => name !== "ffmpeg" && name !== "ffprobe" && name !== "disk",
@@ -568,8 +569,10 @@ export function setupGates(status: SetupStatus | null): SetupGates {
   // not depend on the PyTorch separation environment.
   const canAnalyze =
     !windowsAnalysisBlocked && lightweightChecksOk && mediaReady && toolsReady;
+  const separationChecksOk =
+    environmentReady && modelReady ? lightweightChecksOk : coreChecksOk;
   const canSeparate =
-    coreChecksOk && mediaReady && environmentReady && modelReady;
+    separationChecksOk && mediaReady && environmentReady && modelReady;
   return {
     canImport,
     canAnalyze,
@@ -588,7 +591,7 @@ export function setupGates(status: SetupStatus | null): SetupGates {
           : "Analysis needs the bundled Sonic Annotator and Vamp plugin payload. Reinstall PALM; no separate plugin install is required.",
     separateReason: canSeparate
       ? null
-      : !coreChecksOk
+      : !separationChecksOk
         ? "Stem separation needs the system checks to pass. Open Setup to see what is missing."
         : !mediaReady
           ? "Stem separation needs the managed FFmpeg/FFprobe media tools. Open Setup to install them."

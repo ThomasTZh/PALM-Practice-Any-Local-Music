@@ -118,7 +118,7 @@ def create_app(
         from basseparate.peaks import PEAK_BUCKET_SIZES
 
         return {
-            "sample_rates": [44_100, 48_000, 88_200, 96_000],
+            "sample_rates": [44_100, 48_000],
             "default_sample_rate": settings.sample_rate,
             "peak_bucket_sizes": list(PEAK_BUCKET_SIZES),
             "max_upload_bytes": settings.max_upload_bytes,
