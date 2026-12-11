@@ -67,17 +67,24 @@ test("packaged first-run setup detects bundled tools, gates consent, and skips c
   await expect(toolsSection).toContainText("Installed");
   await expect(page.getByTestId("setup-tools-install")).toHaveCount(0);
 
-  // CPU option is present; CUDA option is hidden on macOS.
-  await expect(page.getByLabel("CPU environment")).toBeVisible();
+  // CPU option is present (and preselected on single-variant macOS); CUDA option is hidden on macOS.
+  const cpuRadio = page.getByRole("radio", { name: "CPU environment" });
+  await expect(cpuRadio).toBeVisible();
   if (status.platform === "macos") {
-    await expect(page.getByLabel("CUDA environment")).toHaveCount(0);
+    await expect(cpuRadio).toBeChecked();
+    await expect(
+      page.getByRole("radio", { name: "CUDA environment" }),
+    ).toHaveCount(0);
+    await expect(page.getByTestId("setup-environments")).not.toContainText(
+      "NVIDIA",
+    );
   }
 
   // Install recommended setup stays disabled until required licences are accepted.
   const recommendedButton = page.getByTestId("setup-recommended-install");
   await expect(recommendedButton).toBeDisabled();
 
-  await page.getByLabel("CPU environment").check();
+  await cpuRadio.check();
   await page.getByLabel("Accept CPU environment licence").check();
   await page.getByLabel("Accept Demucs htdemucs_ft licence").check();
   await expect(recommendedButton).toBeEnabled();

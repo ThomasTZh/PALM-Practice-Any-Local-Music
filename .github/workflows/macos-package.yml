@@ -568,9 +568,9 @@ jobs:
           trap cleanup EXIT
 
           if [ "${{ matrix.model }}" = "bs-roformer-sw" ]; then
-            # Exercise the real multi-window memmap CPU overlap-add loop on the 16 s fixture (F8).
-            export PALM_MSST_CPU_WINDOW_SECONDS=8
-            export PALM_MSST_CPU_OVERLAP_SECONDS=2
+            # Exercise the real multi-window memmap CPU overlap-add loop on the 2 s stereo fixture (F8).
+            export PALM_MSST_CPU_WINDOW_SECONDS=1.2
+            export PALM_MSST_CPU_OVERLAP_SECONDS=0.4
           fi
 
           "$app/Contents/MacOS/palm" --console --no-browser --no-terminal --port 0 --data-dir "$data_dir" >/tmp/palm-pipeline.out 2>&1 &
@@ -582,7 +582,12 @@ jobs:
             --base-url "$url" \
             --data-dir "$data_dir" \
             --fixture tests/fixtures/audio/progression_120.wav \
-            --model "${{ matrix.model }}"
+            --model "${{ matrix.model }}" | tee /tmp/palm-pipeline-verify.log
+
+          if [ "${{ matrix.model }}" = "bs-roformer-sw" ]; then
+            grep -q "window 2/2" /tmp/palm-pipeline-verify.log
+            echo "windowed memmap CPU overlap-add verified (2/2 windows)"
+          fi
 
           # Verify Finder .DS_Store / AppleDouble metadata does not invalidate the installed model (H2).
           model_dir="$data_dir/models/${{ matrix.model }}"
