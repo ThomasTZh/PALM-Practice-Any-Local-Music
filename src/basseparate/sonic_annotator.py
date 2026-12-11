@@ -29,6 +29,7 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 
+from basseparate import platform_support
 from basseparate.analysis_backend import (
     TAIL_PADDING_SECONDS,
     AnalysisBackendError,
@@ -47,11 +48,7 @@ from basseparate.features import (
     KEY_PLUGIN,
 )
 from basseparate.piper import CancelCheck
-from basseparate.platform_support import (
-    hidden_process_kwargs,
-    isolated_process_kwargs,
-    terminate_subprocess_tree,
-)
+from basseparate.platform_support import hidden_process_kwargs
 
 SONIC_BACKEND_ID = "sonic"
 SONIC_BACKEND_VERSION = "1.7"
@@ -512,7 +509,8 @@ class SonicAnnotatorBackend:
                 stderr=stderr,
                 env=self._env(),
                 shell=False,
-                **isolated_process_kwargs(),
+                start_new_session=platform_support.POSIX and not platform_support.WINDOWS,
+                **hidden_process_kwargs(),
             )
             deadline = time.monotonic() + self.timeout_seconds
             while process.poll() is None:
@@ -788,4 +786,4 @@ def _tail(text: str, limit: int = STDERR_TAIL_BYTES) -> str:
 
 
 def _terminate(process: subprocess.Popen[bytes]) -> None:
-    terminate_subprocess_tree(process, grace_seconds=TERMINATION_GRACE_SECONDS)
+    platform_support.terminate_subprocess_tree(process, grace_seconds=TERMINATION_GRACE_SECONDS)
