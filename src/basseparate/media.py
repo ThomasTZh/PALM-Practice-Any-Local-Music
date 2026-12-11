@@ -596,6 +596,22 @@ def _check_cancelled(is_cancelled: Callable[[], bool] | None) -> None:
         raise MediaCancelled("import was cancelled")
 
 
+MAX_CANONICAL_SAMPLE_RATE = 48_000
+
+
+def canonical_sample_rate(source_rate: int, requested_rate: int | None = None) -> int:
+    """Cap canonical PCM at <= 48 kHz so the fixed-heap WASM stretcher and worklet
+    rings stay within bounds while preserving exact 2x/4x decimation families."""
+    rate = requested_rate if requested_rate is not None else source_rate
+    if rate <= 0:
+        raise MediaError(f"invalid project sample rate: {rate}")
+    if rate <= MAX_CANONICAL_SAMPLE_RATE:
+        return rate
+    if rate % 44_100 == 0:
+        return 44_100
+    return MAX_CANONICAL_SAMPLE_RATE
+
+
 def import_media(
     source: Path,
     *,
@@ -628,9 +644,7 @@ def import_media(
     report(0.08, "hashing source")
     digest = file_sha256(source)
 
-    target_rate = sample_rate if sample_rate is not None else info.sample_rate
-    if target_rate <= 0:
-        raise MediaError(f"invalid project sample rate: {target_rate}")
+    target_rate = canonical_sample_rate(info.sample_rate, sample_rate)
     channels = canonical_channels(info.channels)
     asset_id = f"{digest[:16]}-{target_rate}-{channels}"
     directory = Path(assets_root) / asset_id

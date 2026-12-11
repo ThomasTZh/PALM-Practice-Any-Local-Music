@@ -139,6 +139,28 @@ def test_native_wrapper_sources_and_desktop_entry() -> None:
     mac = (root / "packaging/macos/PALM.app/Contents/MacOS/palm").read_text()
     assert "set -- --window" in mac
     assert 'exec "$APP_ROOT/bin/palm" "$@"' in mac
+    mac_c = (root / "packaging/macos/palm_launcher.c").read_text()
+    for marker in (
+        "_NSGetExecutablePath",
+        "realpath",
+        "Library/Application Support/palm",
+        "-psn_",
+        "CFUserNotificationDisplayAlert",
+        "TCL_LIBRARY",
+        "TK_LIBRARY",
+        "python/lib/tcl9.0",
+        "python/lib/tk9.0",
+        "PYTHONHOME",
+        "DYLD_LIBRARY_PATH",
+        "getpwuid",
+        "dlopen",
+        "Py_BytesMain",
+        "-Apple",
+        "-NS",
+        "--window",
+        "execv",
+    ):
+        assert marker in mac_c, marker
 
 
 def test_control_window_starts_and_quits_with_shared_controller() -> None:
@@ -268,6 +290,212 @@ def test_control_window_starts_and_quits_with_shared_controller() -> None:
     assert root.destroyed
 
 
+def test_control_window_registers_macos_quit_and_is_idempotent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    class Var:
+        def __init__(self, _root: Any, value: str = "") -> None:
+            self.value = value
+
+        def set(self, value: str) -> None:
+            self.value = value
+
+    class Widget:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def grid(self, **_kwargs: Any) -> None:
+            pass
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+    class Root:
+        def __init__(self) -> None:
+            self.destroyed = 0
+            self.commands: dict[str, Any] = {}
+            self.protocols: dict[str, Any] = {}
+
+        def title(self, _value: str) -> None:
+            pass
+
+        def minsize(self, *_args: Any) -> None:
+            pass
+
+        def protocol(self, name: str, callback: Any) -> None:
+            self.protocols[name] = callback
+
+        def createcommand(self, name: str, callback: Any) -> None:
+            self.commands[name] = callback
+
+        def after(self, _delay: int, _callback: Any) -> None:
+            pass
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def destroy(self) -> None:
+            self.destroyed += 1
+
+    class Ttk:
+        Frame = Widget
+        Label = Widget
+        Button = Widget
+
+    class Tk:
+        StringVar = Var
+        Toplevel = Widget
+        Text = Widget
+
+    class Controller:
+        paths = SimpleNamespace(runtime=SimpleNamespace(data_root=Path("/data")))
+
+        def __init__(self) -> None:
+            self.stopped = 0
+
+        def stop(self) -> None:
+            self.stopped += 1
+
+    monkeypatch.setattr(control.sys, "platform", "darwin")
+    root = Root()
+    controller = Controller()
+    window = control.ControlWindow(root, controller, ttk=Ttk, tk=Tk)  # type: ignore[arg-type]
+    assert "tk::mac::Quit" in root.commands
+    assert root.commands["tk::mac::Quit"] == window.quit
+    assert "tk::mac::ReopenApplication" in root.commands
+    assert root.commands["tk::mac::ReopenApplication"] == window.reopen
+    assert root.protocols["WM_DELETE_WINDOW"] == window.quit
+    root.commands["tk::mac::Quit"]()
+    window.quit()
+    assert controller.stopped == 1
+    assert root.destroyed == 1
+
+
+def test_control_window_starts_off_main_thread_and_closes_non_owning_duplicate() -> None:
+    import threading
+    from types import SimpleNamespace
+
+    class Var:
+        def __init__(self, _root: Any, value: str = "") -> None:
+            self.value = value
+
+        def set(self, value: str) -> None:
+            self.value = value
+
+    class Widget:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def grid(self, **_kwargs: Any) -> None:
+            pass
+
+        def configure(self, **_kwargs: Any) -> None:
+            pass
+
+        def delete(self, *_args: Any) -> None:
+            pass
+
+        def insert(self, *_args: Any) -> None:
+            pass
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+    class Root:
+        def __init__(self) -> None:
+            self.destroyed = False
+            self.callbacks: list[Any] = []
+            self.reopened = 0
+
+        def title(self, _value: str) -> None:
+            pass
+
+        def minsize(self, *_args: Any) -> None:
+            pass
+
+        def protocol(self, *_args: Any) -> None:
+            pass
+
+        def after(self, _delay: int, callback: Any) -> None:
+            self.callbacks.append(callback)
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def deiconify(self) -> None:
+            self.reopened += 1
+
+        def lift(self) -> None:
+            self.reopened += 1
+
+        def focus_force(self) -> None:
+            self.reopened += 1
+
+        def destroy(self) -> None:
+            self.destroyed = True
+
+    class Ttk:
+        Frame = Widget
+        Label = Widget
+        Button = Widget
+
+    class Tk:
+        StringVar = Var
+        Toplevel = Widget
+        Text = Widget
+
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+
+    class NonOwningController:
+        paths = SimpleNamespace(runtime=SimpleNamespace(data_root=Path("/data")))
+        owns_instance = False
+
+        def start(self) -> str:
+            seen_tids.append(threading.get_ident())
+            return "http://127.0.0.1:4321/"
+
+        def log_tail(self, _lines: int = 40) -> str:
+            return ""
+
+        def stop(self) -> None:
+            pass
+
+    root = Root()
+    window = control.ControlWindow(
+        root,
+        NonOwningController(),
+        ttk=Ttk,
+        tk=Tk,  # type: ignore[arg-type]
+    )
+    window.reopen()
+    assert root.reopened == 3
+    # Trigger scheduled background start and join worker thread.
+    assert len(root.callbacks) == 1
+    root.callbacks.pop(0)()
+    assert window._start_thread is not None
+    window._start_thread.join(timeout=5)
+    assert seen_tids and seen_tids[0] != main_tid
+    # Flush marshaled UI callback posted via root.after(0, ...).
+    assert len(root.callbacks) == 1
+    root.callbacks.pop(0)()
+    assert root.destroyed is True
+
+
 def test_window_and_console_are_explicit_modes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -279,17 +507,23 @@ def test_window_and_console_are_explicit_modes(
     with pytest.raises(SystemExit):
         parser.parse_args(["--window", "--console"])
 
-    called: list[Any] = []
+    called: list[tuple[LauncherPaths, int, bool]] = []
 
-    def fake_control(paths: LauncherPaths) -> int:
-        called.append(paths)
+    def fake_control(paths: LauncherPaths, *, port: int = 0, open_browser: bool = True) -> int:
+        called.append((paths, port, open_browser))
         return 0
 
     monkeypatch.setattr(control, "run_control", fake_control)
     monkeypatch.setattr(sys, "stdin", io.StringIO())
     monkeypatch.setenv("DISPLAY", ":0")
-    assert launcher_module.main(["--window", "--data-dir", str(tmp_path)]) == 0
+    assert (
+        launcher_module.main(
+            ["--window", "--port", "8765", "--no-browser", "--data-dir", str(tmp_path)]
+        )
+        == 0
+    )
     assert len(called) == 1
+    assert called[0][1:] == (8765, False)
 
 
 def test_check_for_updates_opens_release_page(paths: LauncherPaths) -> None:
@@ -303,6 +537,453 @@ def test_check_for_updates_opens_release_page(paths: LauncherPaths) -> None:
     assert "Download" in message and "quit PALM" in message
 
 
+def test_check_for_updates_macos_copy_and_dev_releases_url(paths: LauncherPaths) -> None:
+    (paths.runtime.app_root / "install.json").write_text(
+        '{"channel":"macos-arm64","version":"0.1.0-dev","assets":{"macos-arm64":'
+        '{"url":"https://github.com/o/r/releases/download/v0.1.0-dev/PALM.zip"}}}'
+    )
+    opened: list[str] = []
+    message = control.check_for_updates(paths, open_url=lambda url: opened.append(url) or True)
+    assert opened == ["https://github.com/o/r/releases"]
+    assert "replace PALM.app" in message
+
+
 def test_check_for_updates_reports_metadata_error(paths: LauncherPaths) -> None:
     message = control.check_for_updates(paths, open_url=lambda _url: True)
     assert message.startswith("Update check failed")
+
+
+def test_control_window_starts_real_launcher_off_main_thread(paths: LauncherPaths) -> None:
+    """Regression for C1: real LauncherController.start() off main thread must not raise."""
+    import threading
+    import time
+
+    from basseparate.launcher import Launcher
+
+    class Var:
+        def __init__(self, _root: Any, value: str = "") -> None:
+            self.value = value
+
+        def set(self, value: str) -> None:
+            self.value = value
+
+    class Widget:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def grid(self, **_kwargs: Any) -> None:
+            pass
+
+        def configure(self, **_kwargs: Any) -> None:
+            pass
+
+        def delete(self, *_args: Any) -> None:
+            pass
+
+        def insert(self, *_args: Any) -> None:
+            pass
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+    class Root:
+        def __init__(self) -> None:
+            self.destroyed = False
+            self.callbacks: list[Any] = []
+
+        def title(self, _value: str) -> None:
+            pass
+
+        def minsize(self, *_args: Any) -> None:
+            pass
+
+        def protocol(self, *_args: Any) -> None:
+            pass
+
+        def after(self, _delay: int, callback: Any) -> None:
+            self.callbacks.append(callback)
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def destroy(self) -> None:
+            self.destroyed = True
+
+    class Ttk:
+        Frame = Widget
+        Label = Widget
+        Button = Widget
+
+    class Tk:
+        StringVar = Var
+        Toplevel = Widget
+        Text = Widget
+
+    class FakeStream:
+        def __init__(self) -> None:
+            self._lines = iter(["bootstrap: http://127.0.0.1:4321/\n"])
+
+        def __iter__(self) -> FakeStream:
+            return self
+
+        def __next__(self) -> str:
+            return next(self._lines)
+
+        def close(self) -> None:
+            pass
+
+    class FakeProcess:
+        pid = 9999
+
+        def __init__(self) -> None:
+            self.stdout = FakeStream()
+            self.returncode: int | None = None
+            self.terminated = False
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def send_signal(self, _signum: int) -> None:
+            self.terminated = True
+            self.returncode = 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.returncode = 0
+            return 0
+
+        def kill(self) -> None:
+            self.terminated = True
+            self.returncode = -9
+
+    fake_process = FakeProcess()
+    start_tids: list[int] = []
+
+    def popen_factory(_command: list[str], **_kwargs: Any) -> FakeProcess:
+        start_tids.append(threading.get_ident())
+        return fake_process
+
+    controller = LauncherController(
+        paths,
+        open_browser=False,
+        launcher_factory=lambda p, **kw: Launcher(
+            p,
+            popen_factory=popen_factory,
+            startup_timeout=2,
+            state_timeout=0.5,
+            **kw,
+        ),
+        health_check=lambda _url: True,
+        health_timeout=2,
+        sleep=lambda _: None,
+    )
+    root = Root()
+    window = control.ControlWindow(root, controller, ttk=Ttk, tk=Tk)  # type: ignore[arg-type]
+    # Run scheduled _start_in_background on main thread.
+    root.callbacks.pop(0)()
+    assert window._start_thread is not None
+    window._start_thread.join(timeout=5)
+    assert start_tids and start_tids[0] != threading.get_ident()
+    # Drain main-thread poll queue.
+    deadline = time.monotonic() + 2.0
+    while root.callbacks and time.monotonic() < deadline and not window._started:
+        root.callbacks.pop(0)()
+    assert window._started is True
+    assert "Running at http://127.0.0.1:4321/" in window.status.value
+    assert paths.state_file.is_file()
+    window.quit()
+    assert fake_process.terminated is True
+    assert not paths.state_file.exists()
+    assert root.destroyed is True
+
+
+def test_control_window_surfaces_unexpected_startup_error_and_handles_early_quit(
+    paths: LauncherPaths,
+) -> None:
+    """Regression for C1/H4: unexpected errors surface in UI; early quit aborts startup."""
+    import threading
+
+    class Var:
+        def __init__(self, _root: Any, value: str = "") -> None:
+            self.value = value
+
+        def set(self, value: str) -> None:
+            self.value = value
+
+    class Widget:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def grid(self, **_kwargs: Any) -> None:
+            pass
+
+        def configure(self, **_kwargs: Any) -> None:
+            pass
+
+        def delete(self, *_args: Any) -> None:
+            pass
+
+        def insert(self, *_args: Any) -> None:
+            pass
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+    class Root:
+        def __init__(self) -> None:
+            self.destroyed = False
+            self.callbacks: list[Any] = []
+
+        def title(self, _value: str) -> None:
+            pass
+
+        def minsize(self, *_args: Any) -> None:
+            pass
+
+        def protocol(self, *_args: Any) -> None:
+            pass
+
+        def after(self, _delay: int, callback: Any) -> None:
+            self.callbacks.append(callback)
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def destroy(self) -> None:
+            self.destroyed = True
+
+    class Ttk:
+        Frame = Widget
+        Label = Widget
+        Button = Widget
+
+    class Tk:
+        StringVar = Var
+        Toplevel = Widget
+        Text = Widget
+
+    class ExplodingController:
+        def __init__(self, launcher_paths: LauncherPaths) -> None:
+            self.paths = launcher_paths
+            self.owns_instance = True
+
+        def start(self) -> str:
+            raise ValueError("simulated unexpected failure")
+
+        def log_tail(self, _lines: int = 40) -> str:
+            return ""
+
+        def stop(self) -> None:
+            pass
+
+    root = Root()
+    window = control.ControlWindow(
+        root,
+        ExplodingController(paths),  # type: ignore[arg-type]
+        ttk=Ttk,
+        tk=Tk,
+    )
+    root.callbacks.pop(0)()
+    assert window._start_thread is not None
+    window._start_thread.join(timeout=5)
+    root.callbacks.pop(0)()
+    assert window.status.value == "PALM could not start"
+    assert "simulated unexpected failure" in window.detail.value
+    assert "simulated unexpected failure" in paths.launcher_log.read_text(encoding="utf-8")
+
+    # Early quit while worker thread is blocked must stop and join cleanly.
+    entered = threading.Event()
+    release = threading.Event()
+    stopped = threading.Event()
+
+    class BlockingController:
+        def __init__(self, launcher_paths: LauncherPaths) -> None:
+            self.paths = launcher_paths
+            self.owns_instance = True
+
+        def start(self) -> str:
+            entered.set()
+            release.wait(timeout=5.0)
+            return "http://127.0.0.1:4321/"
+
+        def log_tail(self, _lines: int = 40) -> str:
+            return ""
+
+        def stop(self) -> None:
+            stopped.set()
+            release.set()
+
+    root2 = Root()
+    window2 = control.ControlWindow(
+        root2,
+        BlockingController(paths),  # type: ignore[arg-type]
+        ttk=Ttk,
+        tk=Tk,
+    )
+    root2.callbacks.pop(0)()
+    assert entered.wait(timeout=2.0)
+    window2.quit()
+    assert stopped.is_set()
+    assert root2.destroyed is True
+    assert window2._start_thread is not None and not window2._start_thread.is_alive()
+
+
+def test_control_window_prompts_on_active_jobs_and_stops_async_during_mainloop(
+    paths: LauncherPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for F11: active-job confirmation and non-blocking stop during mainloop."""
+    import threading
+    from tkinter import messagebox
+
+    monkeypatch.delenv("PALM_NO_GUI_ALERT", raising=False)
+
+    class Var:
+        def __init__(self, _root: Any, value: str = "") -> None:
+            self.value = value
+
+        def set(self, value: str) -> None:
+            self.value = value
+
+    class Widget:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def grid(self, **_kwargs: Any) -> None:
+            pass
+
+        def configure(self, **_kwargs: Any) -> None:
+            pass
+
+        def delete(self, *_args: Any) -> None:
+            pass
+
+        def insert(self, *_args: Any) -> None:
+            pass
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+    class Root:
+        def __init__(self) -> None:
+            self.destroyed = False
+            self.callbacks: list[Any] = []
+
+        def title(self, _value: str) -> None:
+            pass
+
+        def minsize(self, *_args: Any) -> None:
+            pass
+
+        def protocol(self, _name: str, _callback: Any) -> None:
+            pass
+
+        def createcommand(self, _name: str, _callback: Any) -> None:
+            pass
+
+        def after(self, _delay: int, callback: Any) -> None:
+            self.callbacks.append(callback)
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def destroy(self) -> None:
+            self.destroyed = True
+
+    class Ttk:
+        Frame = Widget
+        Label = Widget
+        Button = Widget
+
+    class Tk:
+        StringVar = Var
+        Toplevel = Widget
+        Text = Widget
+
+    stop_thread_ids: list[int] = []
+
+    class FakeController:
+        def __init__(self) -> None:
+            self.paths = paths
+            self.url = "http://127.0.0.1:8765"
+            self.stopped = 0
+
+        def stop(self) -> None:
+            stop_thread_ids.append(threading.get_ident())
+            self.stopped += 1
+
+        def log_tail(self, _lines: int = 40) -> str:
+            return ""
+
+    prompts: list[str] = []
+    answer = {"confirm": False}
+    monkeypatch.setattr(
+        messagebox,
+        "askyesno",
+        lambda title, msg, **_kwargs: prompts.append(f"{title}: {msg}") or answer["confirm"],
+    )
+
+    root = Root()
+    controller = FakeController()
+    window = control.ControlWindow(root, controller, ttk=Ttk, tk=Tk)  # type: ignore[arg-type]
+    window._started = True
+    window._mainloop_active = True
+    monkeypatch.setattr(window, "_active_jobs_count", lambda: 1)
+
+    # Declining the active-job prompt leaves PALM running and window visible.
+    window.quit()
+    assert len(prompts) == 1
+    assert "1 background job is still running" in prompts[0]
+    assert controller.stopped == 0
+    assert root.destroyed is False
+
+    # Accepting runs controller.stop() off the main thread and updates status to Stopping.
+    answer["confirm"] = True
+    root.callbacks.clear()
+    window.quit()
+    assert window.status.value == "Stopping…"
+    assert window._stop_thread is not None
+    window._stop_thread.join(timeout=2.0)
+    assert controller.stopped == 1
+    assert stop_thread_ids == [window._stop_thread.ident]
+    assert stop_thread_ids[0] != threading.get_ident()
+    # Polling callback destroys root once stop completes.
+    while root.callbacks and not root.destroyed:
+        root.callbacks.pop(0)()
+    assert root.destroyed is True
+
+
+def test_macos_packaging_guards_for_launcher_plist_and_shell_wrapper() -> None:
+    """Regressions for F3, F8, and F11 in macOS launcher/plist/shell wrapper."""
+    import plistlib
+
+    repo = Path(__file__).resolve().parents[3]
+    launcher_c = (repo / "packaging" / "macos" / "palm_launcher.c").read_text(encoding="utf-8")
+    assert "dlerror()" in launcher_c
+    assert "is_gatekeeper_dlerror" in launcher_c
+    assert "xattr -dr com.apple.quarantine /Applications/PALM.app" in launcher_c
+
+    plist = plistlib.loads(
+        (repo / "packaging" / "macos" / "PALM.app" / "Contents" / "Info.plist").read_bytes()
+    )
+    assert plist.get("NSAppSleepDisabled") is True
+
+    shell_launcher = (repo / "packaging" / "launcher" / "palm").read_text(encoding="utf-8")
+    assert "Darwin" in shell_launcher
+    assert "Library/Application Support/palm" in shell_launcher

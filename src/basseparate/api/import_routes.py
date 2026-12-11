@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
+import re
 import shutil
+import unicodedata
 import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote_to_bytes
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import ValidationError
@@ -36,15 +40,32 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["library"])
 
 
+_PERCENT_NON_ASCII_RE = re.compile(r"%[89A-Fa-f][0-9A-Fa-f]")
+
+
 def decode_upload_text(value: str | None) -> str | None:
-    """Recover UTF-8 or percent-encoded multipart names from Latin-1 headers."""
+    """Recover UTF-8 multipart names from Latin-1 headers and normalize to NFC.
+
+    Literal ``%`` characters in filenames (such as ``100% Pure Love.mp3`` or
+    ``Track %20 Demo.wav``) are preserved rather than blindly percent-decoded;
+    RFC 5987 ``filename*=`` parameters are decoded during multipart header
+    parsing, while percent-encoded UTF-8 byte sequences (e.g. ``caf%C3%A9``)
+    sent by legacy clients in ``filename=`` are still recovered safely.
+    """
     if value is None:
         return None
-    decoded = unquote(value)
-    try:
-        return decoded.encode("latin-1").decode("utf-8")
-    except (UnicodeEncodeError, UnicodeDecodeError):
-        return decoded
+    text = value
+    if _PERCENT_NON_ASCII_RE.search(text):
+        with_utf8: str | None = None
+        try:
+            with_utf8 = unquote_to_bytes(text).decode("utf-8")
+        except UnicodeDecodeError:
+            with_utf8 = None
+        if with_utf8 is not None:
+            text = with_utf8
+    with contextlib.suppress(UnicodeEncodeError, UnicodeDecodeError):
+        text = text.encode("latin-1").decode("utf-8")
+    return unicodedata.normalize("NFC", text)
 
 
 ProgressCallback = Callable[[float, str], None]
@@ -198,7 +219,8 @@ async def _import_upload(
         effective_rate = validate_sample_rate_value(sample_rate)
         if effective_rate is None:
             effective_rate = parse_sample_rate_text(form.fields.get("sample_rate"))
-        project = import_source(
+        project = await asyncio.to_thread(
+            import_source,
             settings=settings,
             paths=paths,
             store=store,

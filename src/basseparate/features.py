@@ -813,31 +813,38 @@ def analyze_signal(
     duration_seconds = float(signal.shape[0]) / sample_rate
     lead_in = _effective_lead_in(lead_in_seconds)
     specs = plugin_specs(bpb)
+    owned_backend = backend is None
     selected = analysis_backend.resolve_backend(
         backend, piper_paths=piper_paths, timeout_seconds=timeout_seconds
     )
-    key = analysis_cache_key(
-        source_sha256,
-        sample_rate=sample_rate,
-        bpb=bpb,
-        lead_in_seconds=lead_in,
-        specs=specs,
-        backend_id=selected.id,
-        backend_version=selected.version,
-    )
-    if cache_dir is not None and not force:
-        cached = read_cache(cache_dir, key)
-        if cached is not None:
-            return cached
-    backend_result = selected.analyze(
-        signal,
-        sample_rate=sample_rate,
-        bpb=bpb,
-        lead_in_seconds=lead_in,
-        specs=specs,
-        is_cancelled=is_cancelled,
-        on_progress=on_progress,
-    )
+    try:
+        key = analysis_cache_key(
+            source_sha256,
+            sample_rate=sample_rate,
+            bpb=bpb,
+            lead_in_seconds=lead_in,
+            specs=specs,
+            backend_id=selected.id,
+            backend_version=selected.version,
+        )
+        if cache_dir is not None and not force:
+            cached = read_cache(cache_dir, key)
+            if cached is not None:
+                return cached
+        backend_result = selected.analyze(
+            signal,
+            sample_rate=sample_rate,
+            bpb=bpb,
+            lead_in_seconds=lead_in,
+            specs=specs,
+            is_cancelled=is_cancelled,
+            on_progress=on_progress,
+        )
+    finally:
+        if owned_backend:
+            close = getattr(selected, "close", None)
+            if callable(close):
+                close()
     elapsed = backend_result.elapsed_seconds
     by_name = backend_result.features
     grid = parse_grid(

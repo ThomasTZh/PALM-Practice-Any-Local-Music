@@ -59,9 +59,14 @@ export function SetupWizard({
   onClose,
   pollIntervalMs = 350,
 }: SetupWizardProps) {
+  const availableVariants = (["cpu", "cuda"] as const).filter(
+    (choice) => status.environments[choice] !== undefined,
+  );
+  const singleVariant =
+    availableVariants.length === 1 ? availableVariants[0] : null;
   const [mediaConsent, setMediaConsent] = useState(false);
   const [toolsConsent, setToolsConsent] = useState(false);
-  const [variant, setVariant] = useState<"cpu" | "cuda" | null>(null);
+  const [variant, setVariant] = useState<"cpu" | "cuda" | null>(singleVariant);
   const [environmentConsent, setEnvironmentConsent] = useState<
     "cpu" | "cuda" | null
   >(null);
@@ -83,6 +88,12 @@ export function SetupWizard({
       runTokenRef.current += 1;
     };
   }, []);
+
+  useEffect(() => {
+    if (variant === null && singleVariant !== null) {
+      setVariant(singleVariant);
+    }
+  }, [singleVariant, variant]);
 
   function toggle(list: string[], value: string): string[] {
     return list.includes(value)
@@ -172,13 +183,21 @@ export function SetupWizard({
   }
 
   async function installRecommended(): Promise<void> {
+    const mediaReady =
+      status.mediaTools.ffmpeg?.installed === true &&
+      status.mediaTools.ffprobe?.installed === true;
+    const toolsReady = Object.values(status.tools).every(
+      (tool) => tool.installed,
+    );
+    const cpuReady = status.environments.cpu?.complete === true;
+    const demucsInstalled =
+      status.models.find((model) => model.id === "htdemucs_ft")?.installed ===
+      true;
     if (
-      !mediaConsent ||
-      !toolsConsent ||
-      environmentConsent !== "cpu" ||
-      (!modelConsents.includes("htdemucs_ft") &&
-        status.models.find((model) => model.id === "htdemucs_ft")?.installed !==
-          true)
+      (!mediaReady && !mediaConsent) ||
+      (!toolsReady && !toolsConsent) ||
+      (!cpuReady && environmentConsent !== "cpu") ||
+      (!demucsInstalled && !modelConsents.includes("htdemucs_ft"))
     ) {
       return;
     }
@@ -190,34 +209,43 @@ export function SetupWizard({
     setModelConsents((current) =>
       current.includes("htdemucs_ft") ? current : [...current, "htdemucs_ft"],
     );
-    const steps: Array<{
+    const pending: Array<{
       kind: SetupOperation;
-      label: string;
+      title: string;
       start: () => Promise<SetupJobState>;
-    }> = [
-      {
+    }> = [];
+    if (!mediaReady) {
+      pending.push({
         kind: "media",
-        label: "Recommended 1/4 · Media tools",
+        title: "Media tools",
         start: () => client.startMediaTools(true),
-      },
-      {
+      });
+    }
+    if (!toolsReady) {
+      pending.push({
         kind: "tools",
-        label: "Recommended 2/4 · Analysis tools",
+        title: "Analysis tools",
         start: () => client.startTools(true),
-      },
-      {
+      });
+    }
+    if (!cpuReady) {
+      pending.push({
         kind: "environment",
-        label: "Recommended 3/4 · CPU environment",
+        title: "CPU environment",
         start: () => client.startEnvironment("cpu", true),
-      },
-      {
+      });
+    }
+    if (!demucsInstalled) {
+      pending.push({
         kind: "models",
-        label: "Recommended 4/4 · Demucs model",
+        title: "Demucs model",
         start: () => client.startModels(["htdemucs_ft"], ["htdemucs_ft"]),
-      },
-    ];
-    for (const step of steps) {
-      const ok = await runJob(step.kind, step.label, step.start, () => {
+      });
+    }
+    for (let index = 0; index < pending.length; index += 1) {
+      const step = pending[index];
+      const label = `Recommended ${index + 1}/${pending.length} · ${step.title}`;
+      const ok = await runJob(step.kind, label, step.start, () => {
         void installRecommended();
       });
       if (!ok || !mountedRef.current) return;
@@ -290,6 +318,11 @@ export function SetupWizard({
   const mediaToolsInstalled =
     status.mediaTools.ffmpeg?.installed === true &&
     status.mediaTools.ffprobe?.installed === true;
+  const bundledMediaTools = status.mode === "packaged" && mediaToolsInstalled;
+  const bundledAnalysisTools =
+    Object.keys(status.tools).length > 0 &&
+    (status.platform === "windows" ||
+      (status.mode === "packaged" && toolsInstalled));
   const demucs = status.models.find((model) => model.id === "htdemucs_ft");
   const demucsConsent =
     demucs?.installed === true || modelConsents.includes("htdemucs_ft");
@@ -324,7 +357,11 @@ export function SetupWizard({
     status.environments.cpu?.complete !== true &&
     environmentConsent !== "cpu"
   ) {
-    recommendedMissing.push("select CPU and accept its environment licence");
+    recommendedMissing.push(
+      singleVariant === "cpu"
+        ? "accept the CPU environment licence"
+        : "select CPU and accept its environment licence",
+    );
   }
   if (demucs?.installed !== true && !modelConsents.includes("htdemucs_ft")) {
     recommendedMissing.push("accept the Demucs licence");
@@ -332,7 +369,7 @@ export function SetupWizard({
 
   const progress = job === null ? 0 : Math.round(job.progress * 100);
   const licenceComponents = setupLicenceComponents(status);
-  const bundledComponents = setupBundledComponents();
+  const bundledComponents = setupBundledComponents(status);
   const licenceTextKeys = Array.from(
     new Set(
       licenceComponents.flatMap((component) => component.licenceTextKeys),
@@ -404,8 +441,9 @@ export function SetupWizard({
         )}
         {status.skipped && !status.ready && (
           <p className="setup-note" data-testid="setup-skipped">
-            Setup was skipped. Analysis, separation and import stay unavailable
-            until their requirements are installed.
+            {mediaToolsInstalled && toolsInstalled
+              ? "Setup was skipped. Importing and analysis are ready with bundled tools; stem separation stays unavailable until an inference environment and a model are installed."
+              : "Setup was skipped. Analysis, separation and import stay unavailable until their requirements are installed."}
           </p>
         )}
         {error !== null && (
@@ -504,11 +542,13 @@ export function SetupWizard({
               ))}
             </ul>
             <div className="setup-caveat" data-testid="setup-ffmpeg-nonfree">
-              <strong>FFmpeg build licence:</strong> GPL-3.0-or-later. Linux x64
-              and macOS arm64 use Martin Riedl 9.0.2; the Linux build is
-              configured with <code>--enable-nonfree</code> and is not legally
-              redistributable. PALM downloads it at setup time and does not
-              bundle or redistribute it. Windows uses gyan.dev 8.1.2 essentials.
+              <strong>FFmpeg build licence:</strong> GPL-3.0-or-later. The Linux
+              x64 Martin Riedl 9.0.2 build is configured with{" "}
+              <code>--enable-nonfree</code> and is not legally redistributable,
+              so PALM downloads it at setup time and does not bundle it in Linux
+              packages. Packaged macOS arm64 (Martin Riedl 9.0.2 GPL) and
+              Windows x64 (gyan.dev 9.0.2 essentials) releases bundle
+              redistributable GPL builds with corresponding source offers.
             </div>
             <details
               className="setup-licence-texts"
@@ -704,10 +744,11 @@ export function SetupWizard({
         </section>
 
         <section className="setup-section" data-testid="setup-media-tools">
-          <h2>Media tools</h2>
+          <h2>{bundledMediaTools ? "Bundled media tools" : "Media tools"}</h2>
           <p className="setup-note">
-            FFmpeg and FFprobe are downloaded by this setup. They are not a
-            system prerequisite and do not need to be installed beforehand.
+            {bundledMediaTools
+              ? "FFmpeg and FFprobe are bundled with PALM and ready to use. They are not a system prerequisite."
+              : "FFmpeg and FFprobe are downloaded by this setup. They are not a system prerequisite and do not need to be installed beforehand."}
           </p>
           <ul className="setup-tool-list">
             {Object.entries(status.mediaTools).map(([name, tool]) => (
@@ -723,25 +764,29 @@ export function SetupWizard({
               </li>
             ))}
           </ul>
-          <label className="setup-consent">
-            <input
-              type="checkbox"
-              aria-label="Accept media tools licences"
-              checked={mediaConsent}
-              onChange={(event) => setMediaConsent(event.target.checked)}
-            />
-            I accept the FFmpeg/FFprobe GPL-3.0 licences.
-          </label>
-          <button
-            type="button"
-            data-testid="setup-media-install"
-            disabled={busy || mediaToolsInstalled || !mediaConsent}
-            onClick={installMediaTools}
-          >
-            {mediaToolsInstalled
-              ? "Media tools installed"
-              : "Install media tools"}
-          </button>
+          {!bundledMediaTools && (
+            <>
+              <label className="setup-consent">
+                <input
+                  type="checkbox"
+                  aria-label="Accept media tools licences"
+                  checked={mediaConsent}
+                  onChange={(event) => setMediaConsent(event.target.checked)}
+                />
+                I accept the FFmpeg/FFprobe GPL-3.0 licences.
+              </label>
+              <button
+                type="button"
+                data-testid="setup-media-install"
+                disabled={busy || mediaToolsInstalled || !mediaConsent}
+                onClick={installMediaTools}
+              >
+                {mediaToolsInstalled
+                  ? "Media tools installed"
+                  : "Install media tools"}
+              </button>
+            </>
+          )}
           {mediaLicence && (
             <div className="setup-action-links" data-testid="setup-media-links">
               <a
@@ -786,15 +831,14 @@ export function SetupWizard({
 
         <section className="setup-section" data-testid="setup-tools">
           <h2>
-            {status.platform === "windows" &&
-            Object.keys(status.tools).length > 0
+            {bundledAnalysisTools
               ? "Bundled analysis tools"
               : "Optional GPL tools"}
           </h2>
           <p className="setup-note">
             Sonic Annotator and the Vamp plugin pack provide chord, key and
-            tempo analysis. On Windows they are bundled with PALM and need no
-            download or administrator install.
+            tempo analysis. In packaged builds they are bundled with PALM and
+            need no download or administrator install.
           </p>
           <ul className="setup-tool-list">
             {Object.entries(status.tools).map(([name, tool]) => (
@@ -825,10 +869,7 @@ export function SetupWizard({
               </li>
             ))}
           </ul>
-          {!(
-            status.platform === "windows" &&
-            Object.keys(status.tools).length > 0
-          ) && (
+          {!bundledAnalysisTools && (
             <>
               <label className="setup-consent">
                 <input
@@ -877,13 +918,12 @@ export function SetupWizard({
         <section className="setup-section" data-testid="setup-environments">
           <h2>Inference environment</h2>
           <p className="setup-note">
-            Choose one PyTorch environment. CPU works everywhere; CUDA needs an
-            NVIDIA GPU and driver.
+            {singleVariant === "cpu"
+              ? "Install the local CPU PyTorch environment for stem separation."
+              : "Choose one PyTorch environment. CPU works everywhere; CUDA needs an NVIDIA GPU and driver."}
           </p>
           <div className="setup-environment-options">
-            {(["cpu", "cuda"] as const)
-              .filter((choice) => status.environments[choice] !== undefined)
-              .map((choice) => (
+            {availableVariants.map((choice) => (
                 <label key={choice} className="setup-environment-card">
                   <input
                     type="radio"

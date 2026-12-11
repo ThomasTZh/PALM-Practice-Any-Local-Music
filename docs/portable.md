@@ -54,11 +54,20 @@ rights are used. `palm.cmd` is only the diagnostic fallback in the appendix.
 
 ### macOS experimental
 
-Open the DMG and drag **`PALM.app`** onto the **Applications** shortcut, then
-double-click it. If Gatekeeper
-blocks the unsigned app, right-click **Open** or use System Settings > Privacy
-& Security > **Open Anyway**. Finder starts the control window directly, with no
-Terminal.app window.
+Open the DMG and drag **`PALM.app`** onto the **Applications** shortcut. Because
+this experimental build is ad-hoc signed and not notarized, browser downloads
+attach `com.apple.quarantine` recursively to `PALM.app` and its nested bundled
+libraries/executables. On macOS 15 (Sequoia) and newer, **System Settings >
+Privacy & Security > Open Anyway** approves only the top-level bundle and may
+still block nested ad-hoc libraries; run once in Terminal:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/PALM.app
+```
+
+Then double-click **`PALM.app`** in Finder. After this one-time quarantine
+removal, `PALM.app` launches the control window directly on double-click, with
+no Terminal.app window.
 
 ## Appendix: diagnostic console and recovery commands
 
@@ -139,23 +148,29 @@ support is not claimed.
 
 ## macOS experimental app
 
-`PALM.app` is an unsigned Apple Silicon arm64 app. Extract it under
-`~/Applications` and right-click **Open** the first time; macOS may require
-confirming **Open** or removing quarantine with
-`xattr -dr com.apple.quarantine ~/Applications/PALM.app`. It is not signed or
-notarized. The DMG contains `PALM.app` and an `Applications` symlink; the ZIP
-contains the same app. Place the app's payload at `Contents/Resources/app` if
-you assemble it manually; the packaged ZIP/DMG already contains it.
+`PALM.app` is an unsigned (ad-hoc signed) Apple Silicon arm64 app with a
+compiled Mach-O launcher (`packaging/macos/palm_launcher.c`) and generated
+`PALM.icns` icon. Open the DMG and drag `PALM.app` onto **Applications** (or
+`~/Applications`), then double-click it. On first launch under macOS 15+, click
+**Done** on the unidentified-developer warning, then open **System Settings >
+Privacy & Security > Security > Open Anyway**, authenticate, and click **Open**.
+(Optional troubleshooting appendix for terminal users only:
+`xattr -dr com.apple.quarantine /Applications/PALM.app`.) It is not Developer
+ID signed or notarized. The DMG contains `PALM.app` and an `Applications`
+symlink; the ZIP contains the same app with preserved symlinks. Place the app's
+payload at `Contents/Resources/app` if you assemble it manually; the packaged
+ZIP/DMG already contains it.
 
-The wrapper sets `PALM_MODE=packaged`, `PALM_APP_ROOT`, the native
-`PALM_DATA_DIR` (`~/Library/Application Support/palm` unless overridden) and
-`PYTHONPATH`, then executes `Contents/Resources/app/bin/palm --window`. Finder
-starts the control window directly, with no Terminal.app window. The control
-window starts the
-server, waits for health, opens the browser once and
-offers Open browser, View logs, Quit and Check for updates.
-`--status`, `--stop`, `--no-browser`, `--no-terminal` and `--data-dir` remain
-advanced recovery flags.
+The native launcher sets `PALM_MODE=packaged`, `PALM_APP_ROOT`, the native
+`PALM_DATA_DIR` (`~/Library/Application Support/palm` unless overridden), and
+`PYTHONPATH`, strips LaunchServices `-psn_*` flags, clears host Tcl/Tk
+overrides, and execs the bundled Python launcher with `--window`. Finder
+starts the control window directly, with no Terminal.app window. Both **Quit**
+and `Cmd+Q` (or **PALM > Quit**) stop the server cleanly. The control window
+starts the server, waits for health, opens the browser once and offers Open
+browser, View logs, Quit and Check for updates. `--status`, `--stop`,
+`--no-browser`, `--no-terminal` and `--data-dir` remain advanced recovery
+flags.
 
 FFmpeg/FFprobe, Sonic Annotator and the Vamp plugins are bundled in
 `PALM.app` with licence/source archives; setup detects them, so there is no

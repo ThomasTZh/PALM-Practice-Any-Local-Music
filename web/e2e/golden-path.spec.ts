@@ -457,6 +457,9 @@ test("golden path: import, analyze, reopen, practise and export", async ({
       ? `[${testInfo.project.name}] transport position advanced from ${startPosition.toFixed(2)}s to ${advanced.toFixed(2)}s; audible output not verified in headless mode`
       : `[${testInfo.project.name}] AudioWorklet is available and the AudioContext runs, but the headless transport position did not advance; position/speed/loop-wrap assertions are skipped and no audible verification is claimed. Chromium runs the full transport assertions.`,
   });
+  if (testInfo.project.name === "chromium") {
+    expect(audioAdvanced).toBe(true);
+  }
   if (!audioAdvanced) {
     // Still prove the transport state machine through the real UI: a second
     // click must pause and a third must resume.
@@ -485,10 +488,10 @@ test("golden path: import, analyze, reopen, practise and export", async ({
       type: "speed-change",
       description:
         `[${title}] position delta at 0.5x over 1.5 s: ${delta.toFixed(2)} s ` +
-        `(accepted 0.55-1.15)`,
+        `(accepted 0.55-0.95)`,
     });
     expect(delta).toBeGreaterThan(0.55);
-    expect(delta).toBeLessThan(1.15);
+    expect(delta).toBeLessThan(0.95);
     await page.getByLabel("Practice speed").selectOption("1");
   }
 

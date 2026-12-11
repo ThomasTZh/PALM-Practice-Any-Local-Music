@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "platform": "macos-arm64",
+  "cache": "storage/bundled-tools/macos",
+  "assets": {
+    "ffmpeg": {
+      "file": "ffmpeg-9.0.2-macos-arm64.zip",
+      "member": "ffmpeg",
+      "version": "9.0.2",
+      "size": 28395699,
+      "sha256": "c8ed4c4e6978a03c485edbfe4e0a5dc2380f8a30bba5150531b31b094492d924",
+      "url": "https://ffmpeg.martin-riedl.de/download/macos/arm64/1789931890_9.0.2/ffmpeg.zip",
+      "license": "GPL-3.0-or-later"
+    },
+    "ffprobe": {
+      "file": "ffprobe-9.0.2-macos-arm64.zip",
+      "member": "ffprobe",
+      "version": "9.0.2",
+      "size": 28317701,
+      "sha256": "fcbe839537485eaee7a7a8bc5cbc0f90d53617e80943e8a5b2e31cb851197ea6",
+      "url": "https://ffmpeg.martin-riedl.de/download/macos/arm64/1789931890_9.0.2/ffprobe.zip",
+      "license": "GPL-3.0-or-later"
+    },
+    "sonic_annotator": {
+      "file": "sonic-annotator-1.7.0-macos.tar.gz",
+      "version": "1.7",
+      "size": 10638233,
+      "sha256": "cb54f46af0f6c16b8274998d025019021b3b6c50410b8a8e2024d0aa7e65b040",
+      "url": "https://github.com/sonic-visualiser/sonic-annotator/releases/download/sonic-annotator-1.7/sonic-annotator-1.7.0-macos.tar.gz",
+      "license": "GPL-2.0-or-later"
+    }
+  },
+  "sources": {
+    "ffmpeg-9.0.2.tar.xz": {
+      "sha256": "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e",
+      "url": "https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz"
+    },
+    "sonic-annotator-1.7.tar.gz": {
+      "sha256": "aac7ecbab2c782ae278f76754a6f119436f966a7f819582c31c4291adfb78be6",
+      "url": "https://github.com/sonic-visualiser/sonic-annotator/archive/refs/tags/sonic-annotator-1.7.tar.gz"
+    }
+  }
+}

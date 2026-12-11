@@ -25,9 +25,9 @@ uploading recordings to an online service.
 
 - **Native control window and launcher:** Launch `bin/palm` (Linux), `PALM.exe`
   (Windows beta, built from `packaging/windows/palm_launcher.c`), or `PALM.app`
-  (macOS experimental) to start the loopback server, open the browser once, view
-  logs, and stop cleanly via **Quit** (closing only the browser tab leaves the
-  server running).
+  (macOS experimental, built from `packaging/macos/palm_launcher.c`) to start
+  the loopback server, open the browser once, view logs, and stop cleanly via
+  **Quit** or `Cmd+Q` (closing only the browser tab leaves the server running).
 - **Local import and project store:** `basseparate serve` probes local audio or
   video files with FFprobe, decodes one canonical PCM copy at the project rate,
   writes waveform peaks, and stores atomic versioned projects.
@@ -127,8 +127,13 @@ verify the SHA-256 checksum, then launch the native control window:
   QM/Chordino Vamp plugins with their licences and source archives; setup
   downloads only the CPU runtime and chosen separation model after consent.
 - **macOS Apple Silicon (unsigned experimental):** Open
-  `PALM-<version>-macos-arm64.dmg`, drag `PALM.app` onto **Applications**, and
-  use right-click **Open** on first launch.
+  `PALM-<version>-macos-arm64.dmg` and drag `PALM.app` onto **Applications**.
+  Because this experimental build is ad-hoc signed and not notarized, macOS 15+
+  attaches `com.apple.quarantine` to nested libraries/executables on browser
+  downloads and **System Settings > Privacy & Security > Open Anyway** may still
+  block nested libraries. Run once in Terminal:
+  `xattr -dr com.apple.quarantine /Applications/PALM.app`, then double-click
+  `PALM.app` in Finder (subsequent launches open directly with no Terminal).
 
 See [docs/portable.md](docs/portable.md),
 [packaging/release-notes.md](packaging/release-notes.md),

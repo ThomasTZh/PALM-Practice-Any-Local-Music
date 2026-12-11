@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import argparse
 import errno
+import signal
 import socket
 import sys
 import threading
 import time
 import webbrowser
 from pathlib import Path
+from types import FrameType
+from typing import Any
 
 import uvicorn
 
@@ -108,6 +111,11 @@ def _close_if_owned(sock: socket.socket, owned_by_server: bool, context: str) ->
 
 def _open_browser(url: str) -> None:
     try:
+        if sys.platform == "darwin":
+            from basseparate.launcher import open_url_in_browser
+
+            open_url_in_browser(url)
+            return
         webbrowser.open(url)
     except OSError as error:
         if _closed_socket_error(error):
@@ -165,6 +173,7 @@ def serve(args: argparse.Namespace) -> int:
         log_level=args.log_level,
         access_log=False,
         lifespan="on",
+        timeout_graceful_shutdown=3,
     )
     server = uvicorn.Server(config)
     failure: list[BaseException] = []
@@ -205,14 +214,45 @@ def serve(args: argparse.Namespace) -> int:
     if not args.no_browser:
         threading.Timer(0.5, _open_browser, args=[url]).start()
 
+    shutdown_requested = threading.Event()
+    previous_sigterm: Any = None
+    installed_sigterm = False
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+
+        def _handle_sigterm(_signum: int, _frame: FrameType | None) -> None:
+            shutdown_requested.set()
+            server.should_exit = True
+
+        previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+        installed_sigterm = True
+
+    def _begin_shutdown() -> None:
+        jobs = getattr(app.state, "jobs", None)
+        if jobs is not None and hasattr(jobs, "cancel_all"):
+            # Unblock SSE streams and signal active subprocesses before uvicorn
+            # waits for graceful connection teardown.
+            jobs.cancel_all(wait_timeout=0.0)
+        server.should_exit = True
+
     try:
         while thread.is_alive():
+            if shutdown_requested.is_set():
+                print("basseparate: stopping (SIGTERM)", file=sys.stderr)
+                _begin_shutdown()
+                thread.join(timeout=6)
+                break
             thread.join(timeout=0.25)
     except KeyboardInterrupt:
         print("basseparate: stopping", file=sys.stderr)
-        server.should_exit = True
-        thread.join(timeout=10)
+        _begin_shutdown()
+        thread.join(timeout=6)
     finally:
+        if installed_sigterm and previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+        # Belt-and-suspenders job cleanup in case uvicorn exited before lifespan ran.
+        jobs = getattr(app.state, "jobs", None)
+        if jobs is not None and hasattr(jobs, "cancel_all"):
+            jobs.cancel_all(wait_timeout=5.0)
         # Once uvicorn/asyncio has taken the listening socket, it closes it as
         # part of server.run shutdown. Closing it again here is the Windows
         # WSAENOTSOCK/WinError 10038 path; only close sockets we still own.

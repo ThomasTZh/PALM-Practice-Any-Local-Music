@@ -47,15 +47,32 @@ if "--list" in args:
     sys.exit(0)
 
 if "-s" in args:
+    target_transform = args[args.index("-s") + 1]
     print("vamp:plugin_version " + chr(34) * 3 + "5" + chr(34) * 3)
-    print(':transform_plugin a vamp:Plugin ; vamp:identifier "chordino" .')
-    print('vamp:parameter [ vamp:identifier "boostn" ] ;')
-    print('vamp:value "0.1"^^xsd:float ;')
+    if "qm-barbeattracker" in target_transform:
+        output_id = target_transform.rsplit(":", 1)[-1]
+        print(':transform_plugin a vamp:Plugin ; vamp:identifier "qm-barbeattracker" .')
+        print(
+            'vamp:parameter_binding [ vamp:parameter [ vamp:identifier "bpb" ] ; '
+            'vamp:value "4"^^xsd:float ; ] ;'
+        )
+        print(f'vamp:output [ vamp:identifier "{output_id}" ] .')
+    else:
+        print(':transform_plugin a vamp:Plugin ; vamp:identifier "chordino" .')
+        print('vamp:parameter [ vamp:identifier "boostn" ] ;')
+        print('vamp:value "0.1"^^xsd:float ;')
     sys.exit(0)
 output = args[args.index("--csv-one-file") + 1]
 if "-t" in args:
     ttl = __import__("pathlib").Path(args[args.index("-t") + 1]).read_text(encoding="utf-8")
-    transform = "custom:simplechord" if "chordino" in ttl else "custom"
+    if "chordino" in ttl:
+        transform = "custom:simplechord"
+    elif 'vamp:identifier "bars"' in ttl:
+        transform = "custom:bars"
+    elif 'vamp:identifier "beats"' in ttl:
+        transform = "custom:beats"
+    else:
+        transform = "custom"
 else:
     transform = args[args.index("-d") + 1]
 audio = args[-1]
@@ -69,6 +86,7 @@ if log:
         handle.write(json.dumps({
             "args": args,
             "transform": transform,
+            "ttl": ttl if "-t" in args else None,
             "audio": audio,
             "frames": frames,
             "format": wave_format,
@@ -547,3 +565,41 @@ def test_windows_flags_keep_cancellation_behaviour(
 
     assert_hidden_process_flags(calls)
     assert any(call[0] == "popen" for call in calls)
+
+
+def test_bpb_transform_rewrites_parameter_and_passes_ttl_for_non_four(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for M1: non-4/4 meters pass bpb via Transform RDF to qm-barbeattracker."""
+    from basseparate.sonic_annotator import _bpb_transform
+
+    skeleton = (
+        ":transform a vamp:Transform ;\n"
+        "    vamp:parameter_binding [\n"
+        '        vamp:parameter [ vamp:identifier "bpb" ] ;\n'
+        '        vamp:value "4"^^xsd:float ;\n'
+        "    ] ;\n"
+        '    vamp:output [ vamp:identifier "bars" ] .\n'
+    )
+    rewritten = _bpb_transform(skeleton, 3)
+    assert 'vamp:value "3"^^xsd:float' in rewritten
+    assert 'vamp:value "4"^^xsd:float' not in rewritten
+
+    log_path = tmp_path / "sonic.log"
+    monkeypatch.setenv("FAKE_LOG", str(log_path))
+    backend = SonicAnnotatorBackend(binary=fake_binary(tmp_path), plugin_paths=(tmp_path,))
+    result = backend.analyze(
+        np.zeros(100, dtype=np.float32),
+        sample_rate=10,
+        bpb=3,
+        lead_in_seconds=0.0,
+        specs=features.plugin_specs(3),
+    )
+    assert result.plugins[-1].parameters["bpb"] == 3.0
+    entries = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    beat_entry = next(e for e in entries if e["transform"] == "custom:beats")
+    bar_entry = next(e for e in entries if e["transform"] == "custom:bars")
+    assert "-t" in beat_entry["args"] and "-d" not in beat_entry["args"]
+    assert "-t" in bar_entry["args"] and "-d" not in bar_entry["args"]
+    assert 'vamp:value "3"^^xsd:float' in beat_entry["ttl"]
+    assert 'vamp:value "3"^^xsd:float' in bar_entry["ttl"]

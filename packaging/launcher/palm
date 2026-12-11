@@ -22,7 +22,13 @@ else
     exit 1
 fi
 
-DATA_ROOT=${PALM_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/palm}
+if [ -n "${PALM_DATA_DIR:-}" ]; then
+    DATA_ROOT=$PALM_DATA_DIR
+elif [ "$(uname -s 2>/dev/null || echo '')" = "Darwin" ]; then
+    DATA_ROOT="$HOME/Library/Application Support/palm"
+else
+    DATA_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/palm"
+fi
 
 if [ -n "${PALM_PYTHON:-}" ]; then
     PYTHON=$PALM_PYTHON

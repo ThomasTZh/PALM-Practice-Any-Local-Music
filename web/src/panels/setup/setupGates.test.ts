@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { setupGates, type SetupStatus } from "../../state/setup";
+import {
+  setupBundledComponents,
+  setupGates,
+  setupLicenceComponents,
+  type SetupStatus,
+} from "../../state/setup";
 
 function status(
   readiness: Partial<SetupStatus["readiness"]>,
@@ -52,9 +57,51 @@ describe("separation setup gates", () => {
     };
     const gates = setupGates(stale);
     expect(gates.canSeparate).toBe(false);
-    expect(gates.canAnalyze).toBe(false);
+    // Chord/key/beat analysis uses Sonic Annotator / Vamp and does not require
+    // the PyTorch separation environment.
+    expect(gates.canAnalyze).toBe(true);
+    expect(gates.analyzeReason).toBeNull();
     expect(gates.separateReason).toContain("Repair environment");
-    expect(gates.analyzeReason).toContain("Repair environment");
+  });
+
+  it("allows analysis without a CPU/CUDA environment when bundled tools are ready", () => {
+    const gates = setupGates(
+      status({ environment_ready: false, model_ready: false }, "macos"),
+    );
+    expect(gates.canImport).toBe(true);
+    expect(gates.canAnalyze).toBe(true);
+    expect(gates.analyzeReason).toBeNull();
+    expect(gates.canSeparate).toBe(false);
+  });
+
+  it("keeps import, analysis, and already-installed separation working when low-disk check fails on APFS (M3, F4)", () => {
+    const lowDiskInstalled = status({}, "macos");
+    lowDiskInstalled.checks = {
+      ffmpeg: { ok: true, status: "ok", detail: "ffmpeg ok" },
+      ffprobe: { ok: true, status: "ok", detail: "ffprobe ok" },
+      glibc: { ok: true, status: "ok", detail: "not required on macOS" },
+      disk: {
+        ok: false,
+        status: "missing",
+        detail: "3000 MiB free; 5120 MiB required",
+      },
+    };
+    const installedGates = setupGates(lowDiskInstalled);
+    expect(installedGates.canImport).toBe(true);
+    expect(installedGates.importReason).toBeNull();
+    expect(installedGates.canAnalyze).toBe(true);
+    expect(installedGates.analyzeReason).toBeNull();
+    expect(installedGates.canSeparate).toBe(true);
+    expect(installedGates.separateReason).toBeNull();
+
+    // Before a model/env is installed, low disk still gates separation downloads.
+    const lowDiskUninstalled = status({ model_ready: false }, "macos");
+    lowDiskUninstalled.checks = lowDiskInstalled.checks;
+    const uninstalledGates = setupGates(lowDiskUninstalled);
+    expect(uninstalledGates.canImport).toBe(true);
+    expect(uninstalledGates.canAnalyze).toBe(true);
+    expect(uninstalledGates.canSeparate).toBe(false);
+    expect(uninstalledGates.separateReason).toContain("system checks");
   });
 
   it("disables Separate with a model setup path", () => {
@@ -101,5 +148,46 @@ describe("Windows bundled analysis", () => {
       "no 64-bit Vamp plugin distribution",
     );
     expect(gates.canSeparate).toBe(true);
+  });
+});
+
+describe("macOS bundled tool labels", () => {
+  it("labels macOS bundled FFmpeg, Sonic Annotator, and GPL Vamp plugins accurately", () => {
+    const mac = status({}, "macos");
+    mac.mediaTools = {
+      ffmpeg: {
+        installed: true,
+        path: "/Applications/PALM.app/Contents/Resources/app/tools/ffmpeg/ffmpeg",
+        version: "9.0.2",
+        build: "bundled macOS FFmpeg",
+        license: "GPL-3.0-or-later",
+        source_url: "https://ffmpeg.martin-riedl.de/",
+      },
+      ffprobe: {
+        installed: true,
+        path: "/Applications/PALM.app/Contents/Resources/app/tools/ffmpeg/ffprobe",
+        version: "9.0.2",
+        build: "bundled macOS FFmpeg",
+        license: "GPL-3.0-or-later",
+        source_url: "https://ffmpeg.martin-riedl.de/",
+      },
+    };
+    mac.tools = {};
+    mac.environments = {};
+    mac.environmentVariants = ["cpu"];
+    mac.models = [];
+
+    const components = setupLicenceComponents(mac);
+    const byId = Object.fromEntries(components.map((c) => [c.id, c]));
+    expect(byId["media-ffmpeg"].requirementLabel).toBe("Bundled with PALM");
+    expect(byId["tool-sonic"].requirementLabel).toBe("Bundled with PALM");
+    expect(byId["tool-vamp"].requirementLabel).toBe("Bundled with PALM");
+    expect(byId["tool-vamp"].licence).toBe("GPL-2.0-or-later");
+    expect(byId["tool-vamp"].name).toContain("QM Vamp");
+
+    const bundled = setupBundledComponents(mac);
+    expect(bundled.some((c) => c.id === "bundled-ffmpeg")).toBe(true);
+    expect(bundled.some((c) => c.id === "bundled-sonic-annotator")).toBe(true);
+    expect(bundled.some((c) => c.id === "bundled-vamp-plugins")).toBe(true);
   });
 });

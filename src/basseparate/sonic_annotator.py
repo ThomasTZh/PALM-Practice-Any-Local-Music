@@ -29,6 +29,7 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 
+from basseparate import platform_support
 from basseparate.analysis_backend import (
     TAIL_PADDING_SECONDS,
     AnalysisBackendError,
@@ -508,6 +509,7 @@ class SonicAnnotatorBackend:
                 stderr=stderr,
                 env=self._env(),
                 shell=False,
+                start_new_session=platform_support.POSIX and not platform_support.WINDOWS,
                 **hidden_process_kwargs(),
             )
             deadline = time.monotonic() + self.timeout_seconds
@@ -626,6 +628,19 @@ class SonicAnnotatorBackend:
                     csv_paths["mode"], default_columns=("time", "values", "label")
                 )
                 key_feature_map["mode"] = [_row(row) for row in mode_rows]
+            beats_ttl: Path | None = None
+            bars_ttl: Path | None = None
+            if bpb != 4:
+                beats_ttl = root / "beats.ttl"
+                beats_ttl.write_text(
+                    _bpb_transform(self.plugin_skeleton(resolved.beats), bpb),
+                    encoding="utf-8",
+                )
+                bars_ttl = root / "bars.ttl"
+                bars_ttl.write_text(
+                    _bpb_transform(self.plugin_skeleton(resolved.bars), bpb),
+                    encoding="utf-8",
+                )
             self._run(
                 resolved.beats,
                 beats_path,
@@ -634,6 +649,7 @@ class SonicAnnotatorBackend:
                 stage="Sonic Annotator: beats",
                 on_progress=on_progress,
                 fraction=0.6,
+                transform_path=beats_ttl,
             )
             self._run(
                 resolved.bars,
@@ -643,6 +659,7 @@ class SonicAnnotatorBackend:
                 stage="Sonic Annotator: bars",
                 on_progress=on_progress,
                 fraction=0.8,
+                transform_path=bars_ttl,
             )
             if on_progress is not None:
                 on_progress(0.9, "Sonic Annotator: parsing CSV")
@@ -716,6 +733,18 @@ def _chordino_transform(skeleton: str) -> str:
     return updated
 
 
+def _bpb_transform(skeleton: str, bpb: int) -> str:
+    """Bind the requested beats-per-bar value on a host-generated bar/beat skeleton."""
+    pattern = re.compile(
+        r'(vamp:identifier "bpb"\s*\][^;]*;\s*vamp:value ")[^"]+("\^\^xsd:float)',
+        re.DOTALL,
+    )
+    updated, count = pattern.subn(rf"\g<1>{int(bpb)}\g<2>", skeleton)
+    if count != 1:
+        raise SonicParseError("qm-barbeattracker skeleton does not expose the bpb parameter")
+    return updated
+
+
 def _choose(available: Sequence[SonicPlugin], plugin: str, output: str) -> SonicPlugin | None:
     matches = [item for item in available if item.plugin == plugin and item.output == output]
     if not matches:
@@ -757,11 +786,4 @@ def _tail(text: str, limit: int = STDERR_TAIL_BYTES) -> str:
 
 
 def _terminate(process: subprocess.Popen[bytes]) -> None:
-    if process.poll() is not None:
-        return
-    process.terminate()
-    try:
-        process.wait(timeout=TERMINATION_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
+    platform_support.terminate_subprocess_tree(process, grace_seconds=TERMINATION_GRACE_SECONDS)

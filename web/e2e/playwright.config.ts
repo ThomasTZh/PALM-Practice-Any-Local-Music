@@ -8,7 +8,18 @@ import { defineConfig, devices } from "@playwright/test";
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "../..");
 const port = Number(process.env.BASSEPARATE_E2E_PORT ?? 8899);
-const baseURL = `http://127.0.0.1:${port}`;
+const externalBaseURL = process.env.BASSEPARATE_E2E_BASE_URL?.trim();
+const baseURL = externalBaseURL || `http://127.0.0.1:${port}`;
+const useBundledChromium =
+  process.env.PLAYWRIGHT_USE_BUNDLED_CHROMIUM === "1" ||
+  process.env.CI === "true" ||
+  process.platform === "darwin";
+const chromiumChannel =
+  process.env.PLAYWRIGHT_CHROMIUM_CHANNEL?.trim() ||
+  (useBundledChromium ? undefined : "chrome");
+const includeWebKit =
+  process.env.BASSEPARATE_E2E_INCLUDE_WEBKIT === "1" ||
+  process.platform === "darwin";
 
 /**
  * The installed offline browsers. Playwright's own browser bundle is older
@@ -57,7 +68,12 @@ export default defineConfig({
     // Machine-readable annotations (speed delta, loop samples, export shape)
     // make the five-run stability proof auditable; the file is test output
     // under the ignored test-results directory.
-    ["json", { outputFile: resolve(repoRoot, "web", "test-results", "e2e-report.json") }],
+    [
+      "json",
+      {
+        outputFile: resolve(repoRoot, "web", "test-results", "e2e-report.json"),
+      },
+    ],
   ],
   outputDir: resolve(repoRoot, "web", "test-results"),
   use: {
@@ -67,15 +83,19 @@ export default defineConfig({
     video: "off",
     viewport: { width: 1280, height: 900 },
   },
-  webServer: {
-    command: `.venv/bin/python scripts/e2e_server.py --port ${port}`,
-    cwd: repoRoot,
-    url: `${baseURL}/api/health`,
-    reuseExistingServer: false,
-    timeout: 180_000,
-    stdout: "pipe",
-    stderr: "pipe",
-  },
+  ...(externalBaseURL
+    ? {}
+    : {
+        webServer: {
+          command: `.venv/bin/python scripts/e2e_server.py --port ${port}`,
+          cwd: repoRoot,
+          url: `${baseURL}/api/health`,
+          reuseExistingServer: false,
+          timeout: 180_000,
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      }),
   projects: [
     {
       name: "firefox",
@@ -96,11 +116,19 @@ export default defineConfig({
       use: {
         ...devices["Desktop Chrome"],
         browserName: "chromium",
-        channel: "chrome",
-        launchOptions: {
-          args: ["--autoplay-policy=no-user-gesture-required"],
-        },
+        ...(chromiumChannel ? { channel: chromiumChannel } : {}),
       },
     },
+    ...(includeWebKit
+      ? [
+          {
+            name: "webkit",
+            use: {
+              ...devices["Desktop Safari"],
+              browserName: "webkit" as const,
+            },
+          },
+        ]
+      : []),
   ],
 });

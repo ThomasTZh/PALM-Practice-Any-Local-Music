@@ -156,3 +156,34 @@ def test_partial_recovery_reuses_installed_media_tools(
     result = install_media_tools(runtime, platform="linux", downloader=must_not_download)
     assert calls == []
     assert all(item["installed"] for item in result.values())
+
+
+def test_bundled_macos_ffmpeg_reports_macos_build_and_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = RuntimePaths.from_environment(
+        mode="packaged", app_root=tmp_path / "app", data_root=tmp_path / "data"
+    )
+    ffmpeg_dir = runtime.app_root / "tools" / "ffmpeg"
+    ffmpeg_dir.mkdir(parents=True)
+    (ffmpeg_dir / "ffmpeg").write_bytes(b"bin")
+    (ffmpeg_dir / "ffprobe").write_bytes(b"bin")
+    (runtime.app_root / "tools" / "bundled-tools.json").write_text(
+        json.dumps(
+            {
+                "platform": "macos",
+                "ffmpeg": {
+                    "version": "9.0.2",
+                    "build": "bundled macOS FFmpeg",
+                    "license": "GPL-3.0-or-later",
+                    "source": "https://ffmpeg.martin-riedl.de/",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(media_tools, "platform_name", lambda: "macos")
+    status = media_tools.media_tools_status(runtime)
+    assert status["ffmpeg"]["build"] == "bundled macOS FFmpeg"
+    assert status["ffprobe"]["build"] == "bundled macOS FFmpeg"
+    assert status["ffmpeg"]["source_url"] == "https://ffmpeg.martin-riedl.de/"

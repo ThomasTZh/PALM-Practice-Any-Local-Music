@@ -272,7 +272,9 @@ def test_terminal_command_selects_the_first_available_emulator() -> None:
         seen.append(name)
         return "/usr/bin/xterm" if name == "xterm" else None
 
-    command = terminal_command(["python", "-m", "basseparate.launcher"], which=which)
+    command = terminal_command(
+        ["python", "-m", "basseparate.launcher"], which=which, platform="linux"
+    )
     assert command == ["/usr/bin/xterm", "-e", "python", "-m", "basseparate.launcher"]
     assert seen == ["x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "xterm"]
 
@@ -373,6 +375,7 @@ def test_open_terminal_attaches_a_guarded_child_and_falls_back() -> None:
         which=which,
         popen=popen,
         environment={"DISPLAY": ":0"},
+        platform="linux",
     )
     command, kwargs = calls[0]
     assert command[:2] == ["/usr/bin/x-terminal-emulator", "-e"]
@@ -387,9 +390,10 @@ def test_open_terminal_attaches_a_guarded_child_and_falls_back() -> None:
         which=which,
         popen=popen,
         environment={launcher.TERMINAL_MARKER: "1"},
+        platform="linux",
     )
     assert len(calls) == before
-    assert not open_terminal([], which=lambda _name: None, popen=popen)
+    assert not open_terminal([], which=lambda _name: None, popen=popen, platform="linux")
     assert terminal_active({launcher.TERMINAL_MARKER: "1"}) is True
     assert terminal_active({}) is False
 
@@ -694,3 +698,75 @@ def test_uvicorn_owned_socket_is_not_closed_again() -> None:
     unowned = Socket()
     cli._close_if_owned(unowned, False, "server shutdown")  # type: ignore[arg-type]
     assert unowned.closed is True
+
+
+def test_explicit_window_failure_never_opens_terminal_and_notifies_on_macos(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from basseparate import control
+
+    opened_terminal: list[object] = []
+    alerts: list[Path] = []
+
+    monkeypatch.setattr(control, "run_control", lambda _paths, **_kw: None)
+    monkeypatch.setattr(
+        launcher, "open_terminal", lambda argv: opened_terminal.append(argv) or True
+    )
+    monkeypatch.setattr(launcher, "_show_macos_window_error", lambda log: alerts.append(log))
+    monkeypatch.setattr(launcher.sys, "platform", "darwin")
+    monkeypatch.setattr(launcher.sys, "stdin", io.StringIO())
+
+    code = main(["--window", "--data-dir", str(tmp_path)])
+    assert code == 1
+    assert opened_terminal == []
+    assert alerts == [tmp_path / "logs" / "launcher.log"]
+    assert (
+        "control window unavailable under --window"
+        in (tmp_path / "logs" / "launcher.log").read_text()
+    )
+    assert "could not open the control window" in capsys.readouterr().err
+
+
+def test_open_url_in_browser_uses_usr_bin_open_on_macos(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> Any:
+        seen.append(cmd)
+        return launcher.subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(launcher.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        launcher.shutil, "which", lambda name: "/usr/bin/open" if name == "open" else None
+    )
+    monkeypatch.setattr(launcher.subprocess, "run", fake_run)
+    assert launcher.open_url_in_browser("http://127.0.0.1:4321/") is True
+    assert seen == [["/usr/bin/open", "http://127.0.0.1:4321/"]]
+
+
+def test_show_macos_window_error_suppresses_timeout_expired(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("PALM_NO_GUI_ALERT", raising=False)
+    monkeypatch.setattr(launcher.shutil, "which", lambda name: "/usr/bin/osascript")
+
+    def slow_run(*_args: object, **_kwargs: object) -> Any:
+        raise launcher.subprocess.TimeoutExpired(["osascript"], 30)
+
+    monkeypatch.setattr(launcher.subprocess, "run", slow_run)
+    launcher._show_macos_window_error(tmp_path / "launcher.log")
+
+
+def test_launcher_environment_strips_tcl_and_tk_library(runtime: RuntimePaths) -> None:
+    env = launcher.launcher_environment(
+        runtime,
+        base={
+            "TCL_LIBRARY": "/opt/tcl",
+            "TK_LIBRARY": "/opt/tk",
+            "PYTHONEXECUTABLE": "/tmp/python",
+        },
+    )
+    assert "TCL_LIBRARY" not in env
+    assert "TK_LIBRARY" not in env
+    assert "PYTHONEXECUTABLE" not in env

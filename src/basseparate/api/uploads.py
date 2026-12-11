@@ -13,6 +13,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO
+from urllib.parse import unquote_to_bytes
 
 from fastapi import Request
 
@@ -40,25 +41,70 @@ class ParsedForm:
     fields: dict[str, str] = field(default_factory=dict)
 
 
-def parse_boundary(content_type: str) -> bytes:
-    header, _, parameters = content_type.partition(";")
-    if header.strip().lower() != "multipart/form-data":
-        raise UploadError("expected a multipart/form-data upload")
-    for parameter in parameters.split(";"):
-        key, _, raw_value = parameter.strip().partition("=")
-        if key.lower() != "boundary":
+def _split_header_parameters(header_value: str) -> list[str]:
+    """Split a MIME header on ``;`` outside double-quoted parameter values."""
+    segments: list[str] = []
+    current: list[str] = []
+    in_quotes = False
+    escaped = False
+    for char in header_value:
+        if in_quotes:
+            current.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_quotes = False
             continue
-        value = raw_value.strip().strip('"')
+        if char == ";":
+            segments.append("".join(current))
+            current = []
+            continue
+        if char == '"':
+            in_quotes = True
+        current.append(char)
+    segments.append("".join(current))
+    return segments
+
+
+def parse_boundary(content_type: str) -> bytes:
+    segments = _split_header_parameters(content_type)
+    if not segments or segments[0].strip().lower() != "multipart/form-data":
+        raise UploadError("expected a multipart/form-data upload")
+    for parameter in segments[1:]:
+        key, sep, raw_value = parameter.strip().partition("=")
+        if not sep or key.strip().lower() != "boundary":
+            continue
+        value = raw_value.strip()
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            value = value[1:-1].replace('\\"', '"')
         if value:
             return value.encode("latin-1")
         break
     raise UploadError("multipart boundary is missing")
 
 
+def decode_rfc5987_value(raw: str) -> str:
+    """Decode an RFC 5987 ``charset'lang'value`` header parameter."""
+    charset, sep1, rest = raw.partition("'")
+    if not sep1:
+        return raw
+    _lang, sep2, encoded = rest.partition("'")
+    if not sep2:
+        return raw
+    encoding = charset.strip() or "utf-8"
+    try:
+        return unquote_to_bytes(encoded).decode(encoding, "replace")
+    except LookupError:
+        return unquote_to_bytes(encoded).decode("utf-8", "replace")
+
+
 def header_parameter(header_value: str, parameter: str) -> str | None:
-    for segment in header_value.split(";"):
-        key, _, raw_value = segment.strip().partition("=")
-        if key.lower() != parameter:
+    target = parameter.lower()
+    for segment in _split_header_parameters(header_value):
+        key, sep, raw_value = segment.strip().partition("=")
+        if not sep or key.strip().lower() != target:
             continue
         value = raw_value.strip()
         if len(value) >= 2 and value[0] == value[-1] == '"':
@@ -190,7 +236,12 @@ async def parse_multipart_upload(
             headers = await reader.read_headers()
             disposition = headers.get("content-disposition", "")
             name = header_parameter(disposition, "name")
-            filename = header_parameter(disposition, "filename")
+            filename_star = header_parameter(disposition, "filename*")
+            filename = (
+                decode_rfc5987_value(filename_star)
+                if filename_star is not None
+                else header_parameter(disposition, "filename")
+            )
             if filename is not None:
                 if name is None:
                     raise UploadError("file part has no form field name")

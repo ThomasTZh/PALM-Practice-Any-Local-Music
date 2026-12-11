@@ -11,6 +11,7 @@ under the two-second requirement.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import threading
@@ -115,6 +116,7 @@ class JobManager:
         self._cancel_events: dict[str, threading.Event] = {}
         self._runners: dict[str, JobRunner] = {}
         self._threads: dict[str, threading.Thread] = {}
+        self._shutting_down = threading.Event()
 
     def register(self, kind: str, runner: JobRunner) -> None:
         with self._lock:
@@ -172,6 +174,33 @@ class JobManager:
         if event is not None:
             event.set()
         return self._update(job_id, message="cancellation requested")
+
+    def cancel_all(self, *, wait_timeout: float = 5.0) -> int:
+        """Cancel every active job, close SSE streams, and wait briefly for cleanup."""
+        self._shutting_down.set()
+        with self._lock:
+            active_ids = [
+                job_id for job_id, job in self._jobs.items() if job.state not in TERMINAL_STATES
+            ]
+            events = [
+                self._cancel_events[job_id]
+                for job_id in active_ids
+                if job_id in self._cancel_events
+            ]
+            threads = [self._threads[job_id] for job_id in active_ids if job_id in self._threads]
+        for event in events:
+            event.set()
+        for job_id in active_ids:
+            with contextlib.suppress(JobNotFound):
+                self._update(job_id, message="cancellation requested")
+        deadline = time.monotonic() + max(0.0, wait_timeout)
+        for thread in threads:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if thread.is_alive():
+                thread.join(timeout=remaining)
+        return len(active_ids)
 
     def _update(self, job_id: str, **changes: object) -> Job:
         with self._lock:
@@ -247,7 +276,11 @@ class JobManager:
                 last_change = time.monotonic()
                 if job.state in TERMINAL_STATES:
                     return
+            elif self._shutting_down.is_set():
+                return
             elif time.monotonic() - last_change >= self.heartbeat_seconds:
                 yield heartbeat()
                 last_change = time.monotonic()
+            if self._shutting_down.is_set():
+                return
             await asyncio.sleep(self.poll_seconds)

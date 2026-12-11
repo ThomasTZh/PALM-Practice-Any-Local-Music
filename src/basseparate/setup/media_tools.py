@@ -157,12 +157,19 @@ def media_tools_status(runtime: RuntimePaths | None = None) -> dict[str, dict[st
                 )
         except (OSError, json.JSONDecodeError):
             bundled_metadata = {}
+        current_platform = platform_name()
+        platform_label = {
+            "macos": "macOS",
+            "windows": "Windows",
+            "linux": "Linux",
+        }.get(current_platform, current_platform)
+        build_label = bundled_metadata.get("build") or f"bundled {platform_label} FFmpeg"
         return {
             "ffmpeg": {
                 "installed": True,
                 "path": str(bundled / f"ffmpeg{suffix}"),
                 "version": bundled_metadata.get("version", "9.0.2"),
-                "build": "bundled Windows FFmpeg",
+                "build": build_label,
                 "license": bundled_metadata.get("license", "GPL-3.0-or-later"),
                 "source_url": bundled_metadata.get("source"),
             },
@@ -170,7 +177,7 @@ def media_tools_status(runtime: RuntimePaths | None = None) -> dict[str, dict[st
                 "installed": True,
                 "path": str(bundled / f"ffprobe{suffix}"),
                 "version": bundled_metadata.get("version", "9.0.2"),
-                "build": "bundled Windows FFmpeg",
+                "build": build_label,
                 "license": bundled_metadata.get("license", "GPL-3.0-or-later"),
                 "source_url": bundled_metadata.get("source"),
             },

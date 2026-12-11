@@ -152,11 +152,15 @@ The lockfiles contain the wheel URLs, hashes and sizes for each target
 platform. psutil is a required app dependency, not a separately downloaded
 tool.
 
-## Download-on-first-run: FFmpeg and FFprobe
+## Managed and bundled media tools: FFmpeg and FFprobe
 
-These components are downloaded only after explicit consent and are not
-committed to git or bundled in a release. The manifest records them as
-`downloaded`.
+Linux packages never bundle FFmpeg/FFprobe (Martin Riedl's Linux build uses
+`--enable-nonfree`); Linux setup downloads them only after explicit consent.
+Packaged Windows and macOS releases bundle redistributable GPL-3.0-or-later
+9.0.2 builds with corresponding source archives under
+`licenses/bundled-tools/sources/`, while source checkouts and fallback setups
+download the pinned builds below after explicit consent. The manifest records
+these fallback downloads as `downloaded`.
 
 | Component | Version/build | Platform | Upstream URL | Size | SHA-256 | Licence |
 | --- | --- | --- | --- | ---: | --- | --- |
@@ -170,8 +174,9 @@ committed to git or bundled in a release. The manifest records them as
 Exact Linux and Windows `ffmpeg -L`/`ffprobe -L` output, and the macOS build
 configuration extracted from the signed Mach-O binary, are in
 `licenses/third_party/notices/ffmpeg-media-licenses.txt`. The Linux Martin
-Riedl build reports nonfree parts; PALM does not redistribute any managed
-media binary.
+Riedl build reports nonfree parts and is never redistributed by PALM; packaged
+Windows and macOS releases bundle GPL-3.0-or-later builds with corresponding
+source archives.
 
 ## Documentation match
 

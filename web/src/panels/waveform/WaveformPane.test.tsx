@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 
-import { fireEvent, render, screen } from "@testing-library/react";
+import { useState } from "react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import type { Selection } from "./selection";
@@ -201,6 +202,21 @@ describe("WaveformPane scrolling and wheel zoom", () => {
     const zoomed = onViewportChange.mock.calls[0][0] as Viewport;
     expect(zoomed.secondsPerPixel).toBeLessThan(FIT.secondsPerPixel);
   });
+
+  it("ignores zero-delta pinch events and scales trackpad pinch smoothly", () => {
+    const zoomed = zoomViewport(FIT, DURATION, WIDTH, 4, 0);
+    const { pane, onViewportChange } = setup({ viewport: zoomed });
+
+    fireEvent.wheel(pane, { deltaY: 0, ctrlKey: true, clientX: 480 });
+    expect(onViewportChange).not.toHaveBeenCalled();
+
+    fireEvent.wheel(pane, { deltaY: -1.5, ctrlKey: true, clientX: 480 });
+    expect(onViewportChange).toHaveBeenCalledTimes(1);
+    const next = onViewportChange.mock.calls[0][0] as Viewport;
+    const ratio = zoomed.secondsPerPixel / next.secondsPerPixel;
+    expect(ratio).toBeGreaterThan(1.0);
+    expect(ratio).toBeLessThan(1.02);
+  });
 });
 
 describe("WaveformPane follow", () => {
@@ -261,5 +277,107 @@ describe("WaveformPane follow", () => {
     expect((onViewportChange.mock.calls[0][0] as Viewport).startSeconds).toBe(
       0,
     );
+  });
+
+  it("prevents Safari gesturestart/gesturechange native zoom and zooms smoothly (M5)", () => {
+    const { pane, onViewportChange } = setup();
+    const startEvent = new Event("gesturestart", { cancelable: true });
+    Object.defineProperty(startEvent, "scale", { value: 1 });
+    pane.dispatchEvent(startEvent);
+    expect(startEvent.defaultPrevented).toBe(true);
+
+    const changeEvent = new Event("gesturechange", { cancelable: true });
+    Object.defineProperty(changeEvent, "scale", { value: 1.2 });
+    Object.defineProperty(changeEvent, "clientX", { value: 480 });
+    pane.dispatchEvent(changeEvent);
+    expect(changeEvent.defaultPrevented).toBe(true);
+    expect(onViewportChange).toHaveBeenCalledTimes(1);
+    const next = onViewportChange.mock.calls[0][0] as Viewport;
+    expect(next.secondsPerPixel).toBeLessThan(FIT.secondsPerPixel);
+
+    const endEvent = new Event("gestureend", { cancelable: true });
+    pane.dispatchEvent(endEvent);
+    expect(endEvent.defaultPrevented).toBe(true);
+  });
+
+  it("tracks Safari gesture scale incrementally across viewport re-renders and deduplicates wheel pinch (F1)", () => {
+    const history: Viewport[] = [];
+    function StatefulHarness() {
+      const [viewport, setViewport] = useState<Viewport>(FIT);
+      return (
+        <WaveformPane
+          lane={LANE}
+          viewport={viewport}
+          durationSeconds={DURATION}
+          selection={null}
+          positionSeconds={0}
+          playing={false}
+          follow={false}
+          widthPx={WIDTH}
+          heightPx={HEIGHT}
+          onViewportChange={(next) => {
+            history.push(next);
+            setViewport(next);
+          }}
+          onSelectionChange={vi.fn()}
+          onSeek={vi.fn()}
+          onTogglePlay={vi.fn()}
+          onToggleFollow={vi.fn()}
+        />
+      );
+    }
+
+    render(<StatefulHarness />);
+    const pane = screen.getByTestId("waveform-mix");
+
+    const start = new Event("gesturestart", { cancelable: true });
+    Object.defineProperty(start, "scale", { value: 1 });
+    act(() => {
+      pane.dispatchEvent(start);
+    });
+
+    for (const scale of [1.1, 1.25, 1.5]) {
+      const ev = new Event("gesturechange", { cancelable: true });
+      Object.defineProperty(ev, "scale", { value: scale });
+      Object.defineProperty(ev, "clientX", { value: 480 });
+      act(() => {
+        pane.dispatchEvent(ev);
+      });
+    }
+    const atPeak = history[history.length - 1];
+    // Total zoom ratio across 1.0 -> 1.1 -> 1.25 -> 1.5 must be ~1.5x, not runaway 2.06x.
+    expect(FIT.secondsPerPixel / atPeak.secondsPerPixel).toBeCloseTo(1.5, 2);
+
+    // Reversing scale (1.5 -> 1.4) must zoom OUT rather than zooming further in.
+    const reverse = new Event("gesturechange", { cancelable: true });
+    Object.defineProperty(reverse, "scale", { value: 1.4 });
+    Object.defineProperty(reverse, "clientX", { value: 480 });
+    act(() => {
+      pane.dispatchEvent(reverse);
+    });
+    const afterReverse = history[history.length - 1];
+    expect(afterReverse.secondsPerPixel).toBeGreaterThan(
+      atPeak.secondsPerPixel,
+    );
+    expect(FIT.secondsPerPixel / afterReverse.secondsPerPixel).toBeCloseTo(
+      1.4,
+      2,
+    );
+
+    act(() => {
+      pane.dispatchEvent(new Event("gestureend", { cancelable: true }));
+    });
+
+    // A ctrl+wheel pinch triggers a re-render; an immediate Safari gesturechange must stay deduplicated.
+    const beforeWheel = history.length;
+    fireEvent.wheel(pane, { deltaY: -10, ctrlKey: true, clientX: 480 });
+    expect(history.length).toBe(beforeWheel + 1);
+    const dup = new Event("gesturechange", { cancelable: true });
+    Object.defineProperty(dup, "scale", { value: 1.2 });
+    Object.defineProperty(dup, "clientX", { value: 480 });
+    act(() => {
+      pane.dispatchEvent(dup);
+    });
+    expect(history.length).toBe(beforeWheel + 1);
   });
 });

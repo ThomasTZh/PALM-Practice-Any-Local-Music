@@ -14,6 +14,7 @@ import math
 import os
 import re
 import tempfile
+import unicodedata
 import wave
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -28,7 +29,7 @@ from basseparate.projects import Project
 
 BYTES_PER_SAMPLE = 2
 CHUNK_FRAMES = 1 << 20
-SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
+SAFE_NAME = re.compile(r"[^\w._-]+")
 SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
@@ -366,6 +367,8 @@ def _read_layer_chunk(
         out[destination] = data
     elif layer.channels == 1:
         out[destination] = data[:, 0:1]
+    elif output_channels == 1:
+        out[destination] = data.mean(axis=1, keepdims=True)
     elif layer.channels > output_channels:
         out[destination] = data[:, :output_channels]
     else:
@@ -374,7 +377,7 @@ def _read_layer_chunk(
 
 
 def _safe_name(project: Project) -> str:
-    cleaned = SAFE_NAME.sub("-", project.name).strip("-.")
+    cleaned = SAFE_NAME.sub("-", unicodedata.normalize("NFC", project.name)).strip("-.")
     return (cleaned or "mixdown")[:80]
 
 
@@ -436,21 +439,26 @@ def export_mixdown(
         temporary.unlink(missing_ok=True)
         raise
 
-    payload = destination.read_bytes()
+    hasher = hashlib.sha256()
+    total_bytes = 0
+    with destination.open("rb") as digest_handle:
+        while chunk := digest_handle.read(1 << 20):
+            hasher.update(chunk)
+            total_bytes += len(chunk)
     return MixdownResult(
         path=destination,
         frames=frames,
         sample_rate=sample_rate,
         channels=channels,
-        bytes=len(payload),
-        sha256=hashlib.sha256(payload).hexdigest(),
+        bytes=total_bytes,
+        sha256=hasher.hexdigest(),
         layer_ids=tuple(layer.id for layer in layers),
     )
 
 
 def safe_export_component(value: str) -> str:
     """A filename-safe component for export ids/names."""
-    cleaned = SAFE_NAME.sub("-", value).strip("-.")
+    cleaned = SAFE_NAME.sub("-", unicodedata.normalize("NFC", value)).strip("-.")
     return cleaned or "export"
 
 

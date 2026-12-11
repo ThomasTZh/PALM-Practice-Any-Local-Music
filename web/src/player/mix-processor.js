@@ -1538,6 +1538,185 @@ export class PlaybackCore {
 }
 
 // ---------------------------------------------------------------------------
+// Hardware sample-rate adapter (sourceRate -> AudioContext.sampleRate)
+
+const RESAMPLE_RADIUS = 6;
+const RESAMPLE_TAPS = RESAMPLE_RADIUS * 2;
+const RESAMPLE_PHASES = 256;
+const RESAMPLE_CORE_BLOCK = 128;
+const RESAMPLE_BUFFER_CAP = 4096;
+
+function buildSincTable(sourceRate, outputRate) {
+  const table = new Float32Array((RESAMPLE_PHASES + 1) * RESAMPLE_TAPS);
+  const fc = Math.min(1, outputRate / sourceRate) * 0.95;
+  const twoRadius = RESAMPLE_RADIUS * 2;
+  for (let p = 0; p <= RESAMPLE_PHASES; p++) {
+    const frac = p / RESAMPLE_PHASES;
+    const base = p * RESAMPLE_TAPS;
+    let sum = 0;
+    for (let j = 0; j < RESAMPLE_TAPS; j++) {
+      const offset = j - (RESAMPLE_RADIUS - 1);
+      const x = offset - frac;
+      const u = (x + RESAMPLE_RADIUS) / twoRadius;
+      const window =
+        u <= 0 || u >= 1
+          ? 0
+          : 0.42 -
+            0.5 * Math.cos(2 * Math.PI * u) +
+            0.08 * Math.cos(4 * Math.PI * u);
+      const t = fc * x;
+      const sinc =
+        Math.abs(t) < 1e-9 ? 1 : Math.sin(Math.PI * t) / (Math.PI * t);
+      const coeff = fc * sinc * window;
+      table[base + j] = coeff;
+      sum += coeff;
+    }
+    if (sum !== 0) {
+      for (let j = 0; j < RESAMPLE_TAPS; j++) table[base + j] /= sum;
+    }
+  }
+  return table;
+}
+
+/**
+ * Resamples PlaybackCore's stereo source-rate output to the hardware
+ * AudioContext sample rate using a precomputed 12-tap polyphase Blackman-
+ * windowed sinc filter. Allocation-free inside `process()`.
+ *
+ * When `outputSampleRate === core.sampleRate`, delegates directly to `core`
+ * with zero overhead.
+ */
+export class ResamplingCore {
+  constructor(core, outputSampleRate) {
+    this.core = core;
+    this.sourceRate = core.sampleRate;
+    this.outputRate =
+      Number.isFinite(outputSampleRate) && outputSampleRate > 0
+        ? outputSampleRate
+        : this.sourceRate;
+    this.bypass = Math.abs(this.outputRate - this.sourceRate) < 1e-6;
+    if (!this.bypass) {
+      this.step = this.sourceRate / this.outputRate;
+      this.table = buildSincTable(this.sourceRate, this.outputRate);
+      this.bufL = new Float32Array(RESAMPLE_BUFFER_CAP);
+      this.bufR = new Float32Array(RESAMPLE_BUFFER_CAP);
+      this.coreBuf = [
+        new Float32Array(RESAMPLE_CORE_BLOCK),
+        new Float32Array(RESAMPLE_CORE_BLOCK),
+      ];
+      this.available = RESAMPLE_RADIUS;
+      this.phase = RESAMPLE_RADIUS;
+    }
+  }
+
+  reset() {
+    if (this.bypass) return;
+    this.bufL.fill(0, 0, RESAMPLE_RADIUS);
+    this.bufR.fill(0, 0, RESAMPLE_RADIUS);
+    this.available = RESAMPLE_RADIUS;
+    this.phase = RESAMPLE_RADIUS;
+  }
+
+  process(time, outputChannels) {
+    if (this.bypass) {
+      return this.core.process(time, outputChannels);
+    }
+    const outFrames = outputChannels.length > 0 ? outputChannels[0].length : 0;
+    const merged = {
+      consumed: 0,
+      underrun: false,
+      ended: false,
+      loopComplete: false,
+      countInDone: false,
+      anchor: null,
+      buffered: this.core.buffered,
+    };
+    if (outFrames <= 0) return merged;
+
+    let needed =
+      Math.floor(this.phase + (outFrames - 1) * this.step) +
+      RESAMPLE_RADIUS +
+      1;
+    while (this.available < needed) {
+      if (this.available + RESAMPLE_CORE_BLOCK > RESAMPLE_BUFFER_CAP) {
+        const keepFrom = Math.max(
+          0,
+          Math.floor(this.phase) - (RESAMPLE_RADIUS - 1),
+        );
+        const remaining = this.available - keepFrom;
+        if (keepFrom > 0 && remaining > 0) {
+          this.bufL.copyWithin(0, keepFrom, this.available);
+          this.bufR.copyWithin(0, keepFrom, this.available);
+          this.available = remaining;
+          this.phase -= keepFrom;
+          needed -= keepFrom;
+        } else {
+          this.reset();
+          needed =
+            Math.floor(this.phase + (outFrames - 1) * this.step) +
+            RESAMPLE_RADIUS +
+            1;
+        }
+      }
+      const pendingSource = this.available - this.phase;
+      const coreTime = time + pendingSource / this.sourceRate;
+      const result = this.core.process(coreTime, this.coreBuf);
+      this.bufL.set(this.coreBuf[0], this.available);
+      this.bufR.set(this.coreBuf[1], this.available);
+      this.available += RESAMPLE_CORE_BLOCK;
+
+      merged.consumed += result.consumed;
+      merged.buffered = result.buffered;
+      if (result.underrun) merged.underrun = true;
+      if (result.ended) merged.ended = true;
+      if (result.loopComplete) merged.loopComplete = true;
+      if (result.countInDone) merged.countInDone = true;
+      if (result.anchor) {
+        const prevWrap = merged.anchor && merged.anchor.wrap === true;
+        merged.anchor = prevWrap
+          ? { ...result.anchor, wrap: true }
+          : result.anchor;
+      }
+    }
+
+    const outL = outputChannels[0];
+    const outR = outputChannels.length > 1 ? outputChannels[1] : null;
+    const bufL = this.bufL;
+    const bufR = this.bufR;
+    const table = this.table;
+    let phase = this.phase;
+    const step = this.step;
+    for (let i = 0; i < outFrames; i++) {
+      const base = Math.floor(phase);
+      const frac = phase - base;
+      const tableOffset = Math.round(frac * RESAMPLE_PHASES) * RESAMPLE_TAPS;
+      const srcStart = base - (RESAMPLE_RADIUS - 1);
+      let accL = 0;
+      let accR = 0;
+      for (let j = 0; j < RESAMPLE_TAPS; j++) {
+        const w = table[tableOffset + j];
+        accL += bufL[srcStart + j] * w;
+        accR += bufR[srcStart + j] * w;
+      }
+      outL[i] = accL;
+      if (outR !== null) outR[i] = accR;
+      phase += step;
+    }
+    this.phase = phase;
+
+    const discard = Math.floor(this.phase) - (RESAMPLE_RADIUS - 1);
+    if (discard >= 512) {
+      const remaining = this.available - discard;
+      this.bufL.copyWithin(0, discard, this.available);
+      this.bufR.copyWithin(0, discard, this.available);
+      this.available = remaining;
+      this.phase -= discard;
+    }
+    return merged;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Worklet adapter
 
 if (typeof AudioWorkletProcessor !== "undefined") {
@@ -1546,6 +1725,13 @@ if (typeof AudioWorkletProcessor !== "undefined") {
       super();
       const opts = (options && options.processorOptions) || {};
       const sampleRate = opts.sampleRate ?? 48000;
+      const outputSampleRate =
+        typeof globalThis.sampleRate === "number" && globalThis.sampleRate > 0
+          ? globalThis.sampleRate
+          : typeof opts.outputSampleRate === "number" &&
+              opts.outputSampleRate > 0
+            ? opts.outputSampleRate
+            : sampleRate;
       const sources =
         Array.isArray(opts.sources) && opts.sources.length > 0
           ? opts.sources
@@ -1573,6 +1759,8 @@ if (typeof AudioWorkletProcessor !== "undefined") {
         engine,
         capacityFrames: opts.capacityFrames ?? 0,
       });
+      this.outputSampleRate = outputSampleRate;
+      this.resampler = new ResamplingCore(this.core, outputSampleRate);
       sabs.forEach((sab, i) => this.core.attachShared(i, sab));
       if (typeof opts.metronomeVolume === "number") {
         this.core.setMetronomeVolume(opts.metronomeVolume);
@@ -1617,6 +1805,7 @@ if (typeof AudioWorkletProcessor !== "undefined") {
           message.audibleFrame,
           message.loop,
         );
+        this.resampler.reset();
         this.port.postMessage({ type: "flushed", generation: this.generation });
       } else if (message.type === "params") {
         this.core.setSourceParams(message.source, message);
@@ -1644,9 +1833,9 @@ if (typeof AudioWorkletProcessor !== "undefined") {
       const time =
         typeof globalThis.currentTime === "number" ? globalThis.currentTime : 0;
       const outputChannels = outputs[0] ?? [];
-      const result = this.core.process(time, outputChannels);
+      const result = this.resampler.process(time, outputChannels);
       const frames = outputChannels.length > 0 ? outputChannels[0].length : 128;
-      const blockStart = Math.round(time * this.core.sampleRate);
+      const blockStart = Math.round(time * this.outputSampleRate);
       this.renderFrame = blockStart + frames;
       if (result.anchor) {
         const message = {
@@ -1685,7 +1874,7 @@ if (typeof AudioWorkletProcessor !== "undefined") {
       // ~10 Hz buffer report for the transport's prefetch loop.
       if (
         this.renderFrame - this.lastBufferedReport >=
-        this.core.sampleRate / 10
+        this.outputSampleRate / 10
       ) {
         this.lastBufferedReport = this.renderFrame;
         this.port.postMessage({

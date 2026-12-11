@@ -182,13 +182,22 @@ def test_macos_dmg_uses_hdiutil_and_pkgutil(
     def runner(command: list[str]):
         commands.append(command)
         if command[0] == "hdiutil" and command[1] == "attach":
+            if sum(1 for c in commands if c[:2] == ["hdiutil", "attach"]) == 1:
+                return tool_assets.subprocess.CompletedProcess(
+                    command, 1, "", "hdiutil: attach failed - Resource temporarily unavailable"
+                )
             mount = Path(command[command.index("-mountpoint") + 1])
             (mount / "Vamp.pkg").write_bytes(b"pkg")
         elif command[0] == "pkgutil":
             expanded = Path(command[-1])
-            expanded.mkdir(parents=True, exist_ok=True)
+            assert not expanded.exists(), (
+                "pkgutil --expand-full requires a non-existent destination"
+            )
+            expanded.mkdir(parents=True, exist_ok=False)
             (expanded / "qm-vamp-plugins.dylib").write_bytes(b"dylib")
+        return None
 
+    monkeypatch.setattr(tool_assets.time, "sleep", lambda _s: None)
     target = install_vamp_plugin_pack(
         runtime,
         platform="macos",
@@ -196,7 +205,10 @@ def test_macos_dmg_uses_hdiutil_and_pkgutil(
         runner=runner,
     )
     assert (target / "qm-vamp-plugins.dylib").is_file()
-    assert commands[0][0] == "hdiutil"
+    assert commands[0][:2] == ["hdiutil", "attach"]
+    assert "-noverify" in commands[0]
+    assert "-noautoopen" in commands[0]
+    assert sum(1 for c in commands if c[:2] == ["hdiutil", "attach"]) == 2
     assert any(command[0] == "pkgutil" for command in commands)
 
 
@@ -398,6 +410,7 @@ def test_windows_bundled_tools_resolve_from_app_payload(
     (app / "tools" / "ffmpeg" / "ffprobe.exe").write_bytes(b"MZ")
     (app / "tools" / "sonic-annotator" / "sonic-annotator.exe").write_bytes(b"MZ")
     (app / "tools" / "vamp-plugins" / "qm-vamp-plugins.dll").write_bytes(b"MZ")
+    (app / "tools" / "vamp-plugins" / "nnls-chroma.dll").write_bytes(b"MZ")
     (app / "tools" / "bundled-tools.json").write_text('{"ffmpeg":{"version":"9.0.2"}}')
     monkeypatch.setattr(platform_support, "WINDOWS", True)
     monkeypatch.setattr(tool_assets, "plugin_suffix", lambda: ".dll")
@@ -405,6 +418,46 @@ def test_windows_bundled_tools_resolve_from_app_payload(
     status = tools.tools_status(runtime)
     assert status["sonic_visualiser"]["installed"] is True
     assert status["vamp_plugin_pack"]["installed"] is True
+    assert status["vamp_plugin_pack"]["license"] == "GPL-2.0-or-later"
+    assert status["vamp_plugin_pack"]["name"] == "QM Vamp & NNLS-Chroma Plugins"
     media = media_tools.media_tools_status(runtime)
     assert media["ffmpeg"]["installed"] is True
     assert media["ffmpeg"]["version"] == "9.0.2"
+
+    # Missing nnls-chroma.dll must mark vamp_plugin_pack as not installed (M4).
+    (app / "tools" / "vamp-plugins" / "nnls-chroma.dll").unlink()
+    assert tools.tools_status(runtime)["vamp_plugin_pack"]["installed"] is False
+
+
+def test_msst_macos_environment_pins_psutil() -> None:
+    """Regression for F12: analysis/envs/msst-macos includes psutil==7.2.2 in lockfile."""
+    project, lock = _managed_environment_project("msst-macos")
+    assert "psutil==7.2.2" in project["project"]["dependencies"]
+    packages = {entry["name"]: entry for entry in lock["package"]}
+    assert packages["psutil"]["version"] == "7.2.2"
+
+
+def test_macos_disk_check_uses_important_available_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for M3: APFS purgeable space reported via CoreFoundation avoids false lockout."""
+    from types import SimpleNamespace
+
+    from basseparate.setup import checks
+
+    app = tmp_path / "app"
+    data = tmp_path / "data"
+    app.mkdir()
+    data.mkdir()
+    runtime = RuntimePaths.from_environment(mode="packaged", app_root=app, data_root=data)
+    monkeypatch.setattr(checks, "MACOS", True)
+    monkeypatch.setattr(checks, "WINDOWS", False)
+    monkeypatch.setattr(
+        checks.shutil,
+        "disk_usage",
+        lambda _p: SimpleNamespace(total=100 * 1024**3, used=98 * 1024**3, free=2 * 1024**3),
+    )
+    monkeypatch.setattr(checks, "_macos_important_available_bytes", lambda _p: 20 * 1024**3)
+    report = checks.system_checks(runtime)
+    assert report["disk"]["ok"] is True
+    assert "20480 MiB" in str(report["disk"]["detail"])

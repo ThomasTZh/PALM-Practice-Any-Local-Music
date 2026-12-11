@@ -12,6 +12,7 @@ import contextlib
 import importlib
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -314,6 +315,75 @@ def hidden_process_kwargs() -> dict[str, Any]:
     }
 
 
+def isolated_process_kwargs() -> dict[str, Any]:
+    """Subprocess kwargs placing POSIX children in their own session/process group."""
+    kwargs = hidden_process_kwargs()
+    if POSIX and not WINDOWS:
+        kwargs["start_new_session"] = True
+    return kwargs
+
+
+def terminate_subprocess_tree(
+    process: subprocess.Popen[Any],
+    *,
+    grace_seconds: float = 2.0,
+) -> None:
+    """Terminate a subprocess and its process group/children, then force-kill."""
+    if process.poll() is not None:
+        return
+    raw_pid = getattr(process, "pid", None)
+    pid = raw_pid if isinstance(raw_pid, int) and raw_pid > 1 else None
+    if POSIX:
+        pgid: int | None = None
+        if pid is not None:
+            with contextlib.suppress(OSError):
+                pgid = os.getpgid(pid)
+        if grace_seconds > 0:
+            if pgid is not None and pgid == pid:
+                with contextlib.suppress(OSError):
+                    os.killpg(pgid, signal.SIGTERM)
+            else:
+                with contextlib.suppress(OSError):
+                    process.terminate()
+            try:
+                process.wait(timeout=grace_seconds)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+        if pgid is not None and pgid == pid:
+            with contextlib.suppress(OSError):
+                os.killpg(pgid, signal.SIGKILL)
+        else:
+            with contextlib.suppress(OSError):
+                process.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            process.wait(timeout=2.0)
+        return
+
+    children: list[Any] = []
+    if pid is not None:
+        with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            children = psutil.Process(pid).children(recursive=True)
+    if grace_seconds > 0:
+        for child in children:
+            with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                child.terminate()
+        with contextlib.suppress(OSError):
+            process.terminate()
+        try:
+            process.wait(timeout=grace_seconds)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    for child in children:
+        with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            child.kill()
+    with contextlib.suppress(OSError):
+        process.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        process.wait(timeout=2.0)
+
+
 def native_data_root(app_name: str = "palm") -> Path | None:
     """Platform-native per-user data directory, or None for platformdirs."""
     if WINDOWS:
@@ -335,6 +405,7 @@ __all__ = [
     "file_lock",
     "fsync_directory",
     "hidden_process_kwargs",
+    "isolated_process_kwargs",
     "kill_process",
     "managed_media_binary",
     "native_data_root",
@@ -346,6 +417,7 @@ __all__ = [
     "python_executable",
     "signal_process",
     "terminate_process",
+    "terminate_subprocess_tree",
     "venv_python",
     "wait_process",
 ]

@@ -192,6 +192,8 @@ def test_environment_uses_uv_project_environment_under_data_root(tmp_path: Path)
     assert result["installed"] is True
     command, env, cwd = calls[0]
     assert command[0] == str(runtime.uv)
+    assert "--frozen" in command
+    assert "--no-install-project" in command
     assert "--offline" not in command
     assert "--index-url" not in command
     assert "UV_INDEX_URL" not in env
@@ -629,3 +631,123 @@ def test_default_run_uv_cancel_terminates_child(
     monkeypatch.setattr(environments.subprocess, "Popen", FakeProcess)
     with pytest.raises(SetupCancelled):
         environments._default_run_uv(["uv", "sync"], {}, tmp_path, cancel=cancel)
+
+
+def test_environment_status_repairs_dangling_symlink_after_relocation(tmp_path: Path) -> None:
+    from basseparate.setup import environments
+
+    runtime = make_runtime(tmp_path)
+    bundled = runtime.app_root / "python" / "bin" / "python3.11"
+    bundled.parent.mkdir(parents=True, exist_ok=True)
+    bundled.write_text("#!/bin/sh\n", encoding="utf-8")
+    bundled.chmod(0o755)
+
+    target = runtime.data_path("environments", "cpu")
+    (target / "bin").mkdir(parents=True)
+    gone = tmp_path / "Volumes" / "PALM" / "python" / "bin" / "python3.11"
+    (target / "bin" / "python").symlink_to(gone)
+    (target / "bin" / "python3").symlink_to(gone)
+    (target / "pyvenv.cfg").write_text(
+        f"home = {gone.parent}\nversion_info = 3.11.15\n", encoding="utf-8"
+    )
+    site_packages = target / "lib" / "python3.11" / "site-packages"
+    for mod in ("demucs", "msst", "psutil"):
+        (site_packages / mod).mkdir(parents=True)
+        (site_packages / mod / "__init__.py").write_text("", encoding="utf-8")
+
+    status = environments.environment_status("cpu", runtime)
+    assert status["installed"] is True
+    assert status["complete"] is True
+    assert (target / "bin" / "python").resolve() == bundled.resolve()
+    assert f"home = {bundled.parent}" in (target / "pyvenv.cfg").read_text(encoding="utf-8")
+
+
+def test_environment_status_marks_unrepairable_dangling_symlink_incomplete(
+    tmp_path: Path,
+) -> None:
+    from basseparate.setup import environments
+
+    runtime = make_runtime(tmp_path)
+    bundled = runtime.app_root / "python" / "bin" / "python3.11"
+    bundled.parent.mkdir(parents=True, exist_ok=True)
+    bundled.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    target = runtime.data_path("environments", "cpu")
+    (target / "bin").mkdir(parents=True)
+    gone = tmp_path / "old-app" / "python" / "bin" / "python3.10"
+    (target / "bin" / "python").symlink_to(gone)
+    (target / "pyvenv.cfg").write_text(
+        f"home = {gone.parent}\nversion_info = 3.10.14\n", encoding="utf-8"
+    )
+
+    status = environments.environment_status("cpu", runtime)
+    assert status["installed"] is True
+    assert status["complete"] is False
+
+
+def test_environment_status_repairs_symlink_while_old_bundle_still_exists(
+    tmp_path: Path,
+) -> None:
+    """Regression for F7: relocating PALM.app while an old copy exists still repoints venv."""
+    from basseparate.setup import environments
+
+    runtime = make_runtime(tmp_path)
+    bundled = runtime.app_root / "python" / "bin" / "python3.11"
+    bundled.parent.mkdir(parents=True, exist_ok=True)
+    bundled.write_text("#!/bin/sh\n", encoding="utf-8")
+    bundled.chmod(0o755)
+
+    old_dmg_python = tmp_path / "Volumes" / "PALM" / "python" / "bin" / "python3.11"
+    old_dmg_python.parent.mkdir(parents=True, exist_ok=True)
+    old_dmg_python.write_text("#!/bin/sh\n", encoding="utf-8")
+    old_dmg_python.chmod(0o755)
+
+    target = runtime.data_path("environments", "cpu")
+    (target / "bin").mkdir(parents=True)
+    (target / "bin" / "python3.11").symlink_to(old_dmg_python)
+    (target / "bin" / "python3").symlink_to("python3.11")
+    (target / "bin" / "python").symlink_to("python3")
+    (target / "pyvenv.cfg").write_text(
+        f"home = {old_dmg_python.parent}\nversion_info = 3.11.15\n", encoding="utf-8"
+    )
+    site_packages = target / "lib" / "python3.11" / "site-packages"
+    for mod in ("demucs", "msst", "psutil"):
+        (site_packages / mod).mkdir(parents=True)
+        (site_packages / mod / "__init__.py").write_text("", encoding="utf-8")
+
+    # Even while old_dmg_python still exists on disk, repair must repoint to bundled.
+    status = environments.environment_status("cpu", runtime)
+    assert status["installed"] is True
+    assert status["complete"] is True
+    for name in ("python", "python3", "python3.11"):
+        assert (target / "bin" / name).resolve() == bundled.resolve()
+    assert f"home = {bundled.parent}" in (target / "pyvenv.cfg").read_text(encoding="utf-8")
+    # Second call is a clean idempotent no-op.
+    assert environments.repair_relocated_venv(target, bundled) is False
+
+
+def test_post_setup_low_disk_keeps_ready_true_while_reporting_disk_warning(
+    tmp_path: Path,
+) -> None:
+    """Regression for F4: dropping below 5 GiB after setup must not reopen Setup Wizard."""
+    runtime = make_runtime(tmp_path)
+    write_registry(runtime)
+    write_fake_environment(runtime.data_path("environments", "cpu"), ("demucs", "msst", "psutil"))
+    entry = load_registry(runtime.registry_path).get("fake-model")
+    install_model(
+        entry,
+        runtime=runtime,
+        fetch=fake_fetch({"https://example.invalid/model-0.ckpt": PAYLOAD}),
+    )
+    service = SetupService(
+        runtime,
+        which=lambda name: f"/usr/bin/{name}" if name in {"ffmpeg", "ffprobe"} else None,
+        disk_probe=lambda _root: type("Usage", (), {"free": 2 * 1024**3})(),
+    )
+    status = service.status()
+    assert status["checks"]["disk"]["ok"] is False
+    assert status["readiness"]["checks_ok"] is False
+    assert status["readiness"]["environment_ready"] is True
+    assert status["readiness"]["model_ready"] is True
+    assert status["ready"] is True
+    assert status["readiness"]["ready"] is True
