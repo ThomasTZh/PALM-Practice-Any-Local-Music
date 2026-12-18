@@ -354,4 +354,52 @@ describe("PcmSource implementations", () => {
     source.dispose();
     await expect(pending).rejects.toThrow("fetch source disposed");
   });
+
+  it("falls back to DirectPcmSource when worker fires onerror or times out during init", async () => {
+    let terminated = false;
+    const errorSource = await createPcmSource({
+      url: "memory://source",
+      channelCount: CHANNELS,
+      fetchBytes: async (_url, start, end) => applyRange(bytes, start, end),
+      workerFactory: () => {
+        const stub = {
+          onmessage: null as ((event: { data: unknown }) => void) | null,
+          onerror: null as
+            ((event: { message?: string; error?: unknown }) => void) | null,
+          postMessage: () => {
+            queueMicrotask(() =>
+              stub.onerror?.({ message: "module load failed" }),
+            );
+          },
+          terminate: () => {
+            terminated = true;
+          },
+        };
+        return stub;
+      },
+    });
+    expect(terminated).toBe(true);
+    expect(errorSource).toBeInstanceOf(DirectPcmSource);
+    errorSource.setGeneration(1);
+    const chunk = await errorSource.fetchRange(0, 32);
+    expect(chunk.frames).toBe(32);
+
+    let timedOutTerminated = false;
+    const timeoutSource = await createPcmSource({
+      url: "memory://source",
+      channelCount: CHANNELS,
+      fetchBytes: async (_url, start, end) => applyRange(bytes, start, end),
+      workerInitTimeoutMs: 15,
+      workerFactory: () => ({
+        onmessage: null,
+        onerror: null,
+        postMessage: () => undefined,
+        terminate: () => {
+          timedOutTerminated = true;
+        },
+      }),
+    });
+    expect(timedOutTerminated).toBe(true);
+    expect(timeoutSource).toBeInstanceOf(DirectPcmSource);
+  });
 });

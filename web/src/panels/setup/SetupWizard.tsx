@@ -95,29 +95,31 @@ export function SetupWizard({
     }
   }, [singleVariant, variant]);
 
-  function toggle(list: string[], value: string): string[] {
-    return list.includes(value)
-      ? list.filter((entry) => entry !== value)
-      : [...list, value];
+  function labelForJobKind(kind: string | undefined): string {
+    switch (kind) {
+      case "setup_tools":
+        return "Tool installation";
+      case "setup_media_tools":
+        return "FFmpeg installation";
+      case "setup_environments":
+        return "Environment installation";
+      case "setup_models":
+        return "Model installation";
+      default:
+        return "Setup";
+    }
   }
 
-  async function runJob(
-    _kind: SetupOperation,
+  async function pollTrackedJob(
+    token: number,
     label: string,
-    startJob: () => Promise<SetupJobState>,
+    initial: SetupJobState,
     retryAction: () => void,
   ): Promise<boolean> {
-    const token = runTokenRef.current + 1;
-    runTokenRef.current = token;
-    setBusy(true);
-    setError(null);
-    setRetry(null);
-    setOperation(label);
+    let state = initial;
+    activeJobRef.current = state.id;
+    setJob(state);
     try {
-      let state = await startJob();
-      activeJobRef.current = state.id;
-      if (!mountedRef.current || token !== runTokenRef.current) return false;
-      setJob(state);
       while (!isTerminal(state.status)) {
         await delay(pollIntervalMs);
         if (!mountedRef.current || token !== runTokenRef.current) return false;
@@ -143,14 +145,134 @@ export function SetupWizard({
     } catch (failure) {
       if (!mountedRef.current || token !== runTokenRef.current) return false;
       setError(errorMessage(failure));
-      setRetry(() => retryAction);
-      setOperation(null);
+      // If activeJobRef is still set (e.g. a transient polling error while the
+      // server job keeps running), Retry reconciles with the existing job first
+      // instead of spawning a duplicate download, and Cancel still stops it.
+      const trackedId = activeJobRef.current;
+      if (trackedId !== null) {
+        setRetry(() => () => {
+          void reconcileOrRetry(label, trackedId, retryAction);
+        });
+      } else {
+        setRetry(() => retryAction);
+        setOperation(null);
+      }
       return false;
     } finally {
-      activeJobRef.current = null;
       if (mountedRef.current && token === runTokenRef.current) {
         setBusy(false);
       }
+    }
+  }
+
+  async function reconcileOrRetry(
+    label: string,
+    existingJobId: string,
+    retryAction: () => void,
+  ): Promise<void> {
+    const token = runTokenRef.current + 1;
+    runTokenRef.current = token;
+    setBusy(true);
+    setError(null);
+    setRetry(null);
+    setOperation(label);
+    try {
+      const current = await client.job(existingJobId);
+      if (!mountedRef.current || token !== runTokenRef.current) return;
+      if (!isTerminal(current.status)) {
+        await pollTrackedJob(token, label, current, retryAction);
+        return;
+      }
+      activeJobRef.current = null;
+      if (current.status === "succeeded") {
+        const next = await client.status();
+        if (!mountedRef.current || token !== runTokenRef.current) return;
+        onStatus(next);
+        setJob(null);
+        setOperation(null);
+        setBusy(false);
+        return;
+      }
+      setBusy(false);
+      retryAction();
+    } catch {
+      if (!mountedRef.current || token !== runTokenRef.current) return;
+      // Cancel any lingering server job before starting fresh so Retry never
+      // writes duplicate .part files concurrently.
+      try {
+        await client.cancel(existingJobId);
+      } catch {
+        // Ignore if the job already ended or is unknown.
+      }
+      activeJobRef.current = null;
+      setBusy(false);
+      retryAction();
+    }
+  }
+
+  useEffect(() => {
+    if (!client.activeJobs) return;
+    let cancelled = false;
+    void client
+      .activeJobs()
+      .then((running) => {
+        if (
+          cancelled ||
+          !mountedRef.current ||
+          activeJobRef.current !== null ||
+          running.length === 0
+        ) {
+          return;
+        }
+        const existing = running[0];
+        const label = labelForJobKind(existing.kind);
+        const token = runTokenRef.current + 1;
+        runTokenRef.current = token;
+        setBusy(true);
+        setError(null);
+        setRetry(null);
+        setOperation(label);
+        void pollTrackedJob(token, label, existing, () => {
+          void client.status().then((next) => {
+            if (mountedRef.current) onStatus(next);
+          });
+        });
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  function toggle(list: string[], value: string): string[] {
+    return list.includes(value)
+      ? list.filter((entry) => entry !== value)
+      : [...list, value];
+  }
+
+  async function runJob(
+    _kind: SetupOperation,
+    label: string,
+    startJob: () => Promise<SetupJobState>,
+    retryAction: () => void,
+  ): Promise<boolean> {
+    const token = runTokenRef.current + 1;
+    runTokenRef.current = token;
+    setBusy(true);
+    setError(null);
+    setRetry(null);
+    setOperation(label);
+    try {
+      const started = await startJob();
+      if (!mountedRef.current || token !== runTokenRef.current) return false;
+      return await pollTrackedJob(token, label, started, retryAction);
+    } catch (failure) {
+      if (!mountedRef.current || token !== runTokenRef.current) return false;
+      setError(errorMessage(failure));
+      setRetry(() => retryAction);
+      setOperation(null);
+      setBusy(false);
+      return false;
     }
   }
 
@@ -924,42 +1046,42 @@ export function SetupWizard({
           </p>
           <div className="setup-environment-options">
             {availableVariants.map((choice) => (
-                <label
-                  key={choice}
-                  className={
-                    variant === choice
-                      ? "setup-environment-card setup-environment-card--selected"
-                      : "setup-environment-card"
-                  }
+              <label
+                key={choice}
+                className={
+                  variant === choice
+                    ? "setup-environment-card setup-environment-card--selected"
+                    : "setup-environment-card"
+                }
+              >
+                <input
+                  type="radio"
+                  name="setup-environment"
+                  aria-label={`${choice.toUpperCase()} environment`}
+                  checked={variant === choice}
+                  onChange={() => {
+                    setVariant(choice);
+                    setEnvironmentConsent(null);
+                  }}
+                />
+                <span className="setup-environment-name">
+                  {choice.toUpperCase()}
+                </span>
+                <span className="setup-muted">
+                  {environmentEstimate(choice)}
+                </span>
+                <span
+                  className="setup-status"
+                  data-ok={status.environments[choice]?.complete === true}
                 >
-                  <input
-                    type="radio"
-                    name="setup-environment"
-                    aria-label={`${choice.toUpperCase()} environment`}
-                    checked={variant === choice}
-                    onChange={() => {
-                      setVariant(choice);
-                      setEnvironmentConsent(null);
-                    }}
-                  />
-                  <span className="setup-environment-name">
-                    {choice.toUpperCase()}
-                  </span>
-                  <span className="setup-muted">
-                    {environmentEstimate(choice)}
-                  </span>
-                  <span
-                    className="setup-status"
-                    data-ok={status.environments[choice]?.complete === true}
-                  >
-                    {status.environments[choice]?.complete === true
-                      ? "Installed"
-                      : status.environments[choice]?.installed === true
-                        ? "Repair needed"
-                        : "Missing"}
-                  </span>
-                </label>
-              ))}
+                  {status.environments[choice]?.complete === true
+                    ? "Installed"
+                    : status.environments[choice]?.installed === true
+                      ? "Repair needed"
+                      : "Missing"}
+                </span>
+              </label>
+            ))}
           </div>
           {environmentNeedsRepair && (
             <p className="setup-note" data-testid="setup-env-repair-note">

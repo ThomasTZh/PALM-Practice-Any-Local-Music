@@ -443,9 +443,14 @@ def check_for_updates(
     """Open the matching release page; never download or replace the app."""
     try:
         page, channel, version = release_page(paths)
-        open_url(page)
+        opened = open_url(page)
     except (ValueError, OSError) as error:
         return f"Update check failed: {error}"
+    if opened is False:
+        return (
+            f"Could not open the {channel} {version} release page automatically. "
+            f"Visit {page} in your browser."
+        )
     is_macos = sys.platform == "darwin" or channel.startswith("macos")
     replace_target = "PALM.app" if is_macos else "the app folder"
     extra = ""

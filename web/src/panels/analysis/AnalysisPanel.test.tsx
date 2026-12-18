@@ -127,7 +127,7 @@ describe("AnalysisPanel", () => {
         "Cached",
       ),
     );
-    expect(onAnalyzed).toHaveBeenCalledWith(SNAPSHOT);
+    expect(onAnalyzed).toHaveBeenCalledWith(SNAPSHOT, "p1");
     expect(screen.getByRole("button", { name: "Run analysis" })).toBeEnabled();
   });
 
@@ -202,6 +202,75 @@ describe("AnalysisPanel", () => {
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "cannot reach the studio server",
+    );
+  });
+
+  it("resets stale state and aborts in-flight analysis when switching projects (H1)", async () => {
+    let resolveStatus!: (value: ReturnType<typeof jobState>) => void;
+    const deferredStatus = new Promise<ReturnType<typeof jobState>>(
+      (resolve) => {
+        resolveStatus = resolve;
+      },
+    );
+    const onAnalyzed = vi.fn();
+    const client: AnalysisJobClient = {
+      start: async () => jobState("running", 0.2),
+      status: async () => deferredStatus,
+    };
+
+    const view = render(
+      <AnalysisPanel
+        projectId="proj-a"
+        analysis={null}
+        client={client}
+        pollIntervalMs={1}
+        onAnalyzed={onAnalyzed}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Run analysis" }));
+    await waitFor(() => {
+      const btn = screen.getByRole("button", { name: "Run analysis" });
+      expect(btn).toBeDisabled();
+      expect(btn).toHaveTextContent(/analysing/i);
+    });
+    expect(screen.getByTestId("analysis-progress")).toBeInTheDocument();
+
+    // Switch to proj-b while proj-a is still running.
+    view.rerender(
+      <AnalysisPanel
+        projectId="proj-b"
+        analysis={null}
+        client={client}
+        pollIntervalMs={1}
+        onAnalyzed={onAnalyzed}
+      />,
+    );
+
+    expect(screen.getByTestId("analysis-cache-badge")).toHaveTextContent(
+      "Not analysed",
+    );
+    expect(screen.getByRole("button", { name: "Run analysis" })).toBeEnabled();
+    expect(screen.queryByTestId("analysis-progress")).not.toBeInTheDocument();
+
+    // Even when proj-a's old promise resolves later, proj-b stays untouched.
+    resolveStatus(
+      jobState("succeeded", 1, {
+        snapshot: {
+          bpm: 132,
+          bpb: 3,
+          key: "G minor",
+          beats: [0, 0.45],
+          bars: [0],
+          chords: [{ startSeconds: 0, endSeconds: 1, label: "Gm" }],
+          cached: false,
+        },
+      }),
+    );
+    await new Promise((resolve) => window.setTimeout(resolve, 20));
+    expect(onAnalyzed).not.toHaveBeenCalled();
+    expect(screen.getByTestId("analysis-cache-badge")).toHaveTextContent(
+      "Not analysed",
     );
   });
 });

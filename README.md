@@ -45,7 +45,7 @@ uploading recordings to an online service.
   Signalsmith Stretch [9], metronome, count-in (audible even with the metronome
   off), bar-snapped sections with drag-to-move/resize and chain looping, synced
   stem waveforms, chord ribbon, C1-C8 semitone spectrogram, and 16-bit WAV
-  mixdown export.
+  mixdown export (via API).
 - **Offline verification harness:** `Makefile` targets (`make doctor`,
   `make fixtures`, `make test-backend`, `make test-web`, `make build-web`,
   `make gate`) and `packaging/verify-clean-room.sh` check linting, strict

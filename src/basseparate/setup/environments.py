@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from typing import Literal
 
 from basseparate.config import RuntimePaths, runtime_paths
 from basseparate.platform_support import (
+    MACOS,
     hidden_process_kwargs,
     isolated_process_kwargs,
     terminate_subprocess_tree,
@@ -370,6 +372,11 @@ def create_environment(
         "--no-config",
         "--system-certs",
     ]
+    if MACOS and platform.machine().lower() in {"arm64", "aarch64"}:
+        # Match PALM.app's LSMinimumSystemVersion=12.0 so environments created on
+        # macOS 14/15 stay compatible if a data root is reused on macOS 12-13.
+        environment["MACOSX_DEPLOYMENT_TARGET"] = "12.0"
+        command.extend(["--python-platform", "aarch64-apple-darwin"])
     if offline:
         command.append("--offline")
     command.extend(

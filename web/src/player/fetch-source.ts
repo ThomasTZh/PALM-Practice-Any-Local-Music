@@ -36,8 +36,11 @@ export interface PcmSource {
 export interface WorkerLike {
   postMessage(message: unknown, transfer?: Transferable[]): void;
   onmessage: ((event: { data: unknown }) => void) | null;
+  onerror?: ((event: { message?: string; error?: unknown }) => void) | null;
   terminate(): void;
 }
+
+const WORKER_INIT_TIMEOUT_MS = 5_000;
 
 export interface PcmSourceOptions {
   url: string;
@@ -47,6 +50,8 @@ export interface PcmSourceOptions {
   fetchBytes?: FetchBytes;
   /** Injectable for tests; returning null selects the direct source. */
   workerFactory?: (() => WorkerLike | null) | null;
+  /** Handshake timeout before falling back to DirectPcmSource. */
+  workerInitTimeoutMs?: number;
 }
 
 interface PendingFetch {
@@ -76,12 +81,40 @@ export class WorkerPcmSource implements PcmSource {
     reject: (error: unknown) => void;
   } | null = null;
 
+  private readyTimer: ReturnType<typeof setTimeout> | null = null;
+
   private constructor(
     private readonly worker: WorkerLike,
     shared: boolean,
   ) {
     this.mode = shared ? "shared" : "transfer";
     worker.onmessage = (event) => this.onMessage(event.data);
+    worker.onerror = (event) => {
+      const message =
+        typeof event?.message === "string" && event.message.trim().length > 0
+          ? event.message
+          : event?.error instanceof Error
+            ? event.error.message
+            : "PCM fetch worker error";
+      this.failAll(new Error(message));
+    };
+  }
+
+  private clearReadyTimer(): void {
+    if (this.readyTimer !== null) {
+      clearTimeout(this.readyTimer);
+      this.readyTimer = null;
+    }
+  }
+
+  private failAll(error: Error): void {
+    this.clearReadyTimer();
+    for (const pending of this.pending.values()) pending.reject(error);
+    this.pending.clear();
+    this.ready?.reject(error);
+    this.ready = null;
+    this.flush?.reject(error);
+    this.flush = null;
   }
 
   static async create(
@@ -95,8 +128,15 @@ export class WorkerPcmSource implements PcmSource {
   }
 
   private init(options: PcmSourceOptions): Promise<void> {
+    const timeoutMs = options.workerInitTimeoutMs ?? WORKER_INIT_TIMEOUT_MS;
     return new Promise((resolve, reject) => {
       this.ready = { resolve, reject };
+      if (timeoutMs > 0) {
+        this.readyTimer = setTimeout(() => {
+          this.readyTimer = null;
+          this.failAll(new Error("PCM fetch worker handshake timed out"));
+        }, timeoutMs);
+      }
       this.worker.postMessage({
         kind: "init",
         url: options.url,
@@ -129,6 +169,7 @@ export class WorkerPcmSource implements PcmSource {
     const message = data as Record<string, unknown> | null;
     if (!message || typeof message !== "object") return;
     if (message.kind === "ready") {
+      this.clearReadyTimer();
       this.ready?.resolve();
       this.ready = null;
       return;
@@ -169,15 +210,12 @@ export class WorkerPcmSource implements PcmSource {
   }
 
   dispose(): void {
+    this.clearReadyTimer();
+    this.worker.onmessage = null;
+    this.worker.onerror = null;
     this.stop();
     this.worker.terminate();
-    for (const pending of this.pending.values())
-      pending.reject(new Error("fetch source disposed"));
-    this.pending.clear();
-    this.ready?.reject(new Error("fetch source disposed"));
-    this.ready = null;
-    this.flush?.reject(new Error("fetch source disposed"));
-    this.flush = null;
+    this.failAll(new Error("fetch source disposed"));
   }
 }
 
@@ -237,7 +275,20 @@ export async function createPcmSource(
       : options.workerFactory;
   const worker = factory ? factory() : null;
   if (worker) {
-    return WorkerPcmSource.create(worker, options, Boolean(options.sab));
+    try {
+      return await WorkerPcmSource.create(
+        worker,
+        options,
+        Boolean(options.sab),
+      );
+    } catch {
+      try {
+        worker.terminate();
+      } catch {
+        // Ignore termination failures during fallback.
+      }
+      return new DirectPcmSource(options);
+    }
   }
   return new DirectPcmSource(options);
 }

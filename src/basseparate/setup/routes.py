@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping
 from typing import Any, Literal
 
@@ -93,12 +94,20 @@ class SetupSkipRequest(BaseModel):
     skip: bool = True
 
 
+_SETUP_SUBMIT_LOCK = threading.Lock()
+_ACTIVE_JOB_STATES = frozenset({"queued", "running"})
+
+
 def _submit(jobs: JobManager, kind: str, params: dict[str, Any]) -> dict[str, Any]:
-    try:
-        job = jobs.submit(kind, params)
-    except KeyError as error:
-        raise HTTPException(status_code=500, detail="setup jobs are not installed") from error
-    return job.to_dict()
+    with _SETUP_SUBMIT_LOCK:
+        for existing in jobs.list():
+            if existing.kind == kind and existing.state in _ACTIVE_JOB_STATES:
+                return existing.to_dict()
+        try:
+            job = jobs.submit(kind, params)
+        except KeyError as error:
+            raise HTTPException(status_code=500, detail="setup jobs are not installed") from error
+        return job.to_dict()
 
 
 def install(app: Any) -> None:

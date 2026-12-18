@@ -548,6 +548,10 @@ def test_check_for_updates_macos_copy_and_dev_releases_url(paths: LauncherPaths)
     assert "replace PALM.app" in message
     assert "xattr -dr com.apple.quarantine" in message
 
+    failed = control.check_for_updates(paths, open_url=lambda _url: False)
+    assert "Could not open" in failed
+    assert "https://github.com/o/r/releases" in failed
+
 
 def test_check_for_updates_reports_metadata_error(paths: LauncherPaths) -> None:
     message = control.check_for_updates(paths, open_url=lambda _url: True)
@@ -983,6 +987,8 @@ def test_macos_packaging_guards_for_launcher_plist_and_shell_wrapper() -> None:
     assert "PYTHONNOUSERSITE" in launcher_c
     assert 'flag_s[] = "-s"' in launcher_c
     assert "PALM_GUI_ALERT_SHOWN" in launcher_c
+    assert "/Volumes/" in launcher_c
+    assert "/AppTranslocation/" in launcher_c
 
     plist = plistlib.loads(
         (repo / "packaging" / "macos" / "PALM.app" / "Contents" / "Info.plist").read_bytes()

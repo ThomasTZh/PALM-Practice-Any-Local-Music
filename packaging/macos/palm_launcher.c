@@ -513,22 +513,37 @@ int main(int argc, char *argv[]) {
         }
         (void)unsetenv("PYTHONEXECUTABLE");
         if (is_gatekeeper_dlerror(dl_err)) {
-            char quoted_bundle[PATH_MAX * 2 + 32];
-            if (!format_shell_path(bundle_dir, quoted_bundle, sizeof(quoted_bundle))) {
+            int needs_copy =
+                strncmp(bundle_dir, "/Volumes/", 9) == 0 ||
+                strstr(bundle_dir, "/AppTranslocation/") != NULL;
+            char gk_msg[PATH_MAX * 2 + 768];
+            if (needs_copy) {
                 (void)snprintf(
-                    quoted_bundle, sizeof(quoted_bundle), "/Applications/PALM.app"
+                    gk_msg,
+                    sizeof(gk_msg),
+                    "macOS blocked a bundled unsigned library (%s). Drag PALM.app "
+                    "to /Applications first, then run "
+                    "\"xattr -dr com.apple.quarantine /Applications/PALM.app\" in "
+                    "Terminal once and reopen PALM.app.",
+                    dl_err
+                );
+            } else {
+                char quoted_bundle[PATH_MAX * 2 + 32];
+                if (!format_shell_path(bundle_dir, quoted_bundle, sizeof(quoted_bundle))) {
+                    (void)snprintf(
+                        quoted_bundle, sizeof(quoted_bundle), "/Applications/PALM.app"
+                    );
+                }
+                (void)snprintf(
+                    gk_msg,
+                    sizeof(gk_msg),
+                    "macOS blocked a bundled unsigned library (%s). Run "
+                    "\"xattr -dr com.apple.quarantine %s\" in Terminal once, "
+                    "then reopen PALM.app.",
+                    dl_err,
+                    quoted_bundle
                 );
             }
-            char gk_msg[PATH_MAX * 2 + 768];
-            (void)snprintf(
-                gk_msg,
-                sizeof(gk_msg),
-                "macOS blocked a bundled unsigned library (%s). Run "
-                "\"xattr -dr com.apple.quarantine %s\" in Terminal once, "
-                "then reopen PALM.app.",
-                dl_err,
-                quoted_bundle
-            );
             show_error_alert("PALM blocked by macOS Gatekeeper", gk_msg);
             free(exec_argv);
             free(filtered);

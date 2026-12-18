@@ -6,6 +6,7 @@ export type SetupJobStatus =
 
 export interface SetupJobState {
   id: string;
+  kind?: string;
   status: SetupJobStatus;
   progress: number;
   message: string;
@@ -92,6 +93,7 @@ export interface SetupClient {
     acceptedModelIds: string[] | boolean,
   ): Promise<SetupJobState>;
   job(jobId: string): Promise<SetupJobState>;
+  activeJobs?(): Promise<SetupJobState[]>;
   cancel(jobId: string): Promise<SetupJobState>;
 }
 

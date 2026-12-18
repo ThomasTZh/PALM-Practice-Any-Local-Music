@@ -1959,4 +1959,90 @@ describe("App stem separation", () => {
     ).toBeInTheDocument();
     expect(screen.queryByTestId("separation-hint")).toBeNull();
   });
+
+  it("ignores a slow earlier openProject before it can dispose the newer transport (M1)", async () => {
+    const projectA = { ...PROJECT_WITHOUT_STEMS, id: "p1", title: "Slow A" };
+    const projectB = {
+      ...PROJECT_WITHOUT_STEMS,
+      id: "p2",
+      title: "Fast B",
+      asset: { ...PROJECT_WITHOUT_STEMS.asset, id: "a2" },
+    };
+    let resolveA!: (value: StudioProject) => void;
+    const slowA = new Promise<StudioProject>((resolve) => {
+      resolveA = resolve;
+    });
+    const openedIds: string[] = [];
+    const disposedIds: string[] = [];
+    const transport = createShellTransport((project) => {
+      openedIds.push(project.id);
+      const rig = makeRig(project);
+      return {
+        ...rig.runtime,
+        dispose: () => {
+          disposedIds.push(project.id);
+        },
+      };
+    });
+    const baseApi = makeApi(projectA);
+    const api: ShellApi = {
+      ...baseApi,
+      async listLibrary() {
+        return [
+          {
+            id: "p1",
+            title: "Slow A",
+            durationSeconds: 8,
+            sampleRate: 48_000,
+            channels: 2,
+            importedAt: "2026-01-01T00:00:00Z",
+            projectId: "p1",
+          },
+          {
+            id: "p2",
+            title: "Fast B",
+            durationSeconds: 8,
+            sampleRate: 48_000,
+            channels: 2,
+            importedAt: "2026-01-01T00:00:00Z",
+            projectId: "p2",
+          },
+        ];
+      },
+      async openProject(id: string) {
+        return id === "p1" ? slowA : projectB;
+      },
+    };
+
+    render(
+      <App
+        api={api}
+        transport={transport}
+        setupClient={createFakeSetupClient(readySetupStatus())}
+        separationClient={separationServer().client}
+      />,
+    );
+
+    await screen.findByRole("button", { name: "Open Slow A" });
+    fireEvent.click(screen.getByRole("button", { name: "Open Slow A" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Fast B" }));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("status-line")).toHaveTextContent(
+        "Loaded Fast B",
+      ),
+    );
+    expect(openedIds).toEqual(["p2"]);
+
+    // Now let Slow A finish; it must never call transport.open("p1") or dispose p2.
+    await act(async () => {
+      resolveA(projectA);
+      await new Promise((resolve) => window.setTimeout(resolve, 20));
+    });
+    expect(openedIds).toEqual(["p2"]);
+    expect(disposedIds).toEqual([]);
+    expect(screen.getByTestId("status-line")).toHaveTextContent(
+      "Loaded Fast B",
+    );
+  });
 });

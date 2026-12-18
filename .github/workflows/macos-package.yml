@@ -5,10 +5,16 @@ on:
     paths:
       - "packaging/macos/**"
       - "packaging/launcher/**"
+      - "packaging/app-runtime/**"
+      - "packaging/bundled-tools/**"
+      - "packaging/install.json"
+      - "pyproject.toml"
+      - "uv.lock"
       - "scripts/package_macos.py"
       - "scripts/verify_macos_pipeline.py"
       - "analysis/**"
       - "src/basseparate/**"
+      - "web/index.html"
       - "web/src/**"
       - "web/e2e/**"
       - "web/package.json"
@@ -80,6 +86,7 @@ jobs:
             tests/unit/test_control \
             tests/unit/test_launcher \
             tests/unit/test_platform_support \
+            tests/unit/test_setup \
             tests/unit/test_analysis_models/test_msst_worker_portability.py
       - name: Verify arm64 Mach-O slices, icon, plist, symlinks, and codesign
         shell: bash

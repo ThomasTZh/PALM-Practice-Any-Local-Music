@@ -301,6 +301,13 @@ function firstBoolean(source: RawRecord | null, key: string): boolean | null {
   return typeof value === "boolean" ? value : null;
 }
 
+const SETUP_JOB_KINDS = new Set([
+  "setup_tools",
+  "setup_media_tools",
+  "setup_environments",
+  "setup_models",
+]);
+
 function parseJob(value: unknown): SetupJobState {
   const raw = recordOrNull(value);
   const id = firstText(raw, ["id"]);
@@ -309,8 +316,10 @@ function parseJob(value: unknown): SetupJobState {
   if (raw === null || id === null || status === undefined) {
     throw new SetupApiError(0, "malformed setup job response");
   }
+  const kind = firstText(raw, ["kind"]) ?? undefined;
   return {
     id,
+    ...(kind ? { kind } : {}),
     status,
     progress: Math.min(1, Math.max(0, firstNumber(raw, ["progress"]) ?? 0)),
     message: firstText(raw, ["message"]) ?? status,
@@ -432,6 +441,26 @@ export function createSetupClient(options: SetupApiOptions = {}): SetupClient {
     },
     async job(jobId) {
       return parseJob(await request(`/api/jobs/${encodeURIComponent(jobId)}`));
+    },
+    async activeJobs() {
+      const payload = recordOrNull(await request("/api/jobs"));
+      const entries = Array.isArray(payload?.jobs) ? payload.jobs : [];
+      const active: SetupJobState[] = [];
+      for (const entry of entries) {
+        try {
+          const parsed = parseJob(entry);
+          if (
+            parsed.kind &&
+            SETUP_JOB_KINDS.has(parsed.kind) &&
+            (parsed.status === "queued" || parsed.status === "running")
+          ) {
+            active.push(parsed);
+          }
+        } catch {
+          // Ignore unrelated or malformed job records.
+        }
+      }
+      return active;
     },
     async cancel(jobId) {
       return parseJob(

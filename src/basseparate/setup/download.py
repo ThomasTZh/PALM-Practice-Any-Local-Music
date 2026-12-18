@@ -4,19 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import ssl
-import subprocess
 import urllib.error
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 
-from basseparate import platform_support
 from basseparate.setup.errors import DownloadError, SetupCancelled
 
 CHUNK_BYTES = 1 << 20
 DOWNLOAD_TIMEOUT_SECONDS = 120
-_MACOS_SSL_CONTEXT: ssl.SSLContext | None = None
-_MACOS_SSL_PROBED = False
+_SYSTEM_SSL_CONTEXT: ssl.SSLContext | None = None
+_SYSTEM_SSL_PROBED = False
 Progress = Callable[[int, int], None]
 Cancel = Callable[[], bool]
 
@@ -33,52 +31,27 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _macos_system_ssl_context() -> ssl.SSLContext | None:
-    """Build an SSLContext augmented with macOS Keychain root/system CAs.
+def _system_ssl_context() -> ssl.SSLContext | None:
+    """Build an SSLContext using native OS certificate trust evaluation.
 
-    Invoked lazily only after default TLS verification raises
-    ``SSLCertVerificationError`` on macOS (e.g. corporate TLS-inspection CAs
-    installed in System.keychain). Never disables certificate verification.
+    Uses ``truststore`` (macOS Security.framework SecTrust across both System
+    and Login keychains, Windows CryptoAPI, or OpenSSL on Linux), respecting
+    per-certificate trust and explicit distrust settings. Never disables TLS
+    certificate verification.
     """
-    global _MACOS_SSL_CONTEXT, _MACOS_SSL_PROBED
-    if not platform_support.MACOS:
-        return None
-    if _MACOS_SSL_PROBED:
-        return _MACOS_SSL_CONTEXT
-    _MACOS_SSL_PROBED = True
-    security = Path("/usr/bin/security")
-    if not security.is_file():
-        return None
-    keychains = [
-        path
-        for path in (
-            "/System/Library/Keychains/SystemRootCertificates.keychain",
-            "/Library/Keychains/System.keychain",
-        )
-        if Path(path).is_file()
-    ]
-    if not keychains:
+    global _SYSTEM_SSL_CONTEXT, _SYSTEM_SSL_PROBED
+    if _SYSTEM_SSL_PROBED:
+        return _SYSTEM_SSL_CONTEXT
+    _SYSTEM_SSL_PROBED = True
+    try:
+        import truststore
+    except ImportError:
         return None
     try:
-        completed = subprocess.run(
-            [str(security), "find-certificate", "-a", "-p", *keychains],
-            capture_output=True,
-            text=True,
-            timeout=10.0,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
+        _SYSTEM_SSL_CONTEXT = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    except (OSError, ssl.SSLError):
         return None
-    pem = completed.stdout.strip()
-    if completed.returncode != 0 or "-----BEGIN CERTIFICATE-----" not in pem:
-        return None
-    try:
-        context = ssl.create_default_context()
-        context.load_verify_locations(cadata=pem)
-    except (ssl.SSLError, ValueError):
-        return None
-    _MACOS_SSL_CONTEXT = context
-    return context
+    return _SYSTEM_SSL_CONTEXT
 
 
 def _is_tls_cert_error(error: BaseException) -> bool:
@@ -149,7 +122,7 @@ def download_file(
         except (urllib.error.URLError, TimeoutError, OSError) as error:
             if _is_tls_cert_error(error):
                 if not retried_tls:
-                    system_ctx = _macos_system_ssl_context()
+                    system_ctx = _system_ssl_context()
                     if system_ctx is not None:
                         ssl_context = system_ctx
                         retried_tls = True
@@ -157,7 +130,8 @@ def download_file(
                 raise DownloadError(
                     f"TLS certificate verification failed for {url}: {error}. "
                     "If you are on a managed network or corporate proxy, trust the "
-                    "proxy root CA in macOS Keychain Access (or set SSL_CERT_FILE) and retry."
+                    "proxy root CA in Keychain Access (Login or System keychain) or "
+                    "set SSL_CERT_FILE and retry."
                 ) from error
             raise DownloadError(f"download failed for {url}: {error}") from error
 

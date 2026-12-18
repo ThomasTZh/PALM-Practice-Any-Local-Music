@@ -42,9 +42,12 @@ def cleanup_abandoned_staging(runtime: RuntimePaths) -> dict[str, int]:
             ):
                 counts["removed_env_staging"] += 1
 
-    models_root = runtime.models_root
-    if models_root.is_dir():
-        for entry in list(models_root.iterdir()):
+    model_dirs: list[Path] = []
+    for candidate in (runtime.models_root / "models", runtime.models_root):
+        if candidate.is_dir() and candidate not in model_dirs:
+            model_dirs.append(candidate)
+    for directory in model_dirs:
+        for entry in list(directory.iterdir()):
             if not entry.is_dir() or not entry.name.startswith("."):
                 continue
             if ".staging-" in entry.name:
@@ -52,7 +55,7 @@ def cleanup_abandoned_staging(runtime: RuntimePaths) -> dict[str, int]:
                     counts["removed_model_staging"] += 1
             elif ".backup-" in entry.name:
                 model_id = entry.name[1:].split(".backup-", 1)[0]
-                target = models_root / model_id if model_id else None
+                target = directory / model_id if model_id else None
                 if target is not None and not target.exists():
                     with contextlib.suppress(OSError):
                         entry.replace(target)

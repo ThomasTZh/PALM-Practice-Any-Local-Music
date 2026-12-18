@@ -732,4 +732,78 @@ describe("SetupWizard", () => {
       "Importing and analysis are ready with bundled tools",
     );
   });
+
+  it("keeps job ID on polling error so Retry reconciles without duplicate downloads and Cancel cancels on server (M3)", async () => {
+    const client = createFakeSetupClient(incompleteSetupStatus());
+    const startTools = vi.fn(async () => job("running", 0.2, { id: "job-77" }));
+    let pollCount = 0;
+    const pollJob = vi.fn(async (id: string) => {
+      pollCount += 1;
+      if (pollCount === 1) {
+        throw new Error("temporary disconnect");
+      }
+      return job("running", 0.5, { id, message: "still downloading" });
+    });
+    const cancel = vi.fn(async (id: string) =>
+      job("cancelled", 0.5, { id, message: "cancelled" }),
+    );
+    client.startTools = startTools;
+    client.job = pollJob;
+    client.cancel = cancel;
+
+    render(
+      <SetupWizard
+        client={client}
+        status={client.getStatus()}
+        onStatus={vi.fn()}
+        onClose={vi.fn()}
+        pollIntervalMs={5}
+      />,
+    );
+
+    fireEvent.click(screen.getByLabelText("Accept GPL tool licences"));
+    fireEvent.click(screen.getByTestId("setup-tools-install"));
+
+    expect(await screen.findByTestId("setup-error")).toHaveTextContent(
+      "temporary disconnect",
+    );
+    expect(startTools).toHaveBeenCalledTimes(1);
+
+    // Retry reconciles with job-77 instead of starting a duplicate setup job.
+    fireEvent.click(screen.getByTestId("setup-retry"));
+    await waitFor(() => expect(pollJob).toHaveBeenCalledTimes(2));
+    expect(startTools).toHaveBeenCalledTimes(1);
+
+    // Cancel sends the real server job ID.
+    fireEvent.click(screen.getByTestId("setup-cancel"));
+    await waitFor(() => expect(cancel).toHaveBeenCalledWith("job-77"));
+  });
+
+  it("reattaches to an already-running setup job on mount after reload (M3)", async () => {
+    const client = createFakeSetupClient(incompleteSetupStatus());
+    client.activeJobs = vi.fn(async () => [
+      job("running", 0.4, {
+        id: "reattach-1",
+        kind: "setup_environments",
+        message: "syncing cpu env",
+      }),
+    ]);
+    client.job = vi.fn(async () =>
+      job("succeeded", 1, { id: "reattach-1", message: "done" }),
+    );
+    const onStatus = vi.fn();
+
+    render(
+      <SetupWizard
+        client={client}
+        status={client.getStatus()}
+        onStatus={onStatus}
+        onClose={vi.fn()}
+        pollIntervalMs={5}
+      />,
+    );
+
+    await waitFor(() => expect(client.job).toHaveBeenCalledWith("reattach-1"));
+    await waitFor(() => expect(onStatus).toHaveBeenCalled());
+  });
 });

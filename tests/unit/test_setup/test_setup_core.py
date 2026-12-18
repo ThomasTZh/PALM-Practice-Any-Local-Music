@@ -860,16 +860,24 @@ def test_packaged_macos_install_tools_refuses_unverified_dmg_fallback(
         install_tools(runtime)
 
 
-def test_download_file_retries_with_macos_system_certs_on_tls_error(
+def test_download_file_retries_with_system_truststore_on_tls_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Regression for F5: macOS Keychain SSLContext fallback handles corporate root CAs."""
+    """Regression for F5 & M5: native OS truststore SSLContext fallback handles custom CAs."""
     import io
     import ssl
     import urllib.error
     import urllib.request
 
+    import truststore
+
     from basseparate.setup import download as download_mod
+
+    # Real _system_ssl_context returns a truststore.SSLContext (no raw security dump).
+    monkeypatch.setattr(download_mod, "_SYSTEM_SSL_PROBED", False)
+    monkeypatch.setattr(download_mod, "_SYSTEM_SSL_CONTEXT", None)
+    real_ctx = download_mod._system_ssl_context()
+    assert isinstance(real_ctx, truststore.SSLContext)
 
     fake_ctx = ssl.create_default_context()
     seen_contexts: list[object] = []
@@ -892,14 +900,14 @@ def test_download_file_retries_with_macos_system_certs_on_tls_error(
         return FakeResponse(PAYLOAD)
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
-    monkeypatch.setattr(download_mod, "_macos_system_ssl_context", lambda: fake_ctx)
+    monkeypatch.setattr(download_mod, "_system_ssl_context", lambda: fake_ctx)
     part = tmp_path / "model.ckpt.part"
     download_mod.download_file("https://example.invalid/model.ckpt", part)
     assert seen_contexts == [None, fake_ctx]
     assert part.read_bytes() == PAYLOAD
 
     # When no system certs help, surface an actionable Keychain / SSL_CERT_FILE message.
-    monkeypatch.setattr(download_mod, "_macos_system_ssl_context", lambda: None)
+    monkeypatch.setattr(download_mod, "_system_ssl_context", lambda: None)
     with pytest.raises(DownloadError, match="Keychain Access"):
         download_mod.download_file("https://example.invalid/model.ckpt", tmp_path / "fail.part")
 
@@ -907,7 +915,7 @@ def test_download_file_retries_with_macos_system_certs_on_tls_error(
 def test_cleanup_abandoned_staging_removes_staging_and_restores_orphan_backup(
     tmp_path: Path,
 ) -> None:
-    """Regression for F6: startup recovery cleans crashed staging and restores hidden models."""
+    """Regression for F6 & M2: cleans real packaged models/<id> staging and restores backups."""
     from basseparate.setup.recovery import cleanup_abandoned_staging
 
     runtime = make_runtime(tmp_path)
@@ -915,19 +923,21 @@ def test_cleanup_abandoned_staging_removes_staging_and_restores_orphan_backup(
     env_staging.mkdir(parents=True)
     (env_staging / "file.bin").write_bytes(b"123")
 
-    model_staging = runtime.models_root / ".htdemucs_ft.staging-abc"
+    # Real packaged models live under <data_root>/models/<id> (runtime.models_root == data_root).
+    real_models_dir = runtime.models_root / "models"
+    model_staging = real_models_dir / ".htdemucs_ft.staging-abc"
     model_staging.mkdir(parents=True)
 
-    # Orphaned backup whose real target is missing must be restored.
-    orphan_backup = runtime.models_root / ".bs-roformer-sw.backup-4242"
+    # Orphaned backup whose real target is missing must be restored under models/<id>.
+    orphan_backup = real_models_dir / ".bs-roformer-sw.backup-4242"
     orphan_backup.mkdir(parents=True)
     (orphan_backup / "weights.ckpt").write_bytes(b"model-data")
 
     # Redundant backup whose real target already exists must be removed.
-    existing_target = runtime.models_root / "scnet-xl-ihf"
+    existing_target = real_models_dir / "scnet-xl-ihf"
     existing_target.mkdir(parents=True)
     (existing_target / "weights.ckpt").write_bytes(b"new-model")
-    redundant_backup = runtime.models_root / ".scnet-xl-ihf.backup-4242"
+    redundant_backup = real_models_dir / ".scnet-xl-ihf.backup-4242"
     redundant_backup.mkdir(parents=True)
 
     # Hidden stem staging dir removed, valid stem cache preserved.
@@ -953,9 +963,86 @@ def test_cleanup_abandoned_staging_removes_staging_and_restores_orphan_backup(
     assert not env_staging.exists()
     assert not model_staging.exists()
     assert not orphan_backup.exists()
-    assert (runtime.models_root / "bs-roformer-sw" / "weights.ckpt").read_bytes() == b"model-data"
+    assert (real_models_dir / "bs-roformer-sw" / "weights.ckpt").read_bytes() == b"model-data"
     assert not redundant_backup.exists()
     assert (existing_target / "weights.ckpt").read_bytes() == b"new-model"
     assert not stem_staging.exists()
     assert (valid_stem / "stems.json").is_file()
     assert resumable_part.read_bytes() == b"partial"
+
+
+def test_create_environment_pins_macos_12_target_on_apple_silicon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for L1: macOS arm64 inference envs pin MACOSX_DEPLOYMENT_TARGET=12.0."""
+    from basseparate.setup import environments as env_mod
+
+    runtime = make_runtime(tmp_path)
+    (runtime.analysis_dir / "envs" / "cpu-macos").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(env_mod, "MACOS", True)
+    monkeypatch.setattr(env_mod.platform, "machine", lambda: "arm64")
+
+    seen: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_uv(command: list[str], env: dict[str, str], _cwd: Path) -> None:
+        seen.append((command, env))
+        target = Path(env["UV_PROJECT_ENVIRONMENT"])
+        (target / "bin").mkdir(parents=True)
+        (target / "bin" / "python").write_text("python", encoding="utf-8")
+
+    create_environment("cpu", runtime=runtime, run_uv=fake_uv)
+    assert len(seen) == 1
+    cmd, env = seen[0]
+    assert env["MACOSX_DEPLOYMENT_TARGET"] == "12.0"
+    assert "--python-platform" in cmd
+    assert cmd[cmd.index("--python-platform") + 1] == "aarch64-apple-darwin"
+
+
+def test_setup_routes_deduplicate_active_jobs_by_kind(tmp_path: Path) -> None:
+    """Regression for M3: concurrent setup requests reuse the active job instead of duplicating."""
+    import threading
+
+    from fastapi.testclient import TestClient
+
+    from basseparate.app import create_app
+    from basseparate.config import Settings
+
+    runtime = make_runtime(tmp_path)
+    write_registry(runtime)
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[int] = []
+
+    service = SetupService(
+        runtime,
+        which=lambda _name: None,
+        disk_probe=lambda _root: type("Usage", (), {"free": 10 * 1024**3})(),
+    )
+
+    def slow_env_job(_context: object, _params: object) -> dict[str, object]:
+        calls.append(1)
+        started.set()
+        release.wait(timeout=5.0)
+        return {"ok": True}
+
+    service.install_environments_job = slow_env_job  # type: ignore[method-assign]
+    settings = Settings(data_dir=runtime.data_root, web_dir=tmp_path / "dist")
+    app = create_app(settings, setup_service=service)
+    try:
+        with TestClient(app) as client:
+            first = client.post(
+                "/api/setup/environments",
+                json={"variant": "cpu", "accept_licenses": True},
+            )
+            assert first.status_code == 202
+            assert started.wait(timeout=2.0)
+
+            second = client.post(
+                "/api/setup/environments",
+                json={"variant": "cpu", "accept_licenses": True},
+            )
+            assert second.status_code == 202
+            assert second.json()["id"] == first.json()["id"]
+            assert len(calls) == 1
+    finally:
+        release.set()
