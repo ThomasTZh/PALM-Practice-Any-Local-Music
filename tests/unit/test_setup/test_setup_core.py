@@ -12,7 +12,11 @@ from basseparate.config import RuntimePaths
 from basseparate.model_registry import load_registry
 from basseparate.setup.checks import system_checks
 from basseparate.setup.download import download_verified
-from basseparate.setup.environments import create_environment
+from basseparate.setup.environments import (
+    available_env_variants,
+    create_environment,
+    environment_spec,
+)
 from basseparate.setup.errors import DownloadError, SetupCancelled
 from basseparate.setup.models import install_model
 from basseparate.setup.service import SetupService
@@ -27,8 +31,8 @@ def make_runtime(tmp_path: Path) -> RuntimePaths:
     app = tmp_path / "app"
     data = tmp_path / "data"
     (app / "analysis").mkdir(parents=True)
-    (app / "analysis" / "envs" / "cpu").mkdir(parents=True)
-    (app / "analysis" / "envs" / "cuda").mkdir(parents=True)
+    for variant in ("cpu", "cuda", "cpu-macos", "cpu-windows", "msst-macos", "msst-windows"):
+        (app / "analysis" / "envs" / variant).mkdir(parents=True)
     (app / "analysis-models").mkdir(parents=True)
     (app / "scripts").mkdir(parents=True)
     return RuntimePaths.from_environment(mode="packaged", app_root=app, data_root=data)
@@ -203,7 +207,7 @@ def test_environment_uses_uv_project_environment_under_data_root(tmp_path: Path)
     assert Path(env["UV_PROJECT_ENVIRONMENT"]).is_relative_to(runtime.data_root)
     assert Path(env["UV_PROJECT_ENVIRONMENT"]).name.startswith(".cpu.staging-")
     assert Path(env["UV_CACHE_DIR"]).is_relative_to(runtime.data_root)
-    assert cwd == runtime.analysis_dir / "envs" / "cpu"
+    assert cwd == environment_spec("cpu", runtime).project_dir
     assert not list((runtime.data_root / "environments").glob(".cpu.staging-*"))
 
 
@@ -216,9 +220,9 @@ def test_environment_failure_and_cancel_remove_staging(tmp_path: Path) -> None:
         raise RuntimeError("disk full")
 
     with pytest.raises(RuntimeError, match="disk full"):
-        create_environment("cuda", runtime=runtime, run_uv=fail_uv)
+        create_environment("cpu", runtime=runtime, run_uv=fail_uv)
     assert seen and not seen[0].exists()
-    assert not list((runtime.data_root / "environments").glob(".cuda.staging-*"))
+    assert not list((runtime.data_root / "environments").glob(".cpu.staging-*"))
     with pytest.raises(SetupCancelled):
         create_environment("cpu", runtime=runtime, run_uv=fail_uv, cancel=lambda: True)
     assert not list((runtime.data_root / "environments").glob(".cpu.staging-*"))
@@ -276,7 +280,12 @@ def test_complete_environment_is_not_rebuilt(tmp_path: Path) -> None:
     assert status["modules"] == {"demucs": True, "msst": True, "psutil": True}
 
 
-def test_tools_create_the_tools_root_on_a_fresh_data_root(tmp_path: Path) -> None:
+def test_tools_create_the_tools_root_on_a_fresh_data_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from basseparate.setup import tools as tools_mod
+
+    monkeypatch.setattr(tools_mod, "platform_name", lambda: "linux")
     runtime = make_runtime(tmp_path)
     assert not runtime.tools_root.exists()
 
@@ -291,7 +300,12 @@ def test_tools_create_the_tools_root_on_a_fresh_data_root(tmp_path: Path) -> Non
     assert all(item["installed"] for item in result.values())
 
 
-def test_tools_accept_an_injected_installer_and_status_is_local(tmp_path: Path) -> None:
+def test_tools_accept_an_injected_installer_and_status_is_local(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from basseparate.setup import tools as tools_mod
+
+    monkeypatch.setattr(tools_mod, "platform_name", lambda: "linux")
     runtime = make_runtime(tmp_path)
 
     def installer(active: RuntimePaths, progress, cancel) -> None:
@@ -325,7 +339,7 @@ def test_setup_service_reports_models_environments_and_readiness(tmp_path: Path)
     status = service.status()
     assert status["mode"] == "packaged"
     assert status["roots"]["models_root"] == str(runtime.data_root)
-    assert set(status["environments"]) == {"cpu", "cuda"}
+    assert set(status["environments"]) == set(available_env_variants())
     assert [model["id"] for model in status["models"]] == ["fake-model"]
     assert status["readiness"]["requires_model_choice"] is True
     assert status["readiness"]["ready"] is False
@@ -529,11 +543,11 @@ def test_environment_mid_uv_cancel_terminates_subprocess(tmp_path: Path) -> None
     timer.start()
     try:
         with pytest.raises(SetupCancelled):
-            create_environment("cuda", runtime=runtime, uv=fake_uv, cancel=stop.is_set)
+            create_environment("cpu", runtime=runtime, uv=fake_uv, cancel=stop.is_set)
     finally:
         timer.cancel()
-    assert not (runtime.data_root / "environments/cuda").exists()
-    assert not list((runtime.data_root / "environments").glob(".cuda.staging-*"))
+    assert not (runtime.data_root / "environments/cpu").exists()
+    assert not list((runtime.data_root / "environments").glob(".cpu.staging-*"))
 
 
 def test_model_retry_resumes_stable_part(tmp_path: Path) -> None:

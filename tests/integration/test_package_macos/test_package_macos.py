@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import plistlib
 import subprocess
 import sys
 import tomllib
@@ -642,6 +643,26 @@ def test_native_dmg_mounts_with_applications_link(tmp_path: Path) -> None:
     assert dmg is not None and dmg.is_file()
     mount = tmp_path / "mount"
     mount.mkdir()
+
+    def detach_stale_image() -> None:
+        info = subprocess.run(["hdiutil", "info", "-plist"], capture_output=True, check=False)
+        if info.returncode != 0 or not info.stdout:
+            return
+        try:
+            payload = plistlib.loads(info.stdout)
+        except Exception:
+            return
+        target = str(dmg.resolve())
+        for image in payload.get("images", []):
+            image_path = str(image.get("image-path", ""))
+            if image_path != str(dmg) and image_path != target:
+                continue
+            for entity in image.get("system-entities", []):
+                dev = entity.get("dev-entry")
+                if isinstance(dev, str) and dev:
+                    subprocess.run(["hdiutil", "detach", dev, "-force"], check=False)
+                    break
+
     attach: subprocess.CompletedProcess[str] | None = None
     for attempt in range(1, 7):
         attach = subprocess.run(
@@ -662,6 +683,7 @@ def test_native_dmg_mounts_with_applications_link(tmp_path: Path) -> None:
         )
         if attach.returncode == 0:
             break
+        detach_stale_image()
         if "Resource temporarily unavailable" not in attach.stderr or attempt == 6:
             break
         import time
@@ -680,3 +702,4 @@ def test_native_dmg_mounts_with_applications_link(tmp_path: Path) -> None:
         assert (app / "Contents/MacOS/palm").stat().st_mode & 0o111
     finally:
         subprocess.run(["hdiutil", "detach", str(mount), "-force"], check=False)
+        detach_stale_image()

@@ -783,6 +783,8 @@ def build_dmg(bundle: Path, output: Path) -> Path | None:
                     "PALM",
                     "-srcfolder",
                     str(root),
+                    "-fs",
+                    "HFS+",
                     "-ov",
                     "-format",
                     "UDZO",
