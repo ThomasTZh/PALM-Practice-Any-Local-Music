@@ -286,6 +286,7 @@ def test_tools_create_the_tools_root_on_a_fresh_data_root(
     from basseparate.setup import tools as tools_mod
 
     monkeypatch.setattr(tools_mod, "platform_name", lambda: "linux")
+    monkeypatch.setattr(tools_mod, "plugin_suffix", lambda: ".so")
     runtime = make_runtime(tmp_path)
     assert not runtime.tools_root.exists()
 
@@ -306,6 +307,7 @@ def test_tools_accept_an_injected_installer_and_status_is_local(
     from basseparate.setup import tools as tools_mod
 
     monkeypatch.setattr(tools_mod, "platform_name", lambda: "linux")
+    monkeypatch.setattr(tools_mod, "plugin_suffix", lambda: ".so")
     runtime = make_runtime(tmp_path)
 
     def installer(active: RuntimePaths, progress, cancel) -> None:
