@@ -224,6 +224,7 @@ export function setupBundledComponents(
     pypi("annotated-types", "0.8.0", "MIT", "MIT"),
     pypi("opentelemetry-api", "1.45.2", "Apache-2.0", "Apache-2.0"),
     pypi("python-dotenv", "1.2.4", "BSD-3-Clause", "BSD-3-Clause"),
+    pypi("truststore", "0.10.5", "MIT", "MIT"),
     pypi("typing-extensions", "4.16.0", "PSF-2.0", "PSF-2.0"),
     pypi("typing-inspection", "0.4.5", "MIT", "MIT"),
     {
@@ -453,7 +454,9 @@ export function setupLicenceComponents(
     };
   });
   const tools: LicenceComponent[] = [];
-  const bundledAnalysisTools = platform === "windows" || platform === "macos";
+  const isPackaged = status.mode === "packaged";
+  const bundledAnalysisTools =
+    platform === "windows" || (platform === "macos" && isPackaged);
   if (platform !== "windows" || Object.keys(status.tools).length > 0) {
     tools.push(
       {
@@ -482,9 +485,11 @@ export function setupLicenceComponents(
             licenceUrl:
               "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html",
             sourceUrl: "https://github.com/c4dm/qm-vamp-plugins",
-            size: "bundled dylibs",
+            size: isPackaged ? "bundled dylibs" : "built from pinned source",
             required: false,
-            requirementLabel: "Bundled with PALM",
+            requirementLabel: isPackaged
+              ? "Bundled with PALM"
+              : "Optional (needed for analysis)",
             licenceTextKeys: ["GPL-2.0"],
           }
         : {
@@ -571,6 +576,9 @@ export function setupGates(status: SetupStatus | null): SetupGates {
   // not depend on the PyTorch separation environment.
   const canAnalyze =
     !windowsAnalysisBlocked && lightweightChecksOk && mediaReady && toolsReady;
+  const analysisToolsBundled =
+    status.platform === "windows" ||
+    (status.platform === "macos" && status.mode === "packaged");
   const separationChecksOk =
     environmentReady && modelReady ? lightweightChecksOk : coreChecksOk;
   const canSeparate =
@@ -590,7 +598,9 @@ export function setupGates(status: SetupStatus | null): SetupGates {
         ? "Analysis needs the system checks to pass. Open Setup to get the studio ready."
         : !mediaReady
           ? "Analysis needs the managed FFmpeg/FFprobe media tools. Open Setup to install them."
-          : "Analysis needs the bundled Sonic Annotator and Vamp plugin payload. Reinstall PALM; no separate plugin install is required.",
+          : analysisToolsBundled
+            ? "Analysis needs the bundled Sonic Annotator and Vamp plugin payload. Reinstall PALM; no separate plugin install is required."
+            : "Analysis needs Sonic Annotator and Vamp plugins. Open Setup to install them.",
     separateReason: canSeparate
       ? null
       : !separationChecksOk

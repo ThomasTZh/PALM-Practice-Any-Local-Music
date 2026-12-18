@@ -363,6 +363,18 @@ class SonicAnnotatorBackend:
         if not os.access(self.binary, os.X_OK):
             raise SonicAnnotatorUnavailable(f"Sonic Annotator is not executable: {self.binary}")
 
+    def _plugin_quarantine_hint(self, detail: str = "") -> str:
+        suffix = platform_support.plugin_suffix()
+        candidates: list[Path] = []
+        for directory in self.plugin_paths:
+            if directory.is_dir():
+                candidates.extend(sorted(directory.glob(f"*{suffix}")))
+        for candidate in candidates:
+            hint = platform_support.macos_quarantine_hint(candidate, detail=detail)
+            if hint:
+                return hint
+        return platform_support.macos_quarantine_hint(self.binary, detail=detail)
+
     def discover_plugins(self) -> ResolvedPlugins:
         """Run ``sonic-annotator --list`` and resolve the four transforms."""
         if self._resolved is not None:
@@ -405,7 +417,12 @@ class SonicAnnotatorBackend:
             if len(parts) >= 4 and parts[0] == "vamp":
                 available.append(SonicPlugin(parts[1], parts[2], parts[3]))
         if not available:
-            raise SonicPluginError("sonic-annotator --list returned no Vamp transforms")
+            detail = _tail(result.stderr)
+            hint = self._plugin_quarantine_hint(detail)
+            suffix = f" ({detail})" if detail else ""
+            raise SonicPluginError(
+                f"sonic-annotator --list returned no Vamp transforms{suffix}{hint}"
+            )
         chord = _choose(available, "chordino", "simplechord")
         key = _choose(available, "qm-keydetector", "key")
         beats = _choose(available, "qm-barbeattracker", "beats")
@@ -423,10 +440,14 @@ class SonicAnnotatorBackend:
                 )
                 if plugin is None
             ]
+            detail = _tail(result.stderr)
+            hint = self._plugin_quarantine_hint(detail)
+            suffix = f" ({detail})" if detail else ""
             raise SonicPluginError(
                 "required Vamp plugins are missing from sonic-annotator --list: "
                 + ", ".join(missing)
                 + f". Install 'Vamp Plugin Pack' with PALM Setup under {self.tools_root}."
+                + f"{suffix}{hint}"
             )
         self._resolved = ResolvedPlugins(
             chord=chord,

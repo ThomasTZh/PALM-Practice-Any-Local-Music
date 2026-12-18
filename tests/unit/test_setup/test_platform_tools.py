@@ -52,9 +52,9 @@ def test_all_platform_assets_are_pinned() -> None:
     expected = {
         ("windows", "sonic_annotator"),
         ("macos", "sonic_annotator"),
-        ("macos", "vamp_plugin_pack"),
     }
     assert set(PLATFORM_ASSETS) == expected
+    assert ("macos", "vamp_plugin_pack") not in PLATFORM_ASSETS
     for asset in PLATFORM_ASSETS.values():
         assert asset.url.startswith("https://github.com/")
         assert len(asset.sha256) == 64 and int(asset.sha256, 16) >= 0
@@ -165,71 +165,84 @@ def test_windows_tools_install_sonic_and_leave_analysis_blocked(
     assert not (runtime.tools_root / "vamp-plugins" / "qm-vamp-plugins.dll").exists()
 
 
-def test_macos_dmg_uses_hdiutil_and_pkgutil(
+def test_macos_source_vamp_reuses_prebuilt_bundled_tools(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    data = b"dmg"
-    monkeypatch.setitem(
-        PLATFORM_ASSETS, ("macos", "vamp_plugin_pack"), _asset("vamp_plugin_pack", "macos", data)
-    )
+    """Regression for F1: macOS source mode reuses prebuilt bundled-tools dylibs without DMG."""
     monkeypatch.setattr(tool_assets, "plugin_suffix", lambda: ".dylib")
     runtime = RuntimePaths.from_environment(
-        mode="packaged", app_root=tmp_path / "app", data_root=tmp_path / "data"
+        mode="source", app_root=tmp_path / "app", data_root=tmp_path / "data"
     )
-    runtime.app_root.mkdir()
+    prebuilt = runtime.app_root / "storage" / "bundled-tools" / "macos" / "vamp-plugins"
+    prebuilt.mkdir(parents=True)
+    (prebuilt / "qm-vamp-plugins.dylib").write_bytes(b"qm")
+    (prebuilt / "nnls-chroma.dylib").write_bytes(b"nnls")
+
+    target = install_vamp_plugin_pack(
+        runtime,
+        platform="macos",
+        runner=lambda _cmd: (_ for _ in ()).throw(AssertionError("should not run build script")),
+    )
+    assert (target / "qm-vamp-plugins.dylib").read_bytes() == b"qm"
+    assert (target / "nnls-chroma.dylib").read_bytes() == b"nnls"
+
+
+def test_macos_source_vamp_builds_via_helper_script(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for F1: macOS source mode invokes build-macos-vamp.sh instead of broken Qt DMG."""
+    monkeypatch.setattr(tool_assets, "plugin_suffix", lambda: ".dylib")
+    runtime = RuntimePaths.from_environment(
+        mode="source", app_root=tmp_path / "app", data_root=tmp_path / "data"
+    )
+    script = runtime.app_root / "packaging" / "bundled-tools" / "build-macos-vamp.sh"
+    script.parent.mkdir(parents=True)
+    script.write_text("#!/bin/sh\n", encoding="utf-8")
+    brew_prefix = tmp_path / "homebrew"
+    (brew_prefix / "include" / "boost").mkdir(parents=True)
+
     commands: list[list[str]] = []
 
     def runner(command: list[str]):
         commands.append(command)
-        if command[0] == "hdiutil" and command[1] == "attach":
-            if sum(1 for c in commands if c[:2] == ["hdiutil", "attach"]) == 1:
-                return tool_assets.subprocess.CompletedProcess(
-                    command, 1, "", "hdiutil: attach failed - Resource temporarily unavailable"
-                )
-            mount = Path(command[command.index("-mountpoint") + 1])
-            (mount / "Vamp.pkg").write_bytes(b"pkg")
-        elif command[0] == "pkgutil":
-            expanded = Path(command[-1])
-            assert not expanded.exists(), (
-                "pkgutil --expand-full requires a non-existent destination"
-            )
-            expanded.mkdir(parents=True, exist_ok=False)
-            (expanded / "qm-vamp-plugins.dylib").write_bytes(b"dylib")
-        return None
+        if command == ["brew", "--prefix"]:
+            return tool_assets.subprocess.CompletedProcess(command, 0, f"{brew_prefix}\n", "")
+        if command[:2] == ["/bin/sh", str(script)]:
+            out_plugins = Path(command[2]) / "vamp-plugins"
+            out_plugins.mkdir(parents=True)
+            (out_plugins / "qm-vamp-plugins.dylib").write_bytes(b"qm-built")
+            (out_plugins / "nnls-chroma.dylib").write_bytes(b"nnls-built")
+            return tool_assets.subprocess.CompletedProcess(command, 0, "ok\n", "")
+        raise AssertionError(f"unexpected command: {command}")
 
-    monkeypatch.setattr(tool_assets.time, "sleep", lambda _s: None)
     target = install_vamp_plugin_pack(
         runtime,
         platform="macos",
-        downloader=lambda _asset, path: path.write_bytes(data),
         runner=runner,
+        which=lambda tool: f"/usr/bin/{tool}",
     )
-    assert (target / "qm-vamp-plugins.dylib").is_file()
-    assert commands[0][:2] == ["hdiutil", "attach"]
-    assert "-noverify" in commands[0]
-    assert "-noautoopen" in commands[0]
-    assert sum(1 for c in commands if c[:2] == ["hdiutil", "attach"]) == 2
-    assert any(command[0] == "pkgutil" for command in commands)
+    assert (target / "qm-vamp-plugins.dylib").read_bytes() == b"qm-built"
+    assert (target / "nnls-chroma.dylib").read_bytes() == b"nnls-built"
+    assert commands[0] == ["brew", "--prefix"]
+    assert commands[1][:2] == ["/bin/sh", str(script)]
 
 
-def test_macos_dmg_without_plugins_fails_clearly(
+def test_macos_source_vamp_reports_missing_prerequisites(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    data = b"dmg"
-    monkeypatch.setitem(
-        PLATFORM_ASSETS, ("macos", "vamp_plugin_pack"), _asset("vamp_plugin_pack", "macos", data)
-    )
+    """Regression for F1: missing Homebrew/Xcode tools fails fast with actionable instructions."""
     monkeypatch.setattr(tool_assets, "plugin_suffix", lambda: ".dylib")
     runtime = RuntimePaths.from_environment(
-        mode="packaged", app_root=tmp_path / "app", data_root=tmp_path / "data"
+        mode="source", app_root=tmp_path / "app", data_root=tmp_path / "data"
     )
-    runtime.app_root.mkdir()
-    with pytest.raises(SetupInstallError, match="no plugin libraries"):
+    script = runtime.app_root / "packaging" / "bundled-tools" / "build-macos-vamp.sh"
+    script.parent.mkdir(parents=True)
+    script.write_text("#!/bin/sh\n", encoding="utf-8")
+    with pytest.raises(SetupInstallError, match="brew install boost"):
         install_vamp_plugin_pack(
             runtime,
             platform="macos",
-            downloader=lambda _asset, path: path.write_bytes(data),
-            runner=lambda _command: None,
+            which=lambda _tool: None,
         )
 
 

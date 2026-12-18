@@ -1060,5 +1060,166 @@ def test_setup_routes_deduplicate_active_jobs_by_kind(tmp_path: Path) -> None:
             assert second.status_code == 202
             assert second.json()["id"] == first.json()["id"]
             assert len(calls) == 1
+
+            # Differing parameters for the same active job kind return 409 Conflict (F4).
+            conflict = client.post(
+                "/api/setup/environments",
+                json={"variant": "cpu", "offline": True, "accept_licenses": True},
+            )
+            assert conflict.status_code == 409
+            assert "already in progress" in conflict.json()["detail"].lower()
     finally:
         release.set()
+
+
+def test_setup_models_route_rejects_conflicting_model_selection_with_409(tmp_path: Path) -> None:
+    """Regression for F4: second window selecting a different model gets 409, not silent attach."""
+    import threading
+
+    from fastapi.testclient import TestClient
+
+    from basseparate.app import create_app
+    from basseparate.config import Settings
+
+    runtime = make_runtime(tmp_path)
+    write_registry(runtime, files=2)
+    started = threading.Event()
+    release = threading.Event()
+
+    service = SetupService(
+        runtime,
+        which=lambda _name: None,
+        disk_probe=lambda _root: type("Usage", (), {"free": 10 * 1024**3})(),
+    )
+
+    def slow_models_job(_context: object, _params: object) -> dict[str, object]:
+        started.set()
+        release.wait(timeout=5.0)
+        return {"ok": True}
+
+    service.install_models_job = slow_models_job  # type: ignore[method-assign]
+    settings = Settings(data_dir=runtime.data_root, web_dir=tmp_path / "dist")
+    app = create_app(settings, setup_service=service)
+    try:
+        with TestClient(app) as client:
+            first = client.post(
+                "/api/setup/models",
+                json={
+                    "model_ids": ["fake-model"],
+                    "accepted_model_ids": ["fake-model"],
+                    "accept_licenses": True,
+                },
+            )
+            assert first.status_code == 202
+            assert started.wait(timeout=2.0)
+
+            same = client.post(
+                "/api/setup/models",
+                json={
+                    "model_ids": ["fake-model"],
+                    "accepted_model_ids": ["fake-model"],
+                    "accept_licenses": True,
+                },
+            )
+            assert same.status_code == 202
+            assert same.json()["id"] == first.json()["id"]
+
+            different = client.post(
+                "/api/setup/models",
+                json={
+                    "model_ids": ["fake-model-1"],
+                    "accepted_model_ids": ["fake-model-1"],
+                    "accept_licenses": True,
+                },
+            )
+            assert different.status_code == 409
+            assert "already in progress" in different.json()["detail"].lower()
+    finally:
+        release.set()
+
+
+def test_source_mode_separation_falls_back_to_setup_managed_env(tmp_path: Path) -> None:
+    """Regression for F2: source-mode demucs/msst resolve Setup-managed <data_root>/environments."""
+    from basseparate.stems import separation_setup_problem
+
+    app = tmp_path / "app"
+    data = tmp_path / "data"
+    (app / "analysis").mkdir(parents=True)
+    (app / "analysis" / "separate_track.py").write_text("# worker\n", encoding="utf-8")
+    (app / "analysis" / "separate_msst.py").write_text("# worker\n", encoding="utf-8")
+    runtime = RuntimePaths.from_environment(mode="source", app_root=app, data_root=data)
+    write_registry(runtime)
+    managed = runtime.data_path("environments", "cpu")
+    write_fake_environment(managed, ("demucs", "msst", "psutil"))
+    managed_python = managed / "bin" / "python"
+    managed_python.chmod(0o755)
+
+    assert runtime.demucs_python == managed_python
+    assert runtime.msst_python == managed_python
+    entry = load_registry(runtime.registry_path).get("fake-model")
+    assert separation_setup_problem(runtime, entry) is None
+
+
+def test_intel_macos_rejected_for_managed_env_and_media_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for F2: Intel x86_64 Macs get an explicit Apple Silicon error."""
+    from basseparate import platform_support
+    from basseparate.setup import environments as env_mod
+    from basseparate.setup import media_tools
+    from basseparate.setup.errors import SetupInstallError
+
+    runtime = make_runtime(tmp_path)
+    monkeypatch.setattr(env_mod, "MACOS", True)
+    monkeypatch.setattr(env_mod.platform, "machine", lambda: "x86_64")
+    with pytest.raises(SetupInstallError, match="Apple Silicon"):
+        create_environment("cpu", runtime=runtime)
+
+    monkeypatch.setattr(platform_support, "MACOS", True)
+    monkeypatch.setattr(media_tools.platform_module, "machine", lambda: "x86_64")
+    with pytest.raises(SetupInstallError, match="Apple Silicon"):
+        media_tools.install_media_tools(runtime, platform="macos")
+
+
+def test_default_run_uv_includes_quarantine_hint_and_multiline_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for F3: uv Popen OSError and -9 failures include xattr hint and full error."""
+    from basseparate import platform_support
+    from basseparate.setup import environments as env_mod
+    from basseparate.setup.errors import SetupInstallError
+
+    monkeypatch.setattr(platform_support, "MACOS", True)
+
+    def raise_perm(*_args: object, **_kwargs: object) -> object:
+        raise PermissionError("Operation not permitted")
+
+    monkeypatch.setattr(env_mod.subprocess, "Popen", raise_perm)
+    with pytest.raises(SetupInstallError, match="xattr -dr com.apple.quarantine"):
+        env_mod._default_run_uv(
+            ["/Applications/PALM.app/Contents/Resources/app/bin/uv"], {}, tmp_path
+        )
+
+    class KilledProcess:
+        returncode = -9
+
+        def __init__(self, *_args: object, **kwargs: object) -> None:
+            stderr = kwargs["stderr"]
+            stderr.write("error: Failed to resolve\n  Caused by: tls handshake failed\n")  # type: ignore[union-attr]
+            stderr.flush()  # type: ignore[union-attr]
+
+        def poll(self) -> int:
+            return -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            return -9
+
+    monkeypatch.setattr(env_mod.subprocess, "Popen", KilledProcess)
+    with pytest.raises(SetupInstallError) as exc_info:
+        env_mod._default_run_uv(
+            ["/Applications/PALM.app/Contents/Resources/app/bin/uv", "sync"], {}, tmp_path
+        )
+    message = str(exc_info.value)
+    assert "error: Failed to resolve" in message
+    assert "Caused by: tls handshake failed" in message
+    assert "xattr -dr com.apple.quarantine" in message

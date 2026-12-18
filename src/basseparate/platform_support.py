@@ -495,6 +495,8 @@ def macos_quarantine_hint(
         or "quarantine" in lowered
         or "library validation" in lowered
         or "not valid for use in process" in lowered
+        or "developer cannot be verified" in lowered
+        or "unidentified developer" in lowered
     ):
         return _quarantine_hint_for(binary)
     if binary is not None and _has_macos_quarantine(Path(binary)):

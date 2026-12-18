@@ -457,7 +457,7 @@ test("golden path: import, analyze, reopen, practise and export", async ({
       ? `[${testInfo.project.name}] transport position advanced from ${startPosition.toFixed(2)}s to ${advanced.toFixed(2)}s; audible output not verified in headless mode`
       : `[${testInfo.project.name}] AudioWorklet is available and the AudioContext runs, but the headless transport position did not advance; position/speed/loop-wrap assertions are skipped and no audible verification is claimed. Chromium runs the full transport assertions.`,
   });
-  if (testInfo.project.name === "chromium") {
+  if (testInfo.project.name === "chromium" || process.platform === "darwin") {
     expect(audioAdvanced).toBe(true);
   }
   if (!audioAdvanced) {

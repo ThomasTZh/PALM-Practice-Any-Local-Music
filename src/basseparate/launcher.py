@@ -46,6 +46,7 @@ from basseparate.doctor import DoctorLayout, diagnose
 from basseparate.platform_support import (
     FileLock,
     hidden_process_kwargs,
+    macos_quarantine_hint,
     process_command,
     process_is_alive,
     signal_process,
@@ -770,6 +771,7 @@ class Launcher:
         self._stream = stream
         self._lock = InstanceLock(paths)
         self._server: subprocess.Popen[str] | None = None
+        self._server_executable: str | None = None
         self._adopted_server_pid: int | None = None
         self._server_log: IO[str] | None = None
         self._pump_thread: threading.Thread | None = None
@@ -824,6 +826,7 @@ class Launcher:
         if self._stop.is_set():
             raise LauncherError("launcher stopped during startup")
         command = build_server_command(self.paths.runtime, port=self.port)
+        self._server_executable = command[0] if command else str(self.paths.runtime.bundled_python)
         environment = launcher_environment(self.paths.runtime)
         server_log = self.paths.server_log.open("a", encoding="utf-8")
         with self._state_lock:
@@ -847,7 +850,12 @@ class Launcher:
                 if self._server_log is server_log:
                     self._server_log = None
                 server_log.close()
-            raise LauncherError(f"cannot start the server: {error}") from error
+            hint = macos_quarantine_hint(
+                self._server_executable,
+                permission_error=isinstance(error, PermissionError),
+                detail=str(error),
+            )
+            raise LauncherError(f"cannot start the server: {error}{hint}") from error
         with self._state_lock:
             self._server = process
             stopped = self._stop.is_set()
@@ -878,9 +886,13 @@ class Launcher:
                 and (pump_thread is None or not pump_thread.is_alive())
                 and not self._url_event.is_set()
             ):
+                hint = macos_quarantine_hint(
+                    self._server_executable or self.paths.runtime.bundled_python,
+                    returncode=process.returncode,
+                )
                 raise LauncherError(
                     f"the server exited with code {process.returncode} before startup completed; "
-                    f"see {self.paths.server_log}"
+                    f"see {self.paths.server_log}{hint}"
                 )
             remaining = deadline - time.monotonic()
             if remaining <= 0:

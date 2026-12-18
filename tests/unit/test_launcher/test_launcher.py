@@ -1033,3 +1033,38 @@ def test_env_palm_open_browser_zero_disables_browser_launch(
     code = main(["--window", "--data-dir", str(tmp_path)])
     assert code == 0
     assert seen == [False]
+
+
+def test_launcher_includes_macos_quarantine_hint_on_server_block_or_sigkill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for F3: Gatekeeper blocking child python3.11 surfaces xattr hint."""
+    from basseparate import platform_support
+
+    monkeypatch.setattr(platform_support, "MACOS", True)
+    app_root = tmp_path / "PALM.app" / "Contents" / "Resources" / "app"
+    app_root.mkdir(parents=True)
+    runtime = runtime_paths(mode="packaged", app_root=app_root, data_root=tmp_path / "data")
+    paths = LauncherPaths.from_runtime(runtime)
+    paths.ensure()
+
+    # Case 1: Popen raises PermissionError.
+    def deny_popen(*_args: object, **_kwargs: object) -> object:
+        raise PermissionError("Operation not permitted")
+
+    blocked = launcher.Launcher(paths, open_browser=False, popen_factory=deny_popen)
+    with pytest.raises(launcher.LauncherError, match="xattr -dr com.apple.quarantine"):
+        blocked._start_server()
+
+    # Case 2: spawned server dies with SIGKILL (-9) before printing bootstrap URL.
+    class KilledServer:
+        returncode = -9
+
+        def poll(self) -> int:
+            return -9
+
+    killed = launcher.Launcher(paths, open_browser=False, startup_timeout=1.0)
+    killed._server = KilledServer()  # type: ignore[assignment]
+    killed._server_executable = str(app_root / "python" / "bin" / "python3.11")
+    with pytest.raises(launcher.LauncherError, match="xattr -dr com.apple.quarantine"):
+        killed._wait_for_url()

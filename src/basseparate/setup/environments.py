@@ -19,6 +19,7 @@ from basseparate.platform_support import (
     MACOS,
     hidden_process_kwargs,
     isolated_process_kwargs,
+    macos_quarantine_hint,
     terminate_subprocess_tree,
     venv_python,
 )
@@ -282,15 +283,23 @@ def _default_run_uv(
         tempfile.TemporaryFile(mode="w+") as stderr_file,
     ):
         popen_kwargs = {**isolated_process_kwargs(), **hidden_process_kwargs()}
-        process = subprocess.Popen(
-            command,
-            cwd=cwd,
-            env=env,
-            stdout=stdout_file,
-            stderr=stderr_file,
-            text=True,
-            **popen_kwargs,
-        )
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=cwd,
+                env=env,
+                stdout=stdout_file,
+                stderr=stderr_file,
+                text=True,
+                **popen_kwargs,
+            )
+        except OSError as error:
+            hint = macos_quarantine_hint(
+                command[0] if command else None,
+                permission_error=isinstance(error, PermissionError),
+                detail=str(error),
+            )
+            raise SetupInstallError(f"uv sync could not be started: {error}{hint}") from error
         if progress is not None:
             progress(0.25, "uv sync running")
         try:
@@ -310,10 +319,14 @@ def _default_run_uv(
         stdout = stdout_file.read()
         stderr = stderr_file.read()
     if process.returncode != 0:
-        detail = (stderr or stdout or "").strip().splitlines()
-        raise SetupInstallError(
-            f"uv sync failed ({process.returncode}): {detail[-1] if detail else 'no output'}"
+        lines = [line.strip() for line in (stderr or stdout or "").splitlines() if line.strip()]
+        summary = " | ".join(lines[-6:]) if lines else "no output"
+        hint = macos_quarantine_hint(
+            command[0] if command else None,
+            returncode=process.returncode,
+            detail=summary,
         )
+        raise SetupInstallError(f"uv sync failed ({process.returncode}): {summary}{hint}")
     if progress is not None:
         progress(0.7, "uv sync finished")
 
@@ -329,6 +342,11 @@ def create_environment(
     uv: Path | None = None,
 ) -> dict[str, object]:
     """Create one environment in staging, then atomically publish it."""
+    if MACOS and platform.machine().lower() not in {"arm64", "aarch64"}:
+        raise SetupInstallError(
+            "PALM managed macOS inference environments target Apple Silicon (arm64) only; "
+            f"detected {platform.machine()}."
+        )
     active = runtime or runtime_paths()
     spec = environment_spec(variant, active)
     if uv is not None:

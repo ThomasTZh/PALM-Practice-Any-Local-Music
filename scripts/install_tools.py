@@ -542,8 +542,21 @@ def main(argv: list[str] | None = None) -> int:
     problems = check_environment()
     try:
         if not args.skip_tools:
-            install_sonic_visualiser(force=args.force)
-            install_plugin_pack(force=args.force)
+            if sys.platform == "darwin":
+                from basseparate.config import RuntimePaths
+                from basseparate.setup.errors import SetupInstallError
+                from basseparate.setup.tool_assets import install_platform_tools
+
+                runtime = RuntimePaths.from_environment(
+                    mode="source", app_root=ROOT, data_root=ROOT
+                )
+                try:
+                    install_platform_tools(runtime, platform="macos")
+                except SetupInstallError as error:
+                    raise InstallError(str(error)) from error
+            else:
+                install_sonic_visualiser(force=args.force)
+                install_plugin_pack(force=args.force)
         if not args.skip_model:
             install_model(accept_terms=args.accept_model_terms, force=args.force)
     except InstallError as error:

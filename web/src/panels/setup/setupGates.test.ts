@@ -10,8 +10,10 @@ import {
 function status(
   readiness: Partial<SetupStatus["readiness"]>,
   platform = "linux",
+  mode: "packaged" | "source" = "packaged",
 ): SetupStatus {
   return {
+    mode,
     platform,
     checks: {
       ffmpeg: { ok: true },
@@ -189,5 +191,29 @@ describe("macOS bundled tool labels", () => {
     expect(bundled.some((c) => c.id === "bundled-ffmpeg")).toBe(true);
     expect(bundled.some((c) => c.id === "bundled-sonic-annotator")).toBe(true);
     expect(bundled.some((c) => c.id === "bundled-vamp-plugins")).toBe(true);
+  });
+
+  it("does not mislabel macOS source-mode tools as bundled (F1)", () => {
+    const macSource = status({ tools_ready: false }, "macos", "source");
+    macSource.mediaTools = {};
+    macSource.tools = {};
+    macSource.environments = {};
+    macSource.environmentVariants = ["cpu"];
+    macSource.models = [];
+
+    const components = setupLicenceComponents(macSource);
+    const byId = Object.fromEntries(components.map((c) => [c.id, c]));
+    expect(byId["tool-sonic"].requirementLabel).toBe(
+      "Optional (needed for analysis)",
+    );
+    expect(byId["tool-vamp"].requirementLabel).toBe(
+      "Optional (needed for analysis)",
+    );
+    expect(byId["tool-vamp"].size).toBe("built from pinned source");
+
+    const gates = setupGates(macSource);
+    expect(gates.canAnalyze).toBe(false);
+    expect(gates.analyzeReason).toContain("Open Setup to install them");
+    expect(gates.analyzeReason).not.toContain("Reinstall PALM");
   });
 });

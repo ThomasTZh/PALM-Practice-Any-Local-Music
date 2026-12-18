@@ -603,3 +603,34 @@ def test_bpb_transform_rewrites_parameter_and_passes_ttl_for_non_four(
     assert "-t" in bar_entry["args"] and "-d" not in bar_entry["args"]
     assert 'vamp:value "3"^^xsd:float' in beat_entry["ttl"]
     assert 'vamp:value "3"^^xsd:float' in bar_entry["ttl"]
+
+
+def test_discover_plugins_includes_stderr_and_quarantine_hint_on_empty_exit_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for F3: signed sonic-annotator exiting 0 on quarantined dylibs surfaces xattr."""
+    from basseparate import platform_support
+
+    monkeypatch.setattr(platform_support, "MACOS", True)
+    app_root = tmp_path / "PALM.app" / "Contents" / "Resources" / "app"
+    plugins_dir = app_root / "tools" / "vamp-plugins"
+    plugins_dir.mkdir(parents=True)
+    (plugins_dir / "qm-vamp-plugins.dylib").write_bytes(b"dylib")
+    binary = app_root / "tools" / "sonic-annotator" / "sonic-annotator"
+    binary.parent.mkdir(parents=True)
+    binary.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "sys.stderr.write('dlopen failed: code signature in qm-vamp-plugins.dylib not valid\\n')\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
+
+    backend = SonicAnnotatorBackend(binary=binary, plugin_paths=(plugins_dir,))
+    with pytest.raises(SonicPluginError) as exc_info:
+        backend.discover_plugins()
+    message = str(exc_info.value)
+    assert "code signature" in message
+    assert "xattr -dr com.apple.quarantine" in message
+    assert "PALM.app" in message

@@ -167,23 +167,42 @@ class RuntimePaths:
     def bundled_interpreter(self) -> Path:
         return self.bundled_python
 
+    def _managed_environment_python(self) -> Path | None:
+        managed_root = self.data_root / "environments"
+        for variant in ("cuda", "cpu"):
+            candidate = venv_python(managed_root / variant)
+            if candidate.is_file():
+                return candidate
+        return None
+
     @property
     def demucs_python(self) -> Path:
         if self.packaged:
             return venv_python(self.environments_root / "demucs")
-        return venv_python(self.app_root / "analysis" / ".venv")
+        checkout = venv_python(self.app_root / "analysis" / ".venv")
+        if checkout.is_file():
+            return checkout
+        managed = self._managed_environment_python()
+        if managed is not None:
+            return managed
+        return checkout
 
     @property
     def msst_python(self) -> Path:
         if self.packaged:
             # Setup creates environments/<variant>; use whichever variant is
             # actually installed, preferring CUDA when both exist.
-            for variant in ("cuda", "cpu"):
-                candidate = venv_python(self.environments_root / variant)
-                if candidate.is_file():
-                    return candidate
+            managed = self._managed_environment_python()
+            if managed is not None:
+                return managed
             return venv_python(self.environments_root / "cpu")
-        return venv_python(self.app_root / "analysis-models" / ".venv")
+        checkout = venv_python(self.app_root / "analysis-models" / ".venv")
+        if checkout.is_file():
+            return checkout
+        managed = self._managed_environment_python()
+        if managed is not None:
+            return managed
+        return checkout
 
     @property
     def analysis_python(self) -> Path:

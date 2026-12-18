@@ -162,7 +162,10 @@ def install_tools(
             "macOS analysis requires the bundled arm64 Sonic Annotator and Vamp "
             "plugin payload; reinstall PALM.app."
         )
-    active.ensure_data_path(active.tools_root)
+    if active.packaged:
+        active.ensure_data_path(active.tools_root)
+    else:
+        active.tools_root.mkdir(parents=True, exist_ok=True)
     if installer is not None:
         if cancel is not None and cancel():
             raise SetupCancelled("tool installation cancelled")

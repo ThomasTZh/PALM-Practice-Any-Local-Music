@@ -164,7 +164,7 @@ Optional external tools and separation models (downloaded only on explicit user
 request into gitignored `storage/` and `models/` directories; never committed):
 
 ```bash
-make install-tools                        # Sonic Visualiser/Piper and Vamp Plugin Pack (SHA-256 verified)
+make install-tools                        # Linux x86_64: Sonic Visualiser/Piper + Vamp pack; macOS arm64: Sonic Annotator + source-built QM/NNLS-Chroma plugins (needs Xcode CLT + brew install boost)
 make install-tools ACCEPT_MODEL_TERMS=1   # also fetch Demucs htdemucs_ft weights after reviewing terms
 make models-list                          # list available separation models and status
 make models-install ID=scnet-xl-ihf       # or ID=bs-roformer-sw (optional models)
