@@ -28,6 +28,7 @@ from basseparate.api.uploads import parse_multipart_upload
 from basseparate.config import DataPaths, Settings
 from basseparate.jobs import Job, JobContext, JobManager
 from basseparate.media import MediaError, MediaInternalError, import_media
+from basseparate.platform_support import macos_sleep_guard
 from basseparate.projects import (
     Project,
     ProjectStore,
@@ -129,13 +130,14 @@ def _import_source(
     progress: ProgressCallback | None = None,
     is_cancelled: CancelCallback | None = None,
 ) -> Project:
-    asset = import_media(
-        source,
-        assets_root=paths.assets,
-        sample_rate=sample_rate,
-        progress=progress,
-        is_cancelled=is_cancelled,
-    )
+    with macos_sleep_guard():
+        asset = import_media(
+            source,
+            assets_root=paths.assets,
+            sample_rate=sample_rate,
+            progress=progress,
+            is_cancelled=is_cancelled,
+        )
     audio = build_audio_info(
         asset_id=asset.asset_id,
         source_name=asset.source_name,

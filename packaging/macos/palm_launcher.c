@@ -162,6 +162,53 @@ static const char *resolve_home_dir(void) {
     return NULL;
 }
 
+static int format_shell_path(const char *path, char *out, size_t out_size) {
+    if (path == NULL || path[0] == '\0' || out_size < 4U) {
+        return 0;
+    }
+    int needs_quotes = 0;
+    for (const char *p = path; *p != '\0'; ++p) {
+        unsigned char c = (unsigned char)*p;
+        int safe =
+            (c >= 'A' && c <= 'Z') ||
+            (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') ||
+            c == '/' || c == '.' || c == '_' || c == '+' || c == '-';
+        if (!safe) {
+            needs_quotes = 1;
+            break;
+        }
+    }
+    if (!needs_quotes) {
+        int written = snprintf(out, out_size, "%s", path);
+        return written > 0 && (size_t)written < out_size;
+    }
+    size_t pos = 0;
+    out[pos++] = '\'';
+    for (const char *p = path; *p != '\0'; ++p) {
+        if (*p == '\'') {
+            if (pos + 4U >= out_size) {
+                return 0;
+            }
+            out[pos++] = '\'';
+            out[pos++] = '\\';
+            out[pos++] = '\'';
+            out[pos++] = '\'';
+        } else {
+            if (pos + 2U >= out_size) {
+                return 0;
+            }
+            out[pos++] = *p;
+        }
+    }
+    if (pos + 2U > out_size) {
+        return 0;
+    }
+    out[pos++] = '\'';
+    out[pos] = '\0';
+    return 1;
+}
+
 static int configure_environment(const char *app_root) {
     if (setenv("PALM_MODE", "packaged", 1) != 0) {
         return 0;
@@ -196,6 +243,7 @@ static int configure_environment(const char *app_root) {
     }
 
     if (setenv("PYTHONDONTWRITEBYTECODE", "1", 1) != 0 ||
+        setenv("PYTHONNOUSERSITE", "1", 1) != 0 ||
         setenv("PYTHONUTF8", "1", 1) != 0 ||
         setenv("PYTHONIOENCODING", "utf-8", 1) != 0) {
         return 0;
@@ -325,6 +373,13 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    /* Derive the enclosing .app bundle path (e.g. ~/Applications/PALM.app). */
+    char bundle_dir[PATH_MAX * 2];
+    (void)snprintf(bundle_dir, sizeof(bundle_dir), "%s", contents_dir);
+    if (!parent_directory(bundle_dir)) {
+        (void)snprintf(bundle_dir, sizeof(bundle_dir), "/Applications/PALM.app");
+    }
+
     /* Always resolve the payload inside this bundle; never let PALM_APP_ROOT hijack it. */
     char app_root[PATH_MAX * 2];
     if (!join_path(app_root, sizeof(app_root), contents_dir, "Resources/app")) {
@@ -399,7 +454,7 @@ int main(int argc, char *argv[]) {
         filtered[filtered_count++] = argv[i];
     }
 
-    size_t extra_slots = use_python ? 4U : 2U;
+    size_t extra_slots = use_python ? 5U : 2U;
     char **exec_argv = (char **)calloc(filtered_count + extra_slots + 1U, sizeof(char *));
     if (exec_argv == NULL) {
         free(filtered);
@@ -409,11 +464,13 @@ int main(int argc, char *argv[]) {
 
     size_t idx = 0;
     char *target = use_python ? python_bin : fallback_bin;
+    char flag_s[] = "-s";
     char flag_m[] = "-m";
     char module_name[] = "basseparate.launcher";
     char flag_window[] = "--window";
     exec_argv[idx++] = target;
     if (use_python) {
+        exec_argv[idx++] = flag_s;
         exec_argv[idx++] = flag_m;
         exec_argv[idx++] = module_name;
     }
@@ -433,20 +490,44 @@ int main(int argc, char *argv[]) {
             app_root, python_bin, (int)idx, exec_argv, dl_err, sizeof(dl_err)
         );
         if (embedded_status >= 0) {
+            if (embedded_status != 0 && filtered_count == 0) {
+                const char *alert_shown = getenv("PALM_GUI_ALERT_SHOWN");
+                if (alert_shown == NULL || alert_shown[0] == '\0') {
+                    const char *data_dir = getenv("PALM_DATA_DIR");
+                    char fail_msg[PATH_MAX * 2 + 256];
+                    (void)snprintf(
+                        fail_msg,
+                        sizeof(fail_msg),
+                        "PALM exited unexpectedly during startup (code %d). Check logs under %s/logs.",
+                        embedded_status,
+                        (data_dir != NULL && data_dir[0] != '\0')
+                            ? data_dir
+                            : "~/Library/Application Support/palm"
+                    );
+                    show_error_alert("PALM could not start", fail_msg);
+                }
+            }
             free(exec_argv);
             free(filtered);
             return embedded_status;
         }
         (void)unsetenv("PYTHONEXECUTABLE");
         if (is_gatekeeper_dlerror(dl_err)) {
-            char gk_msg[1024];
+            char quoted_bundle[PATH_MAX * 2 + 32];
+            if (!format_shell_path(bundle_dir, quoted_bundle, sizeof(quoted_bundle))) {
+                (void)snprintf(
+                    quoted_bundle, sizeof(quoted_bundle), "/Applications/PALM.app"
+                );
+            }
+            char gk_msg[PATH_MAX * 2 + 768];
             (void)snprintf(
                 gk_msg,
                 sizeof(gk_msg),
                 "macOS blocked a bundled unsigned library (%s). Run "
-                "\"xattr -dr com.apple.quarantine /Applications/PALM.app\" in Terminal once, "
+                "\"xattr -dr com.apple.quarantine %s\" in Terminal once, "
                 "then reopen PALM.app.",
-                dl_err
+                dl_err,
+                quoted_bundle
             );
             show_error_alert("PALM blocked by macOS Gatekeeper", gk_msg);
             free(exec_argv);

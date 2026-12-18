@@ -48,6 +48,7 @@ export PALM_MODE=packaged
 export PALM_APP_ROOT="$APP_ROOT"
 export PALM_DATA_DIR="$DATA_ROOT"
 export PYTHONDONTWRITEBYTECODE=1
+export PYTHONNOUSERSITE=1
 export PYTHONPATH="$APP_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 
-exec "$PYTHON" -m basseparate.launcher "$@"
+exec "$PYTHON" -s -m basseparate.launcher "$@"

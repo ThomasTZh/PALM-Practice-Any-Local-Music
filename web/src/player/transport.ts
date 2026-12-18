@@ -762,11 +762,16 @@ export class PcmTransport {
       return;
     }
     this.noticeValue = null;
-    // Unlock suspended/interrupted browser AudioContexts synchronously inside
-    // the user gesture before any async boundary or state early-return.
-    this.resumeContext();
-    if (this.stateValue === "playing") return;
+    if (this.stateValue === "playing") {
+      this.resumeContext();
+      return;
+    }
     this.desiredPlaying = true;
+    // Unlock suspended/interrupted browser AudioContexts synchronously inside
+    // the user gesture before any async boundary.
+    if (!this.resumeContext()) {
+      return;
+    }
     if (this.stateValue === "seeking") return;
     if (this.stateValue === "buffering") {
       this.resumeWorklet();
@@ -841,15 +846,19 @@ export class PcmTransport {
     this.noticeValue =
       "Playback paused by browser audio policy; press Play to resume.";
     this.node?.port.postMessage({ type: "pause" });
-    this.setState("paused");
+    if (this.stateValue === "paused") {
+      this.notify();
+    } else {
+      this.setState("paused");
+    }
   }
 
-  private resumeContext(): void {
+  private resumeContext(): boolean {
     const context = this.context;
-    if (!context?.resume) return;
+    if (!context?.resume) return true;
     if (context.state === "running") {
       this.lastContextState = "running";
-      return;
+      return true;
     }
     try {
       const pending = context.resume();
@@ -881,8 +890,10 @@ export class PcmTransport {
           },
         );
       }
+      return true;
     } catch {
       this.revertBlockedPlay(context);
+      return false;
     }
   }
 

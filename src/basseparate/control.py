@@ -14,6 +14,7 @@ import contextlib
 import json
 import os
 import queue
+import shlex
 import signal
 import sys
 import threading
@@ -27,9 +28,11 @@ from basseparate.launcher import (
     LauncherController,
     LauncherError,
     LauncherPaths,
+    health_url,
     loopback_urlopen,
     open_url_in_browser,
 )
+from basseparate.platform_support import macos_app_bundle_path
 
 
 def _load_tk() -> Any:
@@ -69,6 +72,10 @@ class ControlWindow:
         self._start_thread: threading.Thread | None = None
         self._stop_thread: threading.Thread | None = None
         self._start_queue: queue.Queue[tuple[str | None, Exception | None]] = queue.Queue()
+        self._health_queue: queue.Queue[bool] = queue.Queue()
+        self._health_probe_in_flight = False
+        self._health_failures = 0
+        self._liveness_ticks = 0
         self._stop_done = threading.Event()
         self._log_window: Any | None = None
         self._update_action = update_action
@@ -219,7 +226,39 @@ class ControlWindow:
             self.detail.set(f"See {self.controller.paths.server_log}")
             self.refresh_logs()
             return
+        while True:
+            try:
+                healthy = self._health_queue.get_nowait()
+            except queue.Empty:
+                break
+            self._health_probe_in_flight = False
+            if healthy:
+                if self._health_failures >= 3 and self.controller.url:
+                    self.status.set(f"Running at {self.controller.url}")
+                    self.detail.set(f"Data: {self.controller.paths.runtime.data_root}")
+                self._health_failures = 0
+            else:
+                self._health_failures += 1
+                if self._health_failures >= 3:
+                    self.status.set("Server not responding")
+                    self.detail.set(f"Check {self.controller.paths.server_log} or click Quit")
+        self._liveness_ticks += 1
+        url = getattr(self.controller, "url", None)
+        if url and self._liveness_ticks % 3 == 0 and not self._health_probe_in_flight:
+            self._health_probe_in_flight = True
+            threading.Thread(
+                target=self._run_health_probe,
+                args=(url,),
+                name="palm-control-health",
+                daemon=True,
+            ).start()
         self._schedule_liveness_poll()
+
+    def _run_health_probe(self, url: str) -> None:
+        healthy = False
+        with contextlib.suppress(Exception):
+            healthy = bool(health_url(url, timeout=2.0))
+        self._health_queue.put(healthy)
 
     def start(self) -> None:
         if self._started or self._starting or self._quitting:
@@ -407,13 +446,20 @@ def check_for_updates(
         open_url(page)
     except (ValueError, OSError) as error:
         return f"Update check failed: {error}"
-    replace_target = (
-        "PALM.app" if sys.platform == "darwin" or channel.startswith("macos") else "the app folder"
-    )
+    is_macos = sys.platform == "darwin" or channel.startswith("macos")
+    replace_target = "PALM.app" if is_macos else "the app folder"
+    extra = ""
+    if is_macos:
+        bundle = macos_app_bundle_path(paths.runtime.app_root)
+        target = shlex.quote(str(bundle)) if bundle is not None else "/Applications/PALM.app"
+        extra = (
+            " On macOS 15+, clear quarantine on the replacement app once "
+            f"(xattr -dr com.apple.quarantine {target}) before opening."
+        )
     return (
         f"Opened the {channel} {version} release page. Download the matching "
         f"asset and SHA256SUMS, quit PALM, then replace {replace_target}. Your "
-        "data root (projects, models and tools) is preserved."
+        f"data root (projects, models and tools) is preserved.{extra}"
     )
 
 

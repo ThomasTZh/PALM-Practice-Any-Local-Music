@@ -198,7 +198,10 @@ def test_in_process_app_serves_ui_from_configured_dist(tmp_path: Path) -> None:
         asset = client.get("/app.js")
         assert asset.status_code == 200
         assert asset.headers.get("cache-control") != "no-cache"
-        assert client.get("/api/health").json()["status"] == "ok"
+        health = client.get("/api/health").json()
+        assert health["status"] == "ok"
+        assert health["app_root"]
+        assert isinstance(health["build_id"], str) and len(health["build_id"]) == 16
 
 
 def test_service_modules_do_not_import_torch_demucs_or_the_analysis_package() -> None:

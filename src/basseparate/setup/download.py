@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import hashlib
+import ssl
+import subprocess
 import urllib.error
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 
+from basseparate import platform_support
 from basseparate.setup.errors import DownloadError, SetupCancelled
 
 CHUNK_BYTES = 1 << 20
 DOWNLOAD_TIMEOUT_SECONDS = 120
+_MACOS_SSL_CONTEXT: ssl.SSLContext | None = None
+_MACOS_SSL_PROBED = False
 Progress = Callable[[int, int], None]
 Cancel = Callable[[], bool]
 
@@ -28,6 +33,62 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _macos_system_ssl_context() -> ssl.SSLContext | None:
+    """Build an SSLContext augmented with macOS Keychain root/system CAs.
+
+    Invoked lazily only after default TLS verification raises
+    ``SSLCertVerificationError`` on macOS (e.g. corporate TLS-inspection CAs
+    installed in System.keychain). Never disables certificate verification.
+    """
+    global _MACOS_SSL_CONTEXT, _MACOS_SSL_PROBED
+    if not platform_support.MACOS:
+        return None
+    if _MACOS_SSL_PROBED:
+        return _MACOS_SSL_CONTEXT
+    _MACOS_SSL_PROBED = True
+    security = Path("/usr/bin/security")
+    if not security.is_file():
+        return None
+    keychains = [
+        path
+        for path in (
+            "/System/Library/Keychains/SystemRootCertificates.keychain",
+            "/Library/Keychains/System.keychain",
+        )
+        if Path(path).is_file()
+    ]
+    if not keychains:
+        return None
+    try:
+        completed = subprocess.run(
+            [str(security), "find-certificate", "-a", "-p", *keychains],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    pem = completed.stdout.strip()
+    if completed.returncode != 0 or "-----BEGIN CERTIFICATE-----" not in pem:
+        return None
+    try:
+        context = ssl.create_default_context()
+        context.load_verify_locations(cadata=pem)
+    except (ssl.SSLError, ValueError):
+        return None
+    _MACOS_SSL_CONTEXT = context
+    return context
+
+
+def _is_tls_cert_error(error: BaseException) -> bool:
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return True
+    return isinstance(error, urllib.error.URLError) and isinstance(
+        error.reason, ssl.SSLCertVerificationError
+    )
+
+
 def download_file(
     url: str,
     destination: Path,
@@ -41,14 +102,24 @@ def download_file(
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     offset = destination.stat().st_size if destination.is_file() else 0
-    for attempt in range(2):
+    ssl_context: ssl.SSLContext | None = None
+    restarted_416 = False
+    retried_tls = False
+    while True:
         headers = {"User-Agent": "palm-setup/1"}
         if offset:
             headers["Range"] = f"bytes={offset}-"
         request = urllib.request.Request(url, headers=headers)
         mode = "ab" if offset else "wb"
         try:
-            with urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
+            response_ctx = (
+                urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT_SECONDS)
+                if ssl_context is None
+                else urllib.request.urlopen(
+                    request, timeout=DOWNLOAD_TIMEOUT_SECONDS, context=ssl_context
+                )
+            )
+            with response_ctx as response:
                 if offset and getattr(response, "status", 200) != 206:
                     # The server ignored Range; restart the part file.
                     mode = "wb"
@@ -69,12 +140,25 @@ def download_file(
                             progress(downloaded, total)
             return
         except urllib.error.HTTPError as error:
-            if error.code == 416 and offset > 0 and attempt == 0:
+            if error.code == 416 and offset > 0 and not restarted_416:
                 destination.unlink(missing_ok=True)
                 offset = 0
+                restarted_416 = True
                 continue
             raise DownloadError(f"download failed for {url}: {error}") from error
         except (urllib.error.URLError, TimeoutError, OSError) as error:
+            if _is_tls_cert_error(error):
+                if not retried_tls:
+                    system_ctx = _macos_system_ssl_context()
+                    if system_ctx is not None:
+                        ssl_context = system_ctx
+                        retried_tls = True
+                        continue
+                raise DownloadError(
+                    f"TLS certificate verification failed for {url}: {error}. "
+                    "If you are on a managed network or corporate proxy, trust the "
+                    "proxy root CA in macOS Keychain Access (or set SSL_CERT_FILE) and retry."
+                ) from error
             raise DownloadError(f"download failed for {url}: {error}") from error
 
 

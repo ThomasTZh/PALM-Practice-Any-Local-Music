@@ -6,15 +6,13 @@ on:
       - "packaging/macos/**"
       - "packaging/launcher/**"
       - "scripts/package_macos.py"
-      - "src/basseparate/launcher.py"
-      - "src/basseparate/control.py"
-      - "src/basseparate/setup/**"
-      - "src/basseparate/platform_support.py"
-      - "src/basseparate/stems.py"
-      - "src/basseparate/media.py"
-      - "src/basseparate/app.py"
-      - "src/basseparate/sonic_annotator.py"
-      - "web/src/player/**"
+      - "scripts/verify_macos_pipeline.py"
+      - "analysis/**"
+      - "src/basseparate/**"
+      - "web/src/**"
+      - "web/e2e/**"
+      - "web/package.json"
+      - "web/vite.config.ts"
       - ".github/workflows/macos-package.yml"
       - ".github/workflows/plugins-macos.yml"
   workflow_dispatch:
@@ -376,7 +374,10 @@ jobs:
           export PALM_DATA_DIR="$root/data"
           export PYTHONPATH="$PALM_APP_ROOT/src"
           export SONIC_FIXTURE="$PWD/tests/fixtures/audio/chords_c_am_f_g.wav"
+          export SONIC_FIXTURE_48K="$root/chords_48k.wav"
           export SONIC_CACHE="$root/cache"
+          "$PALM_APP_ROOT/tools/ffmpeg/ffmpeg" -y -loglevel error \
+            -i "$SONIC_FIXTURE" -ar 48000 -c:a pcm_s16le "$SONIC_FIXTURE_48K"
           "$PALM_APP_ROOT/python/bin/python3.11" - <<'PY'
           import os
           from pathlib import Path
@@ -401,12 +402,19 @@ jobs:
               len(result_3.grid.bars),
               len(result.grid.bars),
           )
+          result_48k = analyze_file(
+              Path(os.environ["SONIC_FIXTURE_48K"]),
+              cache_dir=Path(os.environ["SONIC_CACHE"]) / "sr48k",
+              backend=default_backend(),
+              bpb=4,
+          )
+          assert result_48k.bpm > 0 and result_48k.key.label and len(result_48k.chords) >= 2
           print(
               "bundled Sonic analysis ok",
               result.bpm,
               result.key.label,
               len(result.chords),
-              f"bars(4/4)={len(result.grid.bars)} bars(3/4)={len(result_3.grid.bars)}",
+              f"bars(4/4)={len(result.grid.bars)} bars(3/4)={len(result_3.grid.bars)} 48k_chords={len(result_48k.chords)}",
           )
           PY
       - name: LaunchServices, space-in-path, -psn_*, and read-only DMG smoke
@@ -440,6 +448,17 @@ jobs:
 
           # Verify LaunchServices -psn_* and Cocoa defaults (-Apple*, -NS*) stripping (H4).
           "$app/Contents/MacOS/palm" -psn_0_12345 -AppleLanguages "(en)" -NSDocumentRevisionsDebugMode YES --help >/dev/null
+
+          # Verify packaged Python ignores host user-site packages and sitecustomize.py (F3).
+          poison_home=$(mktemp -d)
+          poison_site="$poison_home/.local/lib/python3.11/site-packages"
+          mkdir -p "$poison_site"
+          printf 'raise RuntimeError("POISONED USER SITE PYDANTIC")\n' > "$poison_site/pydantic.py"
+          printf 'raise RuntimeError("POISONED USER SITECUSTOMIZE")\n' > "$poison_site/sitecustomize.py"
+          HOME="$poison_home" "$app/Contents/MacOS/palm" --help >/dev/null
+          HOME="$poison_home" "$app/Contents/MacOS/palm" --setup --data-dir "$poison_home/data" >/dev/null
+          rm -rf "$poison_home"
+          echo "Packaged Python user-site isolation smoke ok (F3)"
 
           # Launch from space-containing app path with default space-containing PALM_DATA_DIR.
           terminals_before=$(pgrep -x Terminal | wc -l | tr -d ' ' || true)
@@ -623,11 +642,18 @@ jobs:
           test -f "$data_dir/run/server.json"
           url=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["url"])' "$data_dir/run/server.json")
 
+          sample_rate=44100
+          if [ "${{ matrix.model }}" = "htdemucs_ft" ] || [ "${{ matrix.model }}" = "scnet-xl-ihf" ]; then
+            # Exercise 48 kHz Demucs convert_audio + MSST librosa/soxr/numba arm64 resampling (F8).
+            sample_rate=48000
+          fi
+
           python scripts/verify_macos_pipeline.py \
             --base-url "$url" \
             --data-dir "$data_dir" \
             --fixture tests/fixtures/audio/progression_120.wav \
-            --model "${{ matrix.model }}" | tee /tmp/palm-pipeline-verify.log
+            --model "${{ matrix.model }}" \
+            --sample-rate "$sample_rate" | tee /tmp/palm-pipeline-verify.log
 
           if [ "${{ matrix.model }}" = "bs-roformer-sw" ]; then
             grep -q "window 2/2" /tmp/palm-pipeline-verify.log

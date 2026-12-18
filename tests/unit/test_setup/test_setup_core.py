@@ -194,9 +194,12 @@ def test_environment_uses_uv_project_environment_under_data_root(tmp_path: Path)
     assert command[0] == str(runtime.uv)
     assert "--frozen" in command
     assert "--no-install-project" in command
+    assert "--no-config" in command
+    assert "--system-certs" in command
     assert "--offline" not in command
     assert "--index-url" not in command
     assert "UV_INDEX_URL" not in env
+    assert "UV_CONFIG_FILE" not in env
     assert Path(env["UV_PROJECT_ENVIRONMENT"]).is_relative_to(runtime.data_root)
     assert Path(env["UV_PROJECT_ENVIRONMENT"]).name.startswith(".cpu.staging-")
     assert Path(env["UV_CACHE_DIR"]).is_relative_to(runtime.data_root)
@@ -855,3 +858,104 @@ def test_packaged_macos_install_tools_refuses_unverified_dmg_fallback(
     )
     with pytest.raises(SetupInstallError, match="bundled arm64 Sonic Annotator"):
         install_tools(runtime)
+
+
+def test_download_file_retries_with_macos_system_certs_on_tls_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for F5: macOS Keychain SSLContext fallback handles corporate root CAs."""
+    import io
+    import ssl
+    import urllib.error
+    import urllib.request
+
+    from basseparate.setup import download as download_mod
+
+    fake_ctx = ssl.create_default_context()
+    seen_contexts: list[object] = []
+
+    class FakeResponse(io.BytesIO):
+        status = 200
+        headers = {"Content-Length": str(len(PAYLOAD))}
+
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            self.close()
+
+    def fake_urlopen(_request: urllib.request.Request, **kwargs: object) -> FakeResponse:
+        ctx = kwargs.get("context")
+        seen_contexts.append(ctx)
+        if ctx is None:
+            raise urllib.error.URLError(ssl.SSLCertVerificationError("UnknownIssuer"))
+        return FakeResponse(PAYLOAD)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(download_mod, "_macos_system_ssl_context", lambda: fake_ctx)
+    part = tmp_path / "model.ckpt.part"
+    download_mod.download_file("https://example.invalid/model.ckpt", part)
+    assert seen_contexts == [None, fake_ctx]
+    assert part.read_bytes() == PAYLOAD
+
+    # When no system certs help, surface an actionable Keychain / SSL_CERT_FILE message.
+    monkeypatch.setattr(download_mod, "_macos_system_ssl_context", lambda: None)
+    with pytest.raises(DownloadError, match="Keychain Access"):
+        download_mod.download_file("https://example.invalid/model.ckpt", tmp_path / "fail.part")
+
+
+def test_cleanup_abandoned_staging_removes_staging_and_restores_orphan_backup(
+    tmp_path: Path,
+) -> None:
+    """Regression for F6: startup recovery cleans crashed staging and restores hidden models."""
+    from basseparate.setup.recovery import cleanup_abandoned_staging
+
+    runtime = make_runtime(tmp_path)
+    env_staging = runtime.environments_root / ".cpu.staging-deadbeef"
+    env_staging.mkdir(parents=True)
+    (env_staging / "file.bin").write_bytes(b"123")
+
+    model_staging = runtime.models_root / ".htdemucs_ft.staging-abc"
+    model_staging.mkdir(parents=True)
+
+    # Orphaned backup whose real target is missing must be restored.
+    orphan_backup = runtime.models_root / ".bs-roformer-sw.backup-4242"
+    orphan_backup.mkdir(parents=True)
+    (orphan_backup / "weights.ckpt").write_bytes(b"model-data")
+
+    # Redundant backup whose real target already exists must be removed.
+    existing_target = runtime.models_root / "scnet-xl-ihf"
+    existing_target.mkdir(parents=True)
+    (existing_target / "weights.ckpt").write_bytes(b"new-model")
+    redundant_backup = runtime.models_root / ".scnet-xl-ihf.backup-4242"
+    redundant_backup.mkdir(parents=True)
+
+    # Hidden stem staging dir removed, valid stem cache preserved.
+    stem_staging = runtime.data_root / "stems" / ".deadbeef.tmp"
+    stem_staging.mkdir(parents=True)
+    valid_stem = runtime.data_root / "stems" / "deadbeef"
+    valid_stem.mkdir(parents=True)
+    (valid_stem / "stems.json").write_text("{}", encoding="utf-8")
+
+    # Resumable model .part file preserved.
+    resumable_part = runtime.caches_root / "model-parts" / "fake" / "w.ckpt.part"
+    resumable_part.parent.mkdir(parents=True)
+    resumable_part.write_bytes(b"partial")
+
+    counts = cleanup_abandoned_staging(runtime)
+    assert counts == {
+        "removed_env_staging": 1,
+        "removed_model_staging": 1,
+        "restored_model_backups": 1,
+        "removed_model_backups": 1,
+        "removed_stem_staging": 1,
+    }
+    assert not env_staging.exists()
+    assert not model_staging.exists()
+    assert not orphan_backup.exists()
+    assert (runtime.models_root / "bs-roformer-sw" / "weights.ckpt").read_bytes() == b"model-data"
+    assert not redundant_backup.exists()
+    assert (existing_target / "weights.ckpt").read_bytes() == b"new-model"
+    assert not stem_staging.exists()
+    assert (valid_stem / "stems.json").is_file()
+    assert resumable_part.read_bytes() == b"partial"

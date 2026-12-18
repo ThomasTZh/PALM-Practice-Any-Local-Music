@@ -8,6 +8,7 @@ practice session is portable and easy to remove.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import sys
@@ -263,6 +264,31 @@ class RuntimePaths:
         directory = target if not target.suffix else target.parent
         directory.mkdir(parents=True, exist_ok=True)
         return target
+
+
+def runtime_build_id(runtime: RuntimePaths) -> str:
+    """Deterministic fingerprint for the running app bundle/checkout identity.
+
+    Changes whenever the app version, app root path, built UI manifest, server
+    entry code, or bundled tools metadata changes, even when a replacement
+    bundle keeps the same ``0.1.0-dev`` version at the same filesystem path.
+    """
+    from basseparate import __version__
+
+    digest = hashlib.sha256()
+    digest.update(f"{__version__}\0{runtime.mode}\0{runtime.app_root}\0".encode())
+    for relative in (
+        runtime.web_dir / "index.html",
+        runtime.app_root / "src" / "basseparate" / "app.py",
+        runtime.app_root / "tools" / "bundled-tools.json",
+    ):
+        digest.update(f"\0{relative.name}\0".encode())
+        try:
+            if relative.is_file():
+                digest.update(relative.read_bytes())
+        except OSError:
+            digest.update(b"<unreadable>")
+    return digest.hexdigest()[:16]
 
 
 def runtime_paths(

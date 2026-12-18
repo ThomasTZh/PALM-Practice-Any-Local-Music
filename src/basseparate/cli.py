@@ -23,6 +23,7 @@ import uvicorn
 
 from basseparate.app import create_app
 from basseparate.config import Settings
+from basseparate.platform_support import FileLock
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_PORT = 8765
@@ -156,6 +157,30 @@ def serve(args: argparse.Namespace) -> int:
         web_dir=args.web_dir if args.web_dir is not None else defaults.web_dir,
     )
 
+    run_dir = settings.data_paths.root / "run"
+    try:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        server_lock = FileLock(run_dir / "server.lock", blocking=False)
+        if not server_lock.acquire():
+            print(
+                f"basseparate: another server already owns data root {settings.data_paths.root}",
+                file=sys.stderr,
+            )
+            return 1
+    except OSError as error:
+        print(
+            f"basseparate: cannot acquire server lock under {run_dir}: {error}",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        return _serve_locked(args, host=host, settings=settings)
+    finally:
+        server_lock.release()
+
+
+def _serve_locked(args: argparse.Namespace, *, host: str, settings: Settings) -> int:
     try:
         sock = _bind_socket(host, args.port)
     except OSError as error:

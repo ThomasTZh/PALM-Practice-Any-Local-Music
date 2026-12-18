@@ -354,13 +354,22 @@ def create_environment(
     environment = dict(os.environ)
     environment.pop("PYTHONHOME", None)
     environment.pop("PYTHONEXECUTABLE", None)
+    environment.pop("UV_CONFIG_FILE", None)
     environment["UV_PROJECT_ENVIRONMENT"] = str(staging)
     environment["UV_CACHE_DIR"] = str(spec.cache_dir)
     environment["UV_PYTHON"] = str(spec.python)
     environment["PALM_ENV_VARIANT"] = variant
-    # Always pass --frozen and --no-install-project so uv never attempts to
-    # rewrite uv.lock inside a read-only PALM.app / mounted DMG.
-    command = [str(spec.uv), "sync", "--frozen", "--no-install-project"]
+    # Always pass --frozen, --no-install-project, --no-config, and --system-certs
+    # so uv never rewrites uv.lock inside a read-only bundle, never inherits a host
+    # uv.toml override, and trusts system/corporate CAs (e.g. macOS Keychain).
+    command = [
+        str(spec.uv),
+        "sync",
+        "--frozen",
+        "--no-install-project",
+        "--no-config",
+        "--system-certs",
+    ]
     if offline:
         command.append("--offline")
     command.extend(

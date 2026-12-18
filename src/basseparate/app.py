@@ -23,7 +23,7 @@ from basseparate import __version__, analysis_jobs, setup, stems
 from basseparate.api import export_routes, import_routes, job_routes, project_routes
 from basseparate.api.errors import install_error_handlers
 from basseparate.api.import_routes import register_import_job
-from basseparate.config import Settings, runtime_paths
+from basseparate.config import Settings, runtime_build_id, runtime_paths
 from basseparate.jobs import JobManager
 from basseparate.projects import ProjectStore
 from basseparate.setup.service import SetupService
@@ -126,6 +126,8 @@ def create_app(
         return {
             "status": "ok",
             "version": __version__,
+            "app_root": str(active_runtime.app_root),
+            "build_id": runtime_build_id(active_runtime),
             "data_root": str(paths.root),
             "ui": (Path(settings.web_dir) / "index.html").is_file(),
         }

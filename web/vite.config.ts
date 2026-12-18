@@ -18,5 +18,8 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
+    // Align built JS/CSS with PALM.app's LSMinimumSystemVersion (macOS 12 / Safari 15).
+    target: ['es2020', 'safari15'],
+    cssTarget: 'safari15',
   },
 })

@@ -546,6 +546,7 @@ def test_check_for_updates_macos_copy_and_dev_releases_url(paths: LauncherPaths)
     message = control.check_for_updates(paths, open_url=lambda url: opened.append(url) or True)
     assert opened == ["https://github.com/o/r/releases"]
     assert "replace PALM.app" in message
+    assert "xattr -dr com.apple.quarantine" in message
 
 
 def test_check_for_updates_reports_metadata_error(paths: LauncherPaths) -> None:
@@ -977,7 +978,11 @@ def test_macos_packaging_guards_for_launcher_plist_and_shell_wrapper() -> None:
     launcher_c = (repo / "packaging" / "macos" / "palm_launcher.c").read_text(encoding="utf-8")
     assert "dlerror()" in launcher_c
     assert "is_gatekeeper_dlerror" in launcher_c
-    assert "xattr -dr com.apple.quarantine /Applications/PALM.app" in launcher_c
+    assert "xattr -dr com.apple.quarantine" in launcher_c
+    assert "format_shell_path" in launcher_c
+    assert "PYTHONNOUSERSITE" in launcher_c
+    assert 'flag_s[] = "-s"' in launcher_c
+    assert "PALM_GUI_ALERT_SHOWN" in launcher_c
 
     plist = plistlib.loads(
         (repo / "packaging" / "macos" / "PALM.app" / "Contents" / "Info.plist").read_bytes()
@@ -987,6 +992,12 @@ def test_macos_packaging_guards_for_launcher_plist_and_shell_wrapper() -> None:
     shell_launcher = (repo / "packaging" / "launcher" / "palm").read_text(encoding="utf-8")
     assert "Darwin" in shell_launcher
     assert "Library/Application Support/palm" in shell_launcher
+    assert "PYTHONNOUSERSITE=1" in shell_launcher
+
+    app_stub = (
+        repo / "packaging" / "macos" / "PALM.app" / "Contents" / "MacOS" / "palm"
+    ).read_text(encoding="utf-8")
+    assert "PYTHONNOUSERSITE=1" in app_stub
 
 
 def test_control_window_liveness_poll_reports_unexpected_server_exit(tmp_path: Path) -> None:
@@ -1098,3 +1109,102 @@ def test_control_window_liveness_poll_reports_unexpected_server_exit(tmp_path: P
     assert window.status.value == "Server stopped unexpectedly"
     assert "server.log" in window.detail.value
     assert root.callbacks == []
+
+
+def test_control_window_marks_hung_server_not_responding_and_recovers(tmp_path: Path) -> None:
+    """Regression for F10: 3 failed background health probes report a hung server."""
+    from types import SimpleNamespace
+
+    class Var:
+        def __init__(self, _root: Any, value: str = "") -> None:
+            self.value = value
+
+        def set(self, value: str) -> None:
+            self.value = value
+
+    class Widget:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def grid(self, **_kwargs: Any) -> None:
+            pass
+
+        def configure(self, **_kwargs: Any) -> None:
+            pass
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+    class Root:
+        def title(self, _value: str) -> None:
+            pass
+
+        def minsize(self, *_args: Any) -> None:
+            pass
+
+        def protocol(self, *_args: Any) -> None:
+            pass
+
+        def createcommand(self, *_args: Any) -> None:
+            pass
+
+        def after(self, _delay: int, _callback: Any) -> None:
+            pass
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def destroy(self) -> None:
+            pass
+
+    class Ttk:
+        Frame = Widget
+        Label = Widget
+        Button = Widget
+
+    class Tk:
+        StringVar = Var
+        Toplevel = Widget
+        Text = Widget
+
+    class Controller:
+        paths = SimpleNamespace(
+            runtime=SimpleNamespace(data_root=tmp_path),
+            server_log=tmp_path / "logs" / "server.log",
+        )
+        url = "http://127.0.0.1:4321/"
+
+        def is_alive(self) -> bool:
+            return True
+
+        def stop(self) -> None:
+            pass
+
+        def log_tail(self, _lines: int = 40) -> str:
+            return ""
+
+    window = control.ControlWindow(Root(), Controller(), ttk=Ttk, tk=Tk)  # type: ignore[arg-type]
+    window._started = True
+    window._mainloop_active = True
+    window.status.set("Running at http://127.0.0.1:4321/")
+
+    # Two failures do not false-alarm; the third marks the server unresponsive.
+    for _ in range(2):
+        window._health_queue.put(False)
+        window._poll_liveness()
+    assert window.status.value == "Running at http://127.0.0.1:4321/"
+
+    window._health_queue.put(False)
+    window._poll_liveness()
+    assert window.status.value == "Server not responding"
+
+    # A subsequent healthy probe restores Running status.
+    window._health_queue.put(True)
+    window._poll_liveness()
+    assert window.status.value == "Running at http://127.0.0.1:4321/"

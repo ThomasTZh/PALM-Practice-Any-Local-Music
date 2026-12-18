@@ -765,11 +765,14 @@ def test_launcher_environment_strips_tcl_and_tk_library(runtime: RuntimePaths) -
             "TCL_LIBRARY": "/opt/tcl",
             "TK_LIBRARY": "/opt/tk",
             "PYTHONEXECUTABLE": "/tmp/python",
+            "PYTHONUSERBASE": "/tmp/userbase",
         },
     )
     assert "TCL_LIBRARY" not in env
     assert "TK_LIBRARY" not in env
     assert "PYTHONEXECUTABLE" not in env
+    assert "PYTHONUSERBASE" not in env
+    assert env["PYTHONNOUSERSITE"] == "1"
 
 
 def test_health_url_bypasses_system_http_proxy(
@@ -811,10 +814,14 @@ def test_health_url_bypasses_system_http_proxy(
 def test_launcher_adopts_orphaned_live_server_and_stops_it_cleanly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Regression for P2-5: restarting PALM adopts a live orphaned server."""
+    """Regression for P2-5 & F2: adopts an orphaned server only when build identity matches."""
+    from basseparate import __version__
+    from basseparate.config import runtime_build_id
+
     runtime = runtime_paths(mode="packaged", app_root=tmp_path / "app", data_root=tmp_path / "data")
     paths = LauncherPaths.from_runtime(runtime)
     paths.ensure()
+    build_id = runtime_build_id(runtime)
     orphan = RunState(
         url="http://127.0.0.1:49123/",
         port=49123,
@@ -824,6 +831,7 @@ def test_launcher_adopts_orphaned_live_server_and_stops_it_cleanly(
         mode="packaged",
         app_root=str(runtime.app_root),
         data_root=str(runtime.data_root),
+        build_id=build_id,
     )
     write_run_state(paths.state_file, orphan)
 
@@ -837,7 +845,21 @@ def test_launcher_adopts_orphaned_live_server_and_stops_it_cleanly(
         "process_command",
         lambda pid: "python -m basseparate.cli serve" if pid == 54321 else None,
     )
-    monkeypatch.setattr(launcher, "health_url", lambda url, timeout=1.0: url == orphan.url)
+    monkeypatch.setattr(
+        launcher,
+        "health_payload",
+        lambda url, timeout=1.0: (
+            {
+                "status": "ok",
+                "version": __version__,
+                "app_root": str(runtime.app_root),
+                "data_root": str(runtime.data_root),
+                "build_id": build_id,
+            }
+            if url == orphan.url
+            else None
+        ),
+    )
     monkeypatch.setattr(
         launcher,
         "signal_process",
@@ -858,11 +880,117 @@ def test_launcher_adopts_orphaned_live_server_and_stops_it_cleanly(
     assert rewritten is not None
     assert rewritten.pid == 54321
     assert rewritten.launcher_pid == launcher.os.getpid()
+    assert rewritten.build_id == build_id
 
     instance.stop()
     assert terminated == [54321]
     assert instance.is_alive() is False
     assert not paths.state_file.exists()
+
+
+@pytest.mark.parametrize("case", ["different_app_root", "same_path_new_build_id", "unhealthy"])
+def test_launcher_replaces_mismatched_or_unhealthy_orphan_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Regressions for F2 and F4: stale or unhealthy orphans are terminated, not adopted."""
+    from basseparate import __version__
+    from basseparate.config import runtime_build_id
+
+    app_dir = tmp_path / "app"
+    (app_dir / "web" / "dist").mkdir(parents=True)
+    (app_dir / "web" / "dist" / "index.html").write_text("<html>new</html>", encoding="utf-8")
+    runtime = runtime_paths(mode="packaged", app_root=app_dir, data_root=tmp_path / "data")
+    paths = LauncherPaths.from_runtime(runtime)
+    paths.ensure()
+
+    orphan_app_root = (
+        str(tmp_path / "old-app") if case == "different_app_root" else str(runtime.app_root)
+    )
+    orphan_build = (
+        "oldbuild00000000" if case == "same_path_new_build_id" else runtime_build_id(runtime)
+    )
+    orphan = RunState(
+        url="http://127.0.0.1:49124/",
+        port=49124,
+        pid=65432,
+        launcher_pid=99999,
+        started_at="2026-01-01T00:00:00Z",
+        mode="packaged",
+        app_root=orphan_app_root,
+        data_root=str(runtime.data_root),
+        build_id=orphan_build,
+    )
+    write_run_state(paths.state_file, orphan)
+
+    alive_pids = {65432}
+    terminated: list[int] = []
+    started_fresh: list[bool] = []
+
+    monkeypatch.setattr(launcher, "process_is_alive", lambda pid: pid in alive_pids)
+    monkeypatch.setattr(
+        launcher,
+        "process_command",
+        lambda pid: "python -m basseparate.cli serve" if pid == 65432 else None,
+    )
+    monkeypatch.setattr(
+        launcher,
+        "health_payload",
+        lambda _url, timeout=1.0: (
+            None
+            if case == "unhealthy"
+            else {
+                "status": "ok",
+                "version": __version__,
+                "app_root": orphan_app_root,
+                "data_root": str(runtime.data_root),
+                "build_id": orphan_build,
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        launcher,
+        "signal_process",
+        lambda pid, _sig: terminated.append(pid) or alive_pids.discard(pid) or True,
+    )
+
+    class FakeServer:
+        pid = 77777
+
+        def poll(self) -> int | None:
+            return None
+
+    instance = Launcher(paths, open_browser=False, sleep=lambda _s: None)
+
+    def fake_start_server() -> None:
+        started_fresh.append(True)
+        instance._server = FakeServer()  # type: ignore[assignment]
+        instance._url = "http://127.0.0.1:50001/"
+        instance._url_event.set()
+
+    monkeypatch.setattr(instance, "_start_server", fake_start_server)
+    url = instance.start()
+    assert terminated == [65432]
+    assert started_fresh == [True]
+    assert url == "http://127.0.0.1:50001/"
+    instance._lock.release()
+
+
+def test_cli_serve_rejects_second_server_on_same_data_root(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Regression for F4: server-side run/server.lock blocks dual servers on one data root."""
+    from basseparate import cli
+    from basseparate.platform_support import FileLock
+
+    data_root = tmp_path / "data"
+    lock_path = data_root / "run" / "server.lock"
+    with FileLock(lock_path, blocking=False):
+        args = cli.build_parser().parse_args(
+            ["serve", "--no-browser", "--port", "0", "--data-root", str(data_root)]
+        )
+        code = cli.serve(args)
+    assert code == 1
+    assert "another server already owns data root" in capsys.readouterr().err
 
 
 def test_non_owning_controller_timeout_does_not_stop_existing_server(

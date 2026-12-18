@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import importlib
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -428,6 +429,38 @@ MACOS_QUARANTINE_HINT = (
 )
 
 
+def macos_app_bundle_path(candidate: str | Path | None = None) -> Path | None:
+    """Return the enclosing .app bundle path for candidate or the active app_root."""
+    probe_paths: list[Path] = []
+    if candidate is not None:
+        probe_paths.append(Path(candidate))
+    else:
+        app_root = os.environ.get("PALM_APP_ROOT")
+        if app_root:
+            probe_paths.append(Path(app_root))
+    for path in probe_paths:
+        for parent in (path, *path.parents):
+            if parent.suffix == ".app" and parent.name:
+                return parent
+    if candidate is not None:
+        app_root = os.environ.get("PALM_APP_ROOT")
+        if app_root:
+            root_path = Path(app_root)
+            for parent in (root_path, *root_path.parents):
+                if parent.suffix == ".app" and parent.name:
+                    return parent
+    return None
+
+
+def _quarantine_hint_for(binary: str | Path | None) -> str:
+    bundle = macos_app_bundle_path(binary)
+    target = shlex.quote(str(bundle)) if bundle is not None else "/Applications/PALM.app"
+    return (
+        " On macOS unsigned builds, Gatekeeper may have blocked a bundled binary; "
+        f"run: xattr -dr com.apple.quarantine {target}"
+    )
+
+
 def _has_macos_quarantine(binary: Path) -> bool:
     xattr = Path("/usr/bin/xattr")
     if not binary.exists() or not xattr.is_file():
@@ -463,9 +496,9 @@ def macos_quarantine_hint(
         or "library validation" in lowered
         or "not valid for use in process" in lowered
     ):
-        return MACOS_QUARANTINE_HINT
+        return _quarantine_hint_for(binary)
     if binary is not None and _has_macos_quarantine(Path(binary)):
-        return MACOS_QUARANTINE_HINT
+        return _quarantine_hint_for(binary)
     return ""
 
 
@@ -493,6 +526,7 @@ __all__ = [
     "hidden_process_kwargs",
     "isolated_process_kwargs",
     "kill_process",
+    "macos_app_bundle_path",
     "macos_quarantine_hint",
     "macos_sleep_guard",
     "managed_media_binary",

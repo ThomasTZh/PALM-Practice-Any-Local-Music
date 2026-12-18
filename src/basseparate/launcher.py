@@ -34,7 +34,14 @@ from typing import IO, Any
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
-from basseparate.config import DataPaths, RuntimePathError, RuntimePaths, runtime_paths
+from basseparate import __version__
+from basseparate.config import (
+    DataPaths,
+    RuntimePathError,
+    RuntimePaths,
+    runtime_build_id,
+    runtime_paths,
+)
 from basseparate.doctor import DoctorLayout, diagnose
 from basseparate.platform_support import (
     FileLock,
@@ -43,6 +50,7 @@ from basseparate.platform_support import (
     process_is_alive,
     signal_process,
 )
+from basseparate.setup.recovery import cleanup_abandoned_staging
 
 _LOOPBACK_OPENER = build_opener(ProxyHandler({}))
 
@@ -130,9 +138,10 @@ class RunState:
     mode: str
     app_root: str
     data_root: str
+    build_id: str = ""
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "version": STATE_VERSION,
             "url": self.url,
             "port": self.port,
@@ -143,6 +152,9 @@ class RunState:
             "app_root": self.app_root,
             "data_root": self.data_root,
         }
+        if self.build_id:
+            payload["build_id"] = self.build_id
+        return payload
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> RunState:
@@ -157,12 +169,15 @@ class RunState:
         mode = payload.get("mode")
         app_root = payload.get("app_root")
         data_root = payload.get("data_root")
+        build_id = payload.get("build_id", "")
         if not isinstance(url, str) or not isinstance(started_at, str):
             raise ValueError("run state has an invalid url or started_at")
         if not isinstance(mode, str) or not isinstance(app_root, str):
             raise ValueError("run state has an invalid mode or app_root")
         if not isinstance(data_root, str):
             raise ValueError("run state has an invalid data_root")
+        if not isinstance(build_id, str):
+            raise ValueError("run state has an invalid build_id")
         if (
             not isinstance(port, int)
             or not isinstance(pid, int)
@@ -178,6 +193,7 @@ class RunState:
             mode=mode,
             app_root=app_root,
             data_root=data_root,
+            build_id=build_id,
         )
 
 
@@ -526,14 +542,17 @@ def launcher_environment(
     """Environment the server child must inherit, including packaged roots."""
     environment = dict(os.environ if base is None else base)
     environment.pop("PYTHONEXECUTABLE", None)
+    environment.pop("PYTHONUSERBASE", None)
     environment.pop("TCL_LIBRARY", None)
     environment.pop("TK_LIBRARY", None)
     environment["PALM_MODE"] = runtime.mode
     environment["PALM_APP_ROOT"] = str(runtime.app_root)
     environment["PALM_DATA_DIR"] = str(runtime.data_root)
     environment["BASSEPARATE_DATA_DIR"] = str(runtime.data_root)
-    # Packaged app roots are read-only; never let imports create __pycache__.
+    # Packaged app roots are read-only; never let imports create __pycache__
+    # or let host user-site packages shadow bundled dependencies.
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    environment["PYTHONNOUSERSITE"] = "1"
     if runtime.packaged:
         source = runtime.app_root / "src"
         if source.is_dir():
@@ -891,6 +910,7 @@ class Launcher:
             mode=self.paths.runtime.mode,
             app_root=str(self.paths.runtime.app_root),
             data_root=str(self.paths.runtime.data_root),
+            build_id=runtime_build_id(self.paths.runtime),
         )
         write_run_state(self.paths.state_file, state)
         return state
@@ -1021,35 +1041,91 @@ class Launcher:
             self._owns_instance = True
         try:
             self._install_signal_handlers()
+            expected_app_root = str(self.paths.runtime.app_root)
+            expected_data_root = str(self.paths.runtime.data_root)
+            expected_build_id = runtime_build_id(self.paths.runtime)
             existing = read_run_state(self.paths.state_file)
             if existing is not None:
                 existing_health = inspect_run_state(existing)
-                if existing_health.server_valid and health_url(existing.url, timeout=0.5):
-                    # Adopt a healthy server orphaned by a prior Force Quit / crash
-                    # instead of spawning a duplicate server and losing control of it.
-                    with self._state_lock:
-                        self._adopted_server_pid = existing.pid
-                        self._url = existing.url
-                    adopted_state = RunState(
-                        url=existing.url,
-                        port=existing.port,
-                        pid=existing.pid,
-                        launcher_pid=os.getpid(),
-                        started_at=existing.started_at,
-                        mode=self.paths.runtime.mode,
-                        app_root=str(self.paths.runtime.app_root),
-                        data_root=str(self.paths.runtime.data_root),
+                if existing_health.server_valid:
+                    state_matches = (
+                        existing.mode == self.paths.runtime.mode
+                        and existing.app_root == expected_app_root
+                        and existing.data_root == expected_data_root
+                        and (not existing.build_id or existing.build_id == expected_build_id)
                     )
-                    write_run_state(self.paths.state_file, adopted_state)
+                    payload: dict[str, Any] | None = None
+                    if state_matches:
+                        for attempt in range(2):
+                            payload = health_payload(existing.url, timeout=0.75)
+                            if payload is not None:
+                                break
+                            if attempt == 0:
+                                self._sleep(0.2)
+                    payload_matches = (
+                        payload is not None
+                        and ("version" not in payload or payload.get("version") == __version__)
+                        and (
+                            "app_root" not in payload
+                            or payload.get("app_root") == expected_app_root
+                        )
+                        and (
+                            "data_root" not in payload
+                            or payload.get("data_root") == expected_data_root
+                        )
+                        and (
+                            "build_id" not in payload
+                            or payload.get("build_id") == expected_build_id
+                        )
+                    )
+                    if state_matches and payload_matches:
+                        # Adopt a healthy server orphaned by a prior Force Quit / crash
+                        # only when app root, version, and build identity all match.
+                        with self._state_lock:
+                            self._adopted_server_pid = existing.pid
+                            self._url = existing.url
+                        adopted_state = RunState(
+                            url=existing.url,
+                            port=existing.port,
+                            pid=existing.pid,
+                            launcher_pid=os.getpid(),
+                            started_at=existing.started_at,
+                            mode=self.paths.runtime.mode,
+                            app_root=expected_app_root,
+                            data_root=expected_data_root,
+                            build_id=expected_build_id,
+                        )
+                        write_run_state(self.paths.state_file, adopted_state)
+                        with self.paths.launcher_log.open("a", encoding="utf-8") as log:
+                            log.write(
+                                f"{utc_now()} adopted live server pid={existing.pid} "
+                                f"url={existing.url} build={expected_build_id}\n"
+                            )
+                            log.flush()
+                        print(f"palm: adopted running server at {existing.url}")
+                        return existing.url
+                    reason = (
+                        "app version/location changed"
+                        if not state_matches or (payload is not None and not payload_matches)
+                        else "server did not pass health check"
+                    )
                     with self.paths.launcher_log.open("a", encoding="utf-8") as log:
                         log.write(
-                            f"{utc_now()} adopted live server pid={existing.pid} "
-                            f"url={existing.url}\n"
+                            f"{utc_now()} stopping orphaned server pid={existing.pid} ({reason})\n"
                         )
                         log.flush()
-                    print(f"palm: adopted running server at {existing.url}")
-                    return existing.url
+                    _terminate(
+                        existing.pid,
+                        "server",
+                        timeout=SHUTDOWN_GRACE_SECONDS,
+                        sleep=self._sleep,
+                    )
                 self.paths.state_file.unlink(missing_ok=True)
+            recovered = cleanup_abandoned_staging(self.paths.runtime)
+            if any(recovered.values()):
+                with self.paths.launcher_log.open("a", encoding="utf-8") as log:
+                    log.write(f"{utc_now()} startup recovery: {recovered}\n")
+                    log.flush()
             with self.paths.launcher_log.open("a", encoding="utf-8") as log:
                 log.write(
                     f"{utc_now()} starting mode={self.paths.runtime.mode} "
@@ -1251,14 +1327,21 @@ def loopback_urlopen(url: str, *, timeout: float = 1.0) -> Any:
     return _LOOPBACK_OPENER.open(url, timeout=timeout)
 
 
-def health_url(url: str, *, timeout: float = 1.0) -> bool:
-    """Return whether the local server reports a healthy API."""
+def health_payload(url: str, *, timeout: float = 1.0) -> dict[str, Any] | None:
+    """Return the parsed /api/health JSON payload when healthy, else None."""
     try:
         with loopback_urlopen(url.rstrip("/") + "/api/health", timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except (OSError, ValueError, json.JSONDecodeError):
-        return False
-    return isinstance(payload, dict) and payload.get("status") == "ok"
+        return None
+    if isinstance(payload, dict) and payload.get("status") == "ok":
+        return payload
+    return None
+
+
+def health_url(url: str, *, timeout: float = 1.0) -> bool:
+    """Return whether the local server reports a healthy API."""
+    return health_payload(url, timeout=timeout) is not None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1328,6 +1411,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _show_macos_window_error(log_path: Path) -> None:
     """Show a native macOS modal alert without opening Terminal.app."""
+    os.environ["PALM_GUI_ALERT_SHOWN"] = "1"
     if os.environ.get("PALM_NO_GUI_ALERT"):
         return
     osascript = shutil.which("osascript")

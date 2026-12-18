@@ -924,7 +924,14 @@ export function SetupWizard({
           </p>
           <div className="setup-environment-options">
             {availableVariants.map((choice) => (
-                <label key={choice} className="setup-environment-card">
+                <label
+                  key={choice}
+                  className={
+                    variant === choice
+                      ? "setup-environment-card setup-environment-card--selected"
+                      : "setup-environment-card"
+                  }
+                >
                   <input
                     type="radio"
                     name="setup-environment"

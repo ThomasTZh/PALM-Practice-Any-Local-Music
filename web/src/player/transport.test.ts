@@ -890,4 +890,48 @@ describe("AudioContext autoplay resume and hardware sampleRate (C1, C2)", () => 
     expect(peakActive).toBeLessThanOrEqual(4);
     transport.dispose();
   });
+
+  it("reverts to paused with a notice when AudioContext.resume() throws synchronously (F10)", async () => {
+    const context: AudioContextLike = {
+      currentTime: 0,
+      sampleRate: RATE,
+      state: "suspended",
+      destination: null,
+      resume: () => {
+        throw new Error("AudioContext resume blocked synchronously");
+      },
+    };
+    const node = new FakeNode();
+    const transport = new PcmTransport({
+      contextFactory: () => context,
+      workletFactory: () => node,
+      fetchBytes: async (_url, start, end) => applyRange(BYTES, start, end),
+      workerFactory: null,
+      stretchBytes: new ArrayBuffer(8),
+      prebufferFrames: 1024,
+      lookaheadFrames: 2048,
+      chunkFrames: 1024,
+      preRollFrames: 0,
+      capacityFrames: 4096,
+    });
+    await transport.load({
+      url: "memory://source",
+      sampleRate: RATE,
+      channelCount: 2,
+      frameCount: FRAMES,
+    });
+    let notifications = 0;
+    const unsubscribe = transport.subscribe(() => {
+      notifications += 1;
+    });
+    notifications = 0;
+
+    transport.play();
+    expect(transport.state).toBe("paused");
+    expect(transport.notice).toContain("browser audio policy");
+    expect(notifications).toBeGreaterThanOrEqual(1);
+    expect(node.messagesOf("resume")).toHaveLength(0);
+    unsubscribe();
+    transport.dispose();
+  });
 });

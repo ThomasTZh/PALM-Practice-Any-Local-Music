@@ -203,7 +203,9 @@ def verify_cpu_environment(base_url: str, data_dir: Path) -> None:
     print(f"   cpu-macos imports ok: {probe.stdout.strip()}", flush=True)
 
 
-def verify_model_separation(base_url: str, data_dir: Path, model_id: str) -> None:
+def verify_model_separation(
+    base_url: str, data_dir: Path, model_id: str, *, sample_rate: int = 44_100
+) -> None:
     expected_labels = EXPECTED_MODEL_LABELS[model_id]
     print(f"4. Installing separation model {model_id} via /api/setup/models...", flush=True)
     model_job = api_json(
@@ -220,20 +222,25 @@ def verify_model_separation(base_url: str, data_dir: Path, model_id: str) -> Non
     wait_for_job(base_url, str(model_job["id"]), timeout_seconds=900.0, label=f"model:{model_id}")
 
     with tempfile.TemporaryDirectory(prefix="palm-sep-clip-") as tmp_dir:
-        clip_path = Path(tmp_dir) / f"clip_{model_id}.wav"
-        clip_frames = synth_stereo_wav(clip_path, seconds=2.0, sample_rate=44_100)
+        clip_path = Path(tmp_dir) / f"clip_{model_id}_{sample_rate}.wav"
+        clip_frames = synth_stereo_wav(clip_path, seconds=2.0, sample_rate=sample_rate)
         imported = api_json(
             base_url,
             "POST",
             "/api/imports",
-            {"path": str(clip_path), "name": f"sep-{model_id}"},
+            {"path": str(clip_path), "name": f"sep-{model_id}-{sample_rate}"},
             expected_statuses=(201,),
         )
     project_id = str(imported["id"])
     frames = int(imported["audio"]["frames"])
+    actual_rate = int(imported["audio"]["sample_rate"])
+    assert actual_rate == sample_rate, f"expected {sample_rate} Hz, got {actual_rate}"
     assert frames == clip_frames, f"expected {clip_frames} frames, got {frames}"
 
-    print(f"5. Separating 2s stereo fixture with {model_id} on CPU...", flush=True)
+    print(
+        f"5. Separating 2s {sample_rate} Hz stereo fixture with {model_id} on CPU...",
+        flush=True,
+    )
     sep_job = api_json(
         base_url,
         "POST",
@@ -251,6 +258,9 @@ def verify_model_separation(base_url: str, data_dir: Path, model_id: str) -> Non
     )
     assert int(result["frames"]) == frames, (
         f"{model_id}: frame mismatch {result['frames']} != {frames}"
+    )
+    assert int(result["sample_rate"]) == sample_rate, (
+        f"{model_id}: sample rate mismatch {result['sample_rate']} != {sample_rate}"
     )
 
     stems_resp = api_json(
@@ -312,6 +322,13 @@ def main() -> int:
         help="Separation model id to install and run (required unless --install-cpu-only)",
     )
     parser.add_argument(
+        "--sample-rate",
+        type=int,
+        default=44_100,
+        choices=(44_100, 48_000),
+        help="Sample rate for the synthetic separation clip (default: 44100)",
+    )
+    parser.add_argument(
         "--install-cpu-only",
         action="store_true",
         help="Only install and verify the cpu-macos inference environment, then exit",
@@ -327,8 +344,11 @@ def main() -> int:
 
     verify_import_and_analysis(args.base_url, args.fixture)
     verify_cpu_environment(args.base_url, args.data_dir)
-    verify_model_separation(args.base_url, args.data_dir, args.model)
-    print(f"macos packaged pipeline verification passed ({args.model})", flush=True)
+    verify_model_separation(args.base_url, args.data_dir, args.model, sample_rate=args.sample_rate)
+    print(
+        f"macos packaged pipeline verification passed ({args.model}, {args.sample_rate} Hz)",
+        flush=True,
+    )
     return 0
 
 

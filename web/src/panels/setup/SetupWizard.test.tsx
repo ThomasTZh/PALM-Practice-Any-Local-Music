@@ -509,7 +509,11 @@ describe("SetupWizard", () => {
     fireEvent.click(screen.getByTestId("setup-accept-required"));
     expect(screen.getByLabelText("Accept media tools licences")).toBeChecked();
     expect(screen.getByLabelText("Accept GPL tool licences")).toBeChecked();
-    expect(screen.getByLabelText("CPU environment")).toBeChecked();
+    const cpuRadio = screen.getByLabelText("CPU environment");
+    expect(cpuRadio).toBeChecked();
+    expect(cpuRadio.closest(".setup-environment-card")).toHaveClass(
+      "setup-environment-card--selected",
+    );
     expect(
       screen.getByLabelText("Accept CPU environment licence"),
     ).toBeChecked();
@@ -595,7 +599,11 @@ describe("SetupWizard", () => {
     renderWizard(client);
 
     fireEvent.click(screen.getByLabelText("CPU environment"));
-    expect(screen.getByLabelText("CPU environment")).toBeChecked();
+    const cpuRadio = screen.getByLabelText("CPU environment");
+    expect(cpuRadio).toBeChecked();
+    expect(cpuRadio.closest(".setup-environment-card")).toHaveClass(
+      "setup-environment-card--selected",
+    );
     expect(screen.getByTestId("setup-env-install")).toBeDisabled();
     fireEvent.click(screen.getByLabelText("Accept CPU environment licence"));
     expect(screen.getByTestId("setup-env-install")).toBeEnabled();
@@ -695,7 +703,11 @@ describe("SetupWizard", () => {
     expect(screen.getByTestId("setup-environments")).not.toHaveTextContent(
       "NVIDIA",
     );
-    expect(screen.getByLabelText("CPU environment")).toBeChecked();
+    const cpuRadio = screen.getByLabelText("CPU environment");
+    expect(cpuRadio).toBeChecked();
+    expect(cpuRadio.closest(".setup-environment-card")).toHaveClass(
+      "setup-environment-card--selected",
+    );
     expect(screen.getByTestId("setup-tools")).toHaveTextContent(
       "Bundled analysis tools",
     );

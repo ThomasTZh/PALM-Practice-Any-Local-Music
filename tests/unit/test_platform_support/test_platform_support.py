@@ -386,6 +386,12 @@ def test_macos_quarantine_hint_triggers_on_gatekeeper_signals_and_media_errors(
     )
     assert ps.macos_quarantine_hint(returncode=1, detail="normal error") == ""
 
+    # Derives the real .app path (shell-quoted for spaces) instead of hard-coding /Applications.
+    custom_bin = "/Users/alice/My Apps/PALM.app/Contents/Resources/app/tools/ffmpeg/ffmpeg"
+    hint = ps.macos_quarantine_hint(custom_bin, returncode=-9)
+    assert "xattr -dr com.apple.quarantine '/Users/alice/My Apps/PALM.app'" in hint
+    assert ps.macos_app_bundle_path(custom_bin) == Path("/Users/alice/My Apps/PALM.app")
+
     sample = tmp_path / "song.wav"
     sample.write_bytes(b"RIFF")
 
