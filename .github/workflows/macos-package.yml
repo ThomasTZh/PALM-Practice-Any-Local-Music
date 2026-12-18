@@ -1,6 +1,22 @@
 name: macos-package
 
 on:
+  pull_request:
+    paths:
+      - "packaging/macos/**"
+      - "packaging/launcher/**"
+      - "scripts/package_macos.py"
+      - "src/basseparate/launcher.py"
+      - "src/basseparate/control.py"
+      - "src/basseparate/setup/**"
+      - "src/basseparate/platform_support.py"
+      - "src/basseparate/stems.py"
+      - "src/basseparate/media.py"
+      - "src/basseparate/app.py"
+      - "src/basseparate/sonic_annotator.py"
+      - "web/src/player/**"
+      - ".github/workflows/macos-package.yml"
+      - ".github/workflows/plugins-macos.yml"
   workflow_dispatch:
     inputs:
       runner:
@@ -14,6 +30,10 @@ on:
   push:
     tags:
       - "v*"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   plugins:
@@ -61,6 +81,7 @@ jobs:
             tests/integration/test_package_macos \
             tests/unit/test_control \
             tests/unit/test_launcher \
+            tests/unit/test_platform_support \
             tests/unit/test_analysis_models/test_msst_worker_portability.py
       - name: Verify arm64 Mach-O slices, icon, plist, symlinks, and codesign
         shell: bash
@@ -486,6 +507,29 @@ jobs:
           wait "$win_pid" || true
           echo "Real --window ControlWindow + LauncherController + SIGTERM smoke ok"
 
+          # True Finder double-click smoke (P3-2): invoke LaunchServices with zero --args
+          # so palm_launcher.c takes its default --window branch with default data_root.
+          rm -rf "$default_data"
+          terminals_before_finder=$(pgrep -x Terminal | wc -l | tr -d ' ' || true)
+          env -u PALM_DATA_DIR PALM_OPEN_BROWSER=0 PALM_NO_GUI_ALERT=1 open -n "$app"
+          for _ in $(seq 1 120); do [ -f "$default_data/run/server.json" ] && break; sleep 0.5; done
+          if [ ! -f "$default_data/run/server.json" ]; then
+            echo "=== Finder no-args launch failed; default_data/logs/launcher.log ==="
+            cat "$default_data/logs/launcher.log" 2>/dev/null || true
+            echo "=== default_data/logs/server.log ==="
+            cat "$default_data/logs/server.log" 2>/dev/null || true
+            exit 1
+          fi
+          finder_url=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["url"])' "$default_data/run/server.json")
+          curl -fsS "${finder_url%/}/api/health" | grep -q '"status":"ok"'
+          curl -fsSI "${finder_url%/}/" | tr -d '\r' | grep -iq '^cache-control:.*no-cache'
+          "$app/Contents/MacOS/palm" --stop --data-dir "$default_data"
+          for _ in $(seq 1 40); do [ ! -f "$default_data/run/server.json" ] && break; sleep 0.25; done
+          test ! -f "$default_data/run/server.json"
+          terminals_after_finder=$(pgrep -x Terminal | wc -l | tr -d ' ' || true)
+          test "$terminals_after_finder" -le "$terminals_before_finder"
+          echo "Finder no-args LaunchServices default --window + index.html no-cache smoke ok"
+
           # Launch directly from read-only mounted DMG (models App Translocation read-only contract).
           for attempt in 1 2 3 4 5 6; do
             if hdiutil attach -nobrowse -readonly -noverify -noautoopen -mountpoint "$dmg_mnt" "$dmg" >/dev/null; then
@@ -514,6 +558,7 @@ jobs:
           if-no-files-found: error
 
   macos-pipeline:
+    if: github.event_name != 'pull_request'
     needs: macos
     runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 45

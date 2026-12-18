@@ -751,3 +751,107 @@ def test_post_setup_low_disk_keeps_ready_true_while_reporting_disk_warning(
     assert status["readiness"]["model_ready"] is True
     assert status["ready"] is True
     assert status["readiness"]["ready"] is True
+
+
+def test_download_verified_discards_corrupt_or_oversize_part_before_fetch(
+    tmp_path: Path,
+) -> None:
+    """Regression for P3-4: stale full-size or oversize .part recovers in one call."""
+    destination = tmp_path / "model.ckpt"
+    part = destination.with_name("model.ckpt.part")
+
+    # Case 1: full-size .part with wrong hash.
+    part.write_bytes(b"X" * len(PAYLOAD))
+    seen_exists: list[bool] = []
+
+    def fetch_once(_url: str, target: Path) -> None:
+        seen_exists.append(target.exists())
+        target.write_bytes(PAYLOAD)
+
+    result = download_verified(
+        "https://example.invalid/model.ckpt",
+        destination,
+        size_bytes=len(PAYLOAD),
+        sha256=PAYLOAD_SHA,
+        fetch=fetch_once,
+    )
+    assert result == destination
+    assert seen_exists == [False]
+    assert destination.read_bytes() == PAYLOAD
+
+    # Case 2: oversize .part is also removed before fetch.
+    destination.unlink()
+    part.write_bytes(PAYLOAD + b"extra")
+    seen_exists.clear()
+    download_verified(
+        "https://example.invalid/model.ckpt",
+        destination,
+        size_bytes=len(PAYLOAD),
+        sha256=PAYLOAD_SHA,
+        fetch=fetch_once,
+    )
+    assert seen_exists == [False]
+    assert destination.read_bytes() == PAYLOAD
+
+
+def test_download_file_restarts_cleanly_on_http_416(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for P3-4: download_file retries from offset 0 when Range returns 416."""
+    import io
+    import urllib.error
+    import urllib.request
+
+    from basseparate.setup import download as download_mod
+
+    part = tmp_path / "model.ckpt.part"
+    part.write_bytes(b"stale-partial-bytes")
+    seen_ranges: list[str | None] = []
+
+    class FakeResponse(io.BytesIO):
+        status = 200
+        headers = {"Content-Length": str(len(PAYLOAD))}
+
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            self.close()
+
+    def fake_urlopen(request: urllib.request.Request, **_kwargs: object) -> FakeResponse:
+        rng = request.get_header("Range")
+        seen_ranges.append(rng)
+        if rng is not None:
+            raise urllib.error.HTTPError(
+                request.full_url,
+                416,
+                "Range Not Satisfiable",
+                hdrs={},
+                fp=None,  # type: ignore[arg-type]
+            )
+        return FakeResponse(PAYLOAD)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    download_mod.download_file("https://example.invalid/model.ckpt", part)
+    assert seen_ranges == [f"bytes={len(b'stale-partial-bytes')}-", None]
+    assert part.read_bytes() == PAYLOAD
+
+
+def test_packaged_macos_install_tools_refuses_unverified_dmg_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Packaged macOS builds must use bundled Sonic/Vamp and never mount unverified DMGs."""
+    from basseparate.setup import tools as tools_mod
+    from basseparate.setup.errors import SetupInstallError
+
+    runtime = make_runtime(tmp_path)
+    monkeypatch.setattr(tools_mod, "platform_name", lambda: "macos")
+    monkeypatch.setattr(
+        tools_mod,
+        "install_platform_tools",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("packaged macOS must not invoke DMG download fallback")
+        ),
+    )
+    with pytest.raises(SetupInstallError, match="bundled arm64 Sonic Annotator"):
+        install_tools(runtime)

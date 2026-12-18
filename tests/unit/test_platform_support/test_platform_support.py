@@ -313,3 +313,85 @@ def test_fsync_directory_is_posix_only(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(platform_support, "POSIX", False)
     platform_support.fsync_directory(tmp_path)
     assert events == []
+
+
+def test_macos_sleep_guard_runs_caffeinate_on_macos_and_cleans_up(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Regression for P2-3: long jobs hold caffeinate -i -w <pid> on macOS and release it."""
+    fake_bin = tmp_path / "caffeinate"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    spawned: list[list[str]] = []
+    terminated: list[object] = []
+
+    class FakeProc:
+        def __init__(self, cmd: list[str]) -> None:
+            self.cmd = cmd
+            self.pid = 9999
+            self.alive = True
+
+        def poll(self) -> int | None:
+            return None if self.alive else 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    real_path = ps.Path
+
+    def patched_path(value: str | Path) -> Path:
+        if str(value) == "/usr/bin/caffeinate":
+            return fake_bin
+        return real_path(value)
+
+    def fake_popen(cmd: list[str], **_kwargs: object) -> FakeProc:
+        spawned.append(cmd)
+        return FakeProc(cmd)
+
+    def fake_terminate(proc: FakeProc, **_kwargs: object) -> None:
+        proc.alive = False
+        terminated.append(proc.cmd)
+
+    monkeypatch.setattr(ps, "MACOS", True)
+    monkeypatch.setattr(ps, "Path", patched_path)
+    monkeypatch.setattr(ps.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(ps, "terminate_subprocess_tree", fake_terminate)
+
+    with ps.macos_sleep_guard(pid=4242):
+        assert spawned == [[str(fake_bin), "-i", "-w", "4242"]]
+        assert terminated == []
+    assert terminated == [[str(fake_bin), "-i", "-w", "4242"]]
+
+    # Outside macOS, the guard is a silent no-op.
+    spawned.clear()
+    monkeypatch.setattr(ps, "MACOS", False)
+    with ps.macos_sleep_guard(pid=4242):
+        pass
+    assert spawned == []
+
+
+def test_macos_quarantine_hint_triggers_on_gatekeeper_signals_and_media_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Regression for P0-1: macOS SIGKILL/PermissionError surfaces actionable xattr hint."""
+    from basseparate import media
+
+    monkeypatch.setattr(ps, "MACOS", False)
+    assert ps.macos_quarantine_hint("/Applications/PALM.app", returncode=-9) == ""
+
+    monkeypatch.setattr(ps, "MACOS", True)
+    assert "xattr -dr com.apple.quarantine" in ps.macos_quarantine_hint(returncode=-9)
+    assert "xattr -dr com.apple.quarantine" in ps.macos_quarantine_hint(permission_error=True)
+    assert "xattr -dr com.apple.quarantine" in ps.macos_quarantine_hint(
+        detail="code signature invalid"
+    )
+    assert ps.macos_quarantine_hint(returncode=1, detail="normal error") == ""
+
+    sample = tmp_path / "song.wav"
+    sample.write_bytes(b"RIFF")
+
+    def fake_run(*_args: object, **_kwargs: object) -> object:
+        return media.subprocess.CompletedProcess(["ffprobe"], -9, "", "")
+
+    monkeypatch.setattr(media.subprocess, "run", fake_run)
+    with pytest.raises(media.MediaError, match="xattr -dr com.apple.quarantine"):
+        media.probe_media(sample, ffprobe="/Applications/PALM.app/ffprobe")

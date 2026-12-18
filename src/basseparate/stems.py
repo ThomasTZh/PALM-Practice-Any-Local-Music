@@ -179,7 +179,7 @@ class StemSet:
                 "cache_key": self.key,
             }
             if project_id is not None:
-                entry["url"] = stem_url(project_id, stem.label)
+                entry["url"] = stem_url(project_id, stem.label, key=self.key)
             stems.append(entry)
         return {
             "key": self.key,
@@ -1031,8 +1031,9 @@ def separate_project(
     )
 
 
-def stem_url(project_id: str, label: str) -> str:
-    return f"/api/projects/{project_id}/stems/{label}/pcm"
+def stem_url(project_id: str, label: str, *, key: str | None = None) -> str:
+    base = f"/api/projects/{project_id}/stems/{label}/pcm"
+    return f"{base}?v={key}" if key else base
 
 
 def publish_project_stems(store: ProjectStore, project_id: str, stem_set: StemSet) -> Project:
@@ -1050,6 +1051,19 @@ def publish_project_stems(store: ProjectStore, project_id: str, stem_set: StemSe
     raise StemError(f"could not save stem metadata into project {project_id}")
 
 
+_SEPARATION_SERIAL_LOCK = threading.Lock()
+
+
+def _acquire_separation_slot(context: JobContext) -> None:
+    """Serialize heavy PyTorch separation jobs so 8 GB Macs avoid concurrent OOM."""
+    notified = False
+    while not _SEPARATION_SERIAL_LOCK.acquire(timeout=0.1):
+        context.check_cancelled()
+        if not notified:
+            context.progress(0.0, "waiting for another separation job to finish")
+            notified = True
+
+
 def _runner(
     store: ProjectStore, paths: DataPaths
 ) -> Callable[[JobContext, Mapping[str, Any]], object]:
@@ -1058,7 +1072,9 @@ def _runner(
         entry = resolve_model(request.model_id)
         require_model_installed(entry)
         project = store.get(request.project_id)
+        _acquire_separation_slot(context)
         try:
+            context.check_cancelled()
             stem_set = separate_project(
                 project,
                 paths=paths,
@@ -1070,6 +1086,8 @@ def _runner(
             )
         except StemsCancelled as error:
             raise JobCancelled(str(error)) from error
+        finally:
+            _SEPARATION_SERIAL_LOCK.release()
         context.check_cancelled()
         publish_project_stems(store, request.project_id, stem_set)
         return stem_set.payload(request.project_id)
@@ -1232,6 +1250,7 @@ def project_stem_peaks(
     paths: PathsDep,
     store: StoreDep,
     buckets: int = Query(default=1024),
+    v: str | None = Query(default=None),
 ) -> Response:
     if buckets not in PEAK_BUCKET_SIZES:
         choices = ", ".join(str(size) for size in PEAK_BUCKET_SIZES)
@@ -1250,6 +1269,7 @@ def project_stem_peaks(
         raise HTTPException(status_code=404, detail=f"unknown stem {label!r}")
     stem = stem_set.file(label)
     payload = ensure_stem_peaks(stem_set, stem, buckets)
+    cache_control = "private, max-age=3600, immutable" if v == key else "no-store"
     return Response(
         content=payload,
         media_type=BINARY_MEDIA_TYPE,
@@ -1258,7 +1278,8 @@ def project_stem_peaks(
             "x-channels": str(stem.channels),
             "x-sample-rate": str(stem_set.sample_rate),
             "x-stem-label": label,
-            "cache-control": "private, max-age=3600",
+            "etag": f'"{key}"',
+            "cache-control": cache_control,
         },
     )
 
@@ -1272,6 +1293,7 @@ def project_stem_pcm(
     store: StoreDep,
     start: int = Query(default=0),
     end: int | None = Query(default=None),
+    v: str | None = Query(default=None),
 ) -> Response:
     project = store.get(project_id)
     key = project.document.get("stemCacheKey")
@@ -1295,6 +1317,7 @@ def project_stem_pcm(
         )
     except RangeError as error:
         return _stem_range_error(error, total_bytes)
+    cache_control = "private, max-age=3600, immutable" if v == key else "no-store"
     return Response(
         content=sliced.payload,
         status_code=sliced.status_code,
@@ -1306,7 +1329,11 @@ def project_stem_pcm(
             sample_rate=stem_set.sample_rate,
             channels=stem.channels,
             content_range=sliced.content_range,
-            extra={"x-stem-label": label},
+            extra={
+                "x-stem-label": label,
+                "etag": f'"{key}"',
+                "cache-control": cache_control,
+            },
         ),
     )
 

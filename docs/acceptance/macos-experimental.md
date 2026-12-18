@@ -26,7 +26,8 @@ published with the artifact. The app is unsigned and not notarized.
 
 The Mac needs:
 
-- Apple Silicon (arm64), macOS 12 (Monterey) or newer;
+- Apple Silicon (arm64), macOS 12 (Monterey) or newer (CI builds and tests run
+  on macOS 15 Apple Silicon; binaries target `LSMinimumSystemVersion = 12.0`);
 - a normal user account that can write `~/Applications` and `~/Library`;
 - bundled FFmpeg/Sonic/Vamp (no tool download); network only for the CPU runtime/model.
 - Safari and Google Chrome installed.
@@ -45,7 +46,9 @@ screenshots as `evidence/01-host/`.
 - Note the display and audio output device used for the listening checks.
 
 Record the artifact name, size and SHA-256 exactly as supplied. No shell
-command is required for this kit.
+command is required for this host-record step; on macOS 15+ Sequoia, Step 1 may
+require a one-time `xattr` quarantine removal command for this unsigned
+Experimental build before all subsequent launches run without Terminal.
 
 ## 1. Unsigned launch and control window
 

@@ -249,6 +249,29 @@ describe("fetchPeaks", () => {
     expect(calls[0].url).toBe("/api/assets/a1/peaks?buckets=4096");
   });
 
+  it("appends stem cache version query parameter when cacheKey is provided", async () => {
+    const { fetchImpl, calls } = fakeServer({
+      "/api/projects/p1/stems/bass/peaks?buckets=1024&v=key-abc": {
+        bytes: new ArrayBuffer(20),
+      },
+      "/api/projects/p1/stems/bass/peaks?buckets=1024": {
+        bytes: new ArrayBuffer(20),
+      },
+    });
+
+    const api = createStudioApi({ fetchImpl });
+    await api.fetchStemPeaks("p1", "bass", {
+      buckets: 1024,
+      cacheKey: "key-abc",
+    });
+    await api.fetchStemPeaks("p1", "bass", { buckets: 1024 });
+
+    expect(calls[0].url).toBe(
+      "/api/projects/p1/stems/bass/peaks?buckets=1024&v=key-abc",
+    );
+    expect(calls[1].url).toBe("/api/projects/p1/stems/bass/peaks?buckets=1024");
+  });
+
   it("falls back to the default when asked for an unsupported size", async () => {
     const { fetchImpl, calls } = fakeServer({
       "/api/assets/a1/peaks?buckets=1024": { bytes: new ArrayBuffer(20) },

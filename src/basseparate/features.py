@@ -831,15 +831,18 @@ def analyze_signal(
             cached = read_cache(cache_dir, key)
             if cached is not None:
                 return cached
-        backend_result = selected.analyze(
-            signal,
-            sample_rate=sample_rate,
-            bpb=bpb,
-            lead_in_seconds=lead_in,
-            specs=specs,
-            is_cancelled=is_cancelled,
-            on_progress=on_progress,
-        )
+        from basseparate.platform_support import macos_sleep_guard
+
+        with macos_sleep_guard():
+            backend_result = selected.analyze(
+                signal,
+                sample_rate=sample_rate,
+                bpb=bpb,
+                lead_in_seconds=lead_in,
+                specs=specs,
+                is_cancelled=is_cancelled,
+                on_progress=on_progress,
+            )
     finally:
         if owned_backend:
             close = getattr(selected, "close", None)

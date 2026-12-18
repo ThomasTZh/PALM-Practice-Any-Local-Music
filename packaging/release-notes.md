@@ -73,7 +73,9 @@ PyTorch inference environments, recordings, tests, caches or `.git`.
 ## macOS Apple Silicon experimental pre-release (separate channel)
 
 - Asset: `PALM-0.1.0-dev-macos-arm64.zip` or `.dmg`, plus `SHA256SUMS`.
-- Apple Silicon arm64 only. Unsigned (ad-hoc signed) and not notarized. Open
+- Apple Silicon arm64 only. Binaries target macOS 12+ (`LSMinimumSystemVersion`
+  `12.0`); automated macOS CI executes on macOS 15 Apple Silicon. Unsigned
+  (ad-hoc signed) and not notarized. Open
   the DMG and drag **PALM.app** onto **Applications**. Because browser
   downloads attach `com.apple.quarantine` recursively and **Open Anyway** on
   macOS 15+ approves only the outer app bundle, run

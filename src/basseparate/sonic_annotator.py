@@ -378,11 +378,26 @@ class SonicAnnotatorBackend:
                 check=False,
                 **hidden_process_kwargs(),
             )
+        except OSError as error:
+            hint = platform_support.macos_quarantine_hint(
+                self.binary,
+                permission_error=isinstance(error, PermissionError),
+                detail=str(error),
+            )
+            raise SonicCommandError(
+                f"sonic-annotator --list could not be started: {error}{hint}"
+            ) from error
         except subprocess.TimeoutExpired as error:
             raise SonicTimeout("sonic-annotator --list timed out") from error
         if result.returncode != 0:
+            detail = _tail(result.stderr)
+            hint = platform_support.macos_quarantine_hint(
+                self.binary,
+                returncode=result.returncode,
+                detail=detail,
+            )
             raise SonicCommandError(
-                f"sonic-annotator --list failed: {_tail(result.stderr) or 'unknown error'}"
+                f"sonic-annotator --list failed: {detail or 'unknown error'}{hint}"
             )
         available: list[SonicPlugin] = []
         for line in result.stdout.splitlines():
@@ -438,12 +453,25 @@ class SonicAnnotatorBackend:
                 check=False,
                 **hidden_process_kwargs(),
             )
-        except (OSError, subprocess.TimeoutExpired) as error:
+        except OSError as error:
+            hint = platform_support.macos_quarantine_hint(
+                self.binary,
+                permission_error=isinstance(error, PermissionError),
+                detail=str(error),
+            )
+            raise SonicCommandError(f"cannot query plugin skeleton: {error}{hint}") from error
+        except subprocess.TimeoutExpired as error:
             raise SonicCommandError(f"cannot query plugin skeleton: {error}") from error
         if result.returncode != 0 or not result.stdout.strip():
+            detail = _tail(result.stderr)
+            hint = platform_support.macos_quarantine_hint(
+                self.binary,
+                returncode=result.returncode,
+                detail=detail,
+            )
             raise SonicCommandError(
                 f"sonic-annotator -s failed for {plugin.transform}: "
-                f"{_tail(result.stderr) or f'exit {result.returncode}'}"
+                f"{detail or f'exit {result.returncode}'}{hint}"
             )
         self._skeletons[plugin.transform] = result.stdout
         return result.stdout
@@ -503,15 +531,25 @@ class SonicAnnotatorBackend:
         if on_progress is not None:
             on_progress(fraction, stage)
         with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-            process = subprocess.Popen(
-                command,
-                stdout=stdout,
-                stderr=stderr,
-                env=self._env(),
-                shell=False,
-                start_new_session=platform_support.POSIX and not platform_support.WINDOWS,
-                **hidden_process_kwargs(),
-            )
+            try:
+                process = subprocess.Popen(
+                    command,
+                    stdout=stdout,
+                    stderr=stderr,
+                    env=self._env(),
+                    shell=False,
+                    start_new_session=platform_support.POSIX and not platform_support.WINDOWS,
+                    **hidden_process_kwargs(),
+                )
+            except OSError as error:
+                hint = platform_support.macos_quarantine_hint(
+                    self.binary,
+                    permission_error=isinstance(error, PermissionError),
+                    detail=str(error),
+                )
+                raise SonicCommandError(
+                    f"sonic-annotator could not be started for {plugin.transform}: {error}{hint}"
+                ) from error
             deadline = time.monotonic() + self.timeout_seconds
             while process.poll() is None:
                 if is_cancelled is not None and is_cancelled():
@@ -527,9 +565,14 @@ class SonicAnnotatorBackend:
             stderr.seek(0)
             detail = _tail(stderr.read().decode("utf-8", "replace"))
         if process.returncode != 0:
+            hint = platform_support.macos_quarantine_hint(
+                self.binary,
+                returncode=process.returncode,
+                detail=detail,
+            )
             raise SonicCommandError(
                 f"sonic-annotator failed for {plugin.transform}: "
-                f"{detail or f'exit {process.returncode}'}"
+                f"{detail or f'exit {process.returncode}'}{hint}"
             )
 
     def analyze(

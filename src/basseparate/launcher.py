@@ -32,7 +32,7 @@ from pathlib import Path
 from types import FrameType
 from typing import IO, Any
 from urllib.parse import urlsplit
-from urllib.request import urlopen
+from urllib.request import ProxyHandler, build_opener
 
 from basseparate.config import DataPaths, RuntimePathError, RuntimePaths, runtime_paths
 from basseparate.doctor import DoctorLayout, diagnose
@@ -43,6 +43,8 @@ from basseparate.platform_support import (
     process_is_alive,
     signal_process,
 )
+
+_LOOPBACK_OPENER = build_opener(ProxyHandler({}))
 
 LOOPBACK_HOST = "127.0.0.1"
 DEFAULT_PORT = 0
@@ -749,6 +751,7 @@ class Launcher:
         self._stream = stream
         self._lock = InstanceLock(paths)
         self._server: subprocess.Popen[str] | None = None
+        self._adopted_server_pid: int | None = None
         self._server_log: IO[str] | None = None
         self._pump_thread: threading.Thread | None = None
         self._owns_instance = False
@@ -914,6 +917,12 @@ class Launcher:
     def _wait_for_exit(self) -> int:
         process = self._server
         if process is None:
+            adopted = self._adopted_server_pid
+            if adopted is None:
+                return 0
+            while process_is_alive(adopted):
+                if self._stop.wait(0.1):
+                    break
             return 0
         while process.poll() is None:
             if self._stop.wait(0.1):
@@ -928,10 +937,28 @@ class Launcher:
             return 0
         return process.returncode if process.returncode is not None else 0
 
+    def is_alive(self) -> bool:
+        """Return whether the managed or adopted server process is still alive."""
+        if self._stop.is_set():
+            return False
+        with self._state_lock:
+            process = self._server
+            adopted = self._adopted_server_pid
+            url = self._url
+        if process is not None:
+            return process.poll() is None
+        if adopted is not None:
+            return process_is_alive(adopted)
+        if url is not None:
+            return health_url(url, timeout=0.5)
+        return False
+
     def _cleanup(self) -> None:
         with self._state_lock:
             process = self._server
+            adopted = self._adopted_server_pid
             self._server = None
+            self._adopted_server_pid = None
             owned = self._owns_instance
         if process is not None and process.poll() is None:
             forward_signal(process, signal.SIGTERM)
@@ -940,8 +967,10 @@ class Launcher:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+        elif adopted is not None and process_is_alive(adopted):
+            _terminate(adopted, "server", timeout=SHUTDOWN_GRACE_SECONDS, sleep=self._sleep)
         with self._state_lock:
-            if owned or process is not None:
+            if owned or process is not None or adopted is not None:
                 self.paths.state_file.unlink(missing_ok=True)
             if self._server_log is not None:
                 with contextlib.suppress(OSError, ValueError):
@@ -992,6 +1021,35 @@ class Launcher:
             self._owns_instance = True
         try:
             self._install_signal_handlers()
+            existing = read_run_state(self.paths.state_file)
+            if existing is not None:
+                existing_health = inspect_run_state(existing)
+                if existing_health.server_valid and health_url(existing.url, timeout=0.5):
+                    # Adopt a healthy server orphaned by a prior Force Quit / crash
+                    # instead of spawning a duplicate server and losing control of it.
+                    with self._state_lock:
+                        self._adopted_server_pid = existing.pid
+                        self._url = existing.url
+                    adopted_state = RunState(
+                        url=existing.url,
+                        port=existing.port,
+                        pid=existing.pid,
+                        launcher_pid=os.getpid(),
+                        started_at=existing.started_at,
+                        mode=self.paths.runtime.mode,
+                        app_root=str(self.paths.runtime.app_root),
+                        data_root=str(self.paths.runtime.data_root),
+                    )
+                    write_run_state(self.paths.state_file, adopted_state)
+                    with self.paths.launcher_log.open("a", encoding="utf-8") as log:
+                        log.write(
+                            f"{utc_now()} adopted live server pid={existing.pid} "
+                            f"url={existing.url}\n"
+                        )
+                        log.flush()
+                    print(f"palm: adopted running server at {existing.url}")
+                    return existing.url
+                self.paths.state_file.unlink(missing_ok=True)
             with self.paths.launcher_log.open("a", encoding="utf-8") as log:
                 log.write(
                     f"{utc_now()} starting mode={self.paths.runtime.mode} "
@@ -1112,7 +1170,8 @@ class LauncherController:
                 self._launcher.stop()
             raise LauncherError("launcher stopped during startup")
         if not self._wait_health():
-            self._launcher.stop()
+            if self._launcher.owns_instance:
+                self._launcher.stop()
             if self._stop_requested.is_set():
                 raise LauncherError("launcher stopped during startup")
             raise LauncherError(
@@ -1168,6 +1227,14 @@ class LauncherController:
     def open_logs(self) -> Path:
         return self.paths.logs_root
 
+    def is_alive(self) -> bool:
+        if not self._started:
+            return False
+        launcher_alive = getattr(self._launcher, "is_alive", None)
+        if callable(launcher_alive):
+            return bool(launcher_alive())
+        return self._url is not None and self._health_check(self._url)
+
     def stop(self) -> None:
         self._stop_requested.set()
         request_stop = getattr(self._launcher, "request_stop", None)
@@ -1179,10 +1246,15 @@ class LauncherController:
             self._started = False
 
 
+def loopback_urlopen(url: str, *, timeout: float = 1.0) -> Any:
+    """Open a local loopback URL directly without consulting OS/env HTTP proxies."""
+    return _LOOPBACK_OPENER.open(url, timeout=timeout)
+
+
 def health_url(url: str, *, timeout: float = 1.0) -> bool:
     """Return whether the local server reports a healthy API."""
     try:
-        with urlopen(url.rstrip("/") + "/api/health", timeout=timeout) as response:  # noqa: S310
+        with loopback_urlopen(url.rstrip("/") + "/api/health", timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except (OSError, ValueError, json.JSONDecodeError):
         return False
@@ -1298,11 +1370,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         or os.environ.get("WAYLAND_DISPLAY")
         or sys.platform in {"darwin", "win32"}
     )
+    env_browser = os.environ.get("PALM_OPEN_BROWSER", "").strip().lower()
+    open_browser = not args.no_browser and env_browser not in {"0", "false", "no", "off"}
     want_window = args.window or (not args.console and not sys.stdin.isatty() and graphical)
     if want_window:
         from basseparate.control import run_control
 
-        result = run_control(paths, port=args.port, open_browser=not args.no_browser)
+        result = run_control(paths, port=args.port, open_browser=open_browser)
         if result is not None:
             return result
         if args.window:
@@ -1343,7 +1417,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     launcher = Launcher(
         paths,
         port=args.port,
-        open_browser=not args.no_browser,
+        open_browser=open_browser,
         stream=sys.stdout if sys.stdout.isatty() else None,
     )
     return launcher.run()

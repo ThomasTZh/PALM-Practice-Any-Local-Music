@@ -384,6 +384,91 @@ def terminate_subprocess_tree(
         process.wait(timeout=2.0)
 
 
+@contextlib.contextmanager
+def macos_sleep_guard(pid: int | None = None) -> Iterator[None]:
+    """Prevent macOS idle system sleep for the lifetime of a long job.
+
+    Spawns ``/usr/bin/caffeinate -i -w <pid>`` so the power assertion is tied
+    to ``pid`` (defaulting to the current process) and exits automatically if
+    the process dies unexpectedly. No-op outside macOS.
+    """
+    if not MACOS:
+        yield
+        return
+    target_pid = os.getpid() if pid is None else pid
+    caffeinate = Path("/usr/bin/caffeinate")
+    if target_pid <= 0 or not caffeinate.is_file():
+        yield
+        return
+    guard: subprocess.Popen[bytes] | None = None
+    try:
+        guard = subprocess.Popen(
+            [str(caffeinate), "-i", "-w", str(target_pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **isolated_process_kwargs(),
+        )
+    except OSError:
+        guard = None
+    try:
+        yield
+    finally:
+        if guard is not None:
+            if guard.poll() is None:
+                terminate_subprocess_tree(guard, grace_seconds=1.0)
+            else:
+                with contextlib.suppress(OSError):
+                    guard.wait(timeout=0.5)
+
+
+MACOS_QUARANTINE_HINT = (
+    " On macOS unsigned builds, Gatekeeper may have blocked a bundled binary; "
+    "run: xattr -dr com.apple.quarantine /Applications/PALM.app"
+)
+
+
+def _has_macos_quarantine(binary: Path) -> bool:
+    xattr = Path("/usr/bin/xattr")
+    if not binary.exists() or not xattr.is_file():
+        return False
+    try:
+        result = subprocess.run(
+            [str(xattr), "-p", "com.apple.quarantine", str(binary)],
+            capture_output=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def macos_quarantine_hint(
+    binary: str | Path | None = None,
+    *,
+    returncode: int | None = None,
+    detail: str = "",
+    permission_error: bool = False,
+) -> str:
+    """Return an actionable xattr hint when macOS Gatekeeper likely killed a tool."""
+    if not MACOS:
+        return ""
+    lowered = detail.lower()
+    if (
+        permission_error
+        or returncode in (-9, 137)
+        or "code signature" in lowered
+        or "quarantine" in lowered
+        or "library validation" in lowered
+        or "not valid for use in process" in lowered
+    ):
+        return MACOS_QUARANTINE_HINT
+    if binary is not None and _has_macos_quarantine(Path(binary)):
+        return MACOS_QUARANTINE_HINT
+    return ""
+
+
 def native_data_root(app_name: str = "palm") -> Path | None:
     """Platform-native per-user data directory, or None for platformdirs."""
     if WINDOWS:
@@ -397,6 +482,7 @@ def native_data_root(app_name: str = "palm") -> Path | None:
 __all__ = [
     "FileLock",
     "MACOS",
+    "MACOS_QUARANTINE_HINT",
     "POSIX",
     "WINDOWS",
     "PlatformError",
@@ -407,6 +493,8 @@ __all__ = [
     "hidden_process_kwargs",
     "isolated_process_kwargs",
     "kill_process",
+    "macos_quarantine_hint",
+    "macos_sleep_guard",
     "managed_media_binary",
     "native_data_root",
     "plugin_glob",

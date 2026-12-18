@@ -771,12 +771,14 @@ describe("AudioContext autoplay resume and hardware sampleRate (C1, C2)", () => 
     context.state = "interrupted";
     for (const listener of listeners) listener();
     expect(transport.state).toBe("paused");
+    expect(transport.notice).toContain("Audio output changed");
     expect(node.messagesOf("pause")).toHaveLength(1);
 
-    // Explicit Play resumes cleanly.
+    // Explicit Play resumes cleanly and clears the notice.
     node.clear();
     transport.play();
     expect(transport.state).toBe("playing");
+    expect(transport.notice).toBeNull();
     expect(node.messagesOf("resume")).toHaveLength(1);
 
     // Also handle running -> suspended transition.
@@ -784,9 +786,108 @@ describe("AudioContext autoplay resume and hardware sampleRate (C1, C2)", () => 
     context.state = "suspended";
     for (const listener of listeners) listener();
     expect(transport.state).toBe("paused");
+    expect(transport.notice).toContain("Audio output changed");
     expect(node.messagesOf("pause")).toHaveLength(1);
 
     transport.dispose();
     expect(listeners.size).toBe(0);
+    expect(transport.notice).toBeNull();
+  });
+
+  it("cleans up node when disposed mid-load while workletFactory is pending (P1-2)", async () => {
+    let disconnected = 0;
+    let factoryEntered!: () => void;
+    const onFactoryEntered = new Promise<void>((resolve) => {
+      factoryEntered = resolve;
+    });
+    let resolveWorklet!: (node: FakeNode) => void;
+    const workletReady = new Promise<FakeNode>((resolve) => {
+      resolveWorklet = resolve;
+    });
+    const node = new FakeNode();
+    const realDisconnect = node.disconnect.bind(node);
+    node.disconnect = () => {
+      disconnected += 1;
+      realDisconnect();
+    };
+    const context: AudioContextLike = {
+      currentTime: 0,
+      sampleRate: RATE,
+      destination: null,
+    };
+    const transport = new PcmTransport({
+      contextFactory: () => context,
+      workletFactory: () => {
+        factoryEntered();
+        return workletReady;
+      },
+      fetchBytes: async (_url, start, end) => applyRange(BYTES, start, end),
+      workerFactory: null,
+      stretchBytes: new ArrayBuffer(8),
+      prebufferFrames: 1024,
+      lookaheadFrames: 2048,
+      chunkFrames: 1024,
+      preRollFrames: 0,
+      capacityFrames: 4096,
+    });
+    const loadPromise = transport.load({
+      url: "memory://source",
+      sampleRate: RATE,
+      channelCount: 2,
+      frameCount: FRAMES,
+    });
+    // Wait until workletFactory has been invoked, then dispose mid-load.
+    await onFactoryEntered;
+    transport.dispose();
+    resolveWorklet(node);
+    await loadPromise;
+
+    expect(transport.state).toBe("unloaded");
+    expect(disconnected).toBeGreaterThanOrEqual(1);
+    expect(node.messagesOf("stop").length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("bounds concurrent multi-stem range fetches to 4 in flight for Safari HTTP/1.1 (P2-1)", async () => {
+    let active = 0;
+    let peakActive = 0;
+    const context = { currentTime: 0, sampleRate: RATE, destination: null };
+    const node = new FakeNode();
+    const transport = new PcmTransport({
+      contextFactory: () => context,
+      workletFactory: () => node,
+      fetchBytes: async (_url, start, end) => {
+        active += 1;
+        peakActive = Math.max(peakActive, active);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        active -= 1;
+        return applyRange(BYTES, start, end);
+      },
+      workerFactory: null,
+      stretchBytes: new ArrayBuffer(8),
+      prebufferFrames: 1024,
+      lookaheadFrames: 1024,
+      chunkFrames: 1024,
+      preRollFrames: 0,
+      capacityFrames: 4096,
+    });
+    const labels = ["drums", "bass", "other", "vocals", "guitar", "piano"];
+    await transport.load({
+      url: "memory://mix",
+      sampleRate: RATE,
+      channelCount: 2,
+      frameCount: FRAMES,
+      sources: [
+        { id: "mix", url: "memory://mix", channelCount: 2 },
+        ...labels.map((id) => ({
+          id,
+          url: `memory://${id}`,
+          channelCount: 2,
+        })),
+      ],
+    });
+    expect(transport.sourceIds).toEqual(["mix", ...labels]);
+    expect(peakActive).toBeGreaterThan(0);
+    expect(peakActive).toBeLessThanOrEqual(4);
+    transport.dispose();
   });
 });

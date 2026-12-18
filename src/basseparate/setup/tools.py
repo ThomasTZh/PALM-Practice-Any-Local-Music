@@ -152,6 +152,16 @@ def install_tools(
             "Windows analysis requires the bundled 64-bit tool payload; this build "
             "does not offer a download or UAC plugin install."
         )
+    if platform_name() == "macos" and active.packaged:
+        bundled = tools_status(active)
+        if all(bool(item.get("installed")) for item in bundled.values()) and bundled:
+            if progress is not None:
+                progress(1.0, "bundled macOS analysis tools already installed")
+            return bundled
+        raise SetupInstallError(
+            "macOS analysis requires the bundled arm64 Sonic Annotator and Vamp "
+            "plugin payload; reinstall PALM.app."
+        )
     active.ensure_data_path(active.tools_root)
     if installer is not None:
         if cancel is not None and cancel():

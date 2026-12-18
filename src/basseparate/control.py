@@ -21,13 +21,13 @@ import traceback
 from collections.abc import Callable
 from types import FrameType
 from typing import Any
-from urllib.request import urlopen
 
 from basseparate.launcher import (
     DEFAULT_PORT,
     LauncherController,
     LauncherError,
     LauncherPaths,
+    loopback_urlopen,
     open_url_in_browser,
 )
 
@@ -200,6 +200,26 @@ class ControlWindow:
         self.status.set(f"Running at {url}")
         self.detail.set(f"Data: {self.controller.paths.runtime.data_root}")
         self.refresh_logs()
+        if self._mainloop_active:
+            self._schedule_liveness_poll()
+
+    def _schedule_liveness_poll(self) -> None:
+        if not self._started or self._quitting or not self._mainloop_active:
+            return
+        with contextlib.suppress(Exception):
+            self.root.after(2000, self._poll_liveness)
+
+    def _poll_liveness(self) -> None:
+        if not self._started or self._quitting:
+            return
+        is_alive = getattr(self.controller, "is_alive", None)
+        if callable(is_alive) and not is_alive():
+            self._started = False
+            self.status.set("Server stopped unexpectedly")
+            self.detail.set(f"See {self.controller.paths.server_log}")
+            self.refresh_logs()
+            return
+        self._schedule_liveness_poll()
 
     def start(self) -> None:
         if self._started or self._starting or self._quitting:
@@ -259,7 +279,7 @@ class ControlWindow:
         if not isinstance(url, str) or not url:
             return 0
         try:
-            with urlopen(url.rstrip("/") + "/api/jobs", timeout=0.35) as response:  # noqa: S310
+            with loopback_urlopen(url.rstrip("/") + "/api/jobs", timeout=0.35) as response:
                 payload = json.loads(response.read().decode("utf-8"))
         except (OSError, ValueError, json.JSONDecodeError):
             return 0
@@ -467,6 +487,8 @@ def run_control(
                 root.after(100, _poll_shutdown)
         try:
             window._mainloop_active = True
+            if window._started:
+                window._schedule_liveness_poll()
             root.mainloop()
         finally:
             window._mainloop_active = False

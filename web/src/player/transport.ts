@@ -275,6 +275,8 @@ async function defaultWorkletFactory(
 export class PcmTransport {
   private stateValue: TransportState = "unloaded";
   private errorValue: string | null = null;
+  private noticeValue: string | null = null;
+  private loadToken = 0;
   private readonly listeners = new Set<(snapshot: TransportSnapshot) => void>();
   private context: AudioContextLike | null = null;
   private ownsContext = false;
@@ -336,6 +338,10 @@ export class PcmTransport {
 
   get error(): string | null {
     return this.errorValue;
+  }
+
+  get notice(): string | null {
+    return this.noticeValue;
   }
 
   /** True after a natural end-of-source / finite-loop completion, not a seek. */
@@ -544,9 +550,11 @@ export class PcmTransport {
       this.fail(error);
       return;
     }
+    const token = ++this.loadToken;
     this.teardownGraph();
     this.asset = source;
     this.errorValue = null;
+    this.noticeValue = null;
     this.desiredPlaying = false;
     this.loopValue = null;
     this.pendingPosition = 0;
@@ -563,15 +571,41 @@ export class PcmTransport {
       ]),
     );
     this.setState("loading");
+    let localContext: AudioContextLike | null = null;
+    let localOwnsContext = false;
+    let localNode: WorkletNodeLike | null = null;
+    const createdSources: PcmSource[] = [];
+    const cleanupLocal = (): void => {
+      for (const pcm of createdSources) pcm.dispose();
+      createdSources.length = 0;
+      if (localNode) {
+        try {
+          localNode.port.postMessage({ type: "stop" });
+        } catch {
+          // Worklet port may already be closed.
+        }
+        localNode.onprocessorerror = null;
+        localNode.port.onmessage = null;
+        localNode.disconnect?.();
+        localNode = null;
+      }
+      if (localOwnsContext && localContext?.close) {
+        void localContext.close();
+      }
+      localContext = null;
+    };
     try {
       const context = this.options.contextFactory
         ? this.options.contextFactory()
         : defaultContextFactory();
       if (!context) throw new Error("AudioContext is not available");
-      this.context = context;
-      this.ownsContext = !this.options.contextFactory;
-      this.attachContextStateListener(context);
+      localContext = context;
+      localOwnsContext = !this.options.contextFactory;
       const stretchBytes = await this.resolveStretchBytes();
+      if (token !== this.loadToken) {
+        cleanupLocal();
+        return;
+      }
       const capacity =
         this.capacityFrames ||
         Math.ceil(source.sampleRate * DEFAULT_CAPACITY_SECONDS);
@@ -604,7 +638,47 @@ export class PcmTransport {
           : {}),
       };
       const factory = this.options.workletFactory ?? defaultWorkletFactory;
-      this.node = await factory(context, processorOptions);
+      localNode = await factory(context, processorOptions);
+      if (token !== this.loadToken) {
+        cleanupLocal();
+        return;
+      }
+      const sources = await Promise.all(
+        specs.map(async (spec, index) => {
+          const ring = rings[index];
+          const pcm = await createPcmSource({
+            url: spec.url,
+            channelCount: spec.channelCount,
+            ...(ring ? { sab: ring.sab } : {}),
+            ...(this.options.fetchBytes
+              ? { fetchBytes: this.options.fetchBytes }
+              : {}),
+            ...(this.options.workerFactory !== undefined
+              ? { workerFactory: this.options.workerFactory }
+              : {}),
+          });
+          createdSources.push(pcm);
+          return {
+            id: spec.id,
+            url: spec.url,
+            channelCount: spec.channelCount,
+            pcm,
+            ring: pcm.ring,
+          } satisfies LoadedSource;
+        }),
+      );
+      if (token !== this.loadToken) {
+        cleanupLocal();
+        return;
+      }
+      // Ownership transfers atomically once all async load steps have completed.
+      this.context = localContext;
+      this.ownsContext = localOwnsContext;
+      this.attachContextStateListener(localContext);
+      localContext = null;
+      this.node = localNode;
+      localNode = null;
+      createdSources.length = 0;
       this.node.port.onmessage = (event) => this.onMessage(event.data);
       this.node.onprocessorerror = (event) => {
         const message =
@@ -621,37 +695,17 @@ export class PcmTransport {
       // keeps a load silent even if the worklet default ever changes.
       this.workletPaused = true;
       this.node.port.postMessage({ type: "pause" });
-      const sources = await Promise.all(
-        specs.map(async (spec, index) => {
-          const ring = rings[index];
-          const pcm = await createPcmSource({
-            url: spec.url,
-            channelCount: spec.channelCount,
-            ...(ring ? { sab: ring.sab } : {}),
-            ...(this.options.fetchBytes
-              ? { fetchBytes: this.options.fetchBytes }
-              : {}),
-            ...(this.options.workerFactory !== undefined
-              ? { workerFactory: this.options.workerFactory }
-              : {}),
-          });
-          return {
-            id: spec.id,
-            url: spec.url,
-            channelCount: spec.channelCount,
-            pcm,
-            ring: pcm.ring,
-          } satisfies LoadedSource;
-        }),
-      );
       this.loadedSources = sources;
       this.loaded = true;
       this.generation += 1;
       this.postSeek(0);
       this.emitMixer();
       await this.fill(this.prebuffer());
+      if (token !== this.loadToken) return;
       if (this.stateValue !== "error") this.setState("paused");
     } catch (error) {
+      cleanupLocal();
+      if (token !== this.loadToken) return;
       this.fail(error);
     }
   }
@@ -707,6 +761,7 @@ export class PcmTransport {
       this.fail(new Error("no source loaded"));
       return;
     }
+    this.noticeValue = null;
     // Unlock suspended/interrupted browser AudioContexts synchronously inside
     // the user gesture before any async boundary or state early-return.
     this.resumeContext();
@@ -757,6 +812,7 @@ export class PcmTransport {
       if (interrupted && this.loaded && this.desiredPlaying) {
         this.desiredPlaying = false;
         this.workletPaused = true;
+        this.noticeValue = "Audio output changed; press Play to resume.";
         this.node?.port.postMessage({ type: "pause" });
         if (this.stateValue !== "error") this.setState("paused");
       }
@@ -782,6 +838,8 @@ export class PcmTransport {
     if (!this.desiredPlaying || this.stateValue === "error") return;
     this.desiredPlaying = false;
     this.workletPaused = true;
+    this.noticeValue =
+      "Playback paused by browser audio policy; press Play to resume.";
     this.node?.port.postMessage({ type: "pause" });
     this.setState("paused");
   }
@@ -831,6 +889,7 @@ export class PcmTransport {
   pause(): void {
     this.desiredPlaying = false;
     this.workletPaused = true;
+    this.noticeValue = null;
     this.node?.port.postMessage({ type: "pause" });
     if (this.loaded && this.stateValue !== "error") this.setState("paused");
   }
@@ -959,6 +1018,8 @@ export class PcmTransport {
   }
 
   dispose(): void {
+    this.loadToken += 1;
+    this.noticeValue = null;
     this.teardownGraph();
     if (this.ownsContext && this.context?.close) void this.context.close();
     this.context = null;
@@ -1181,13 +1242,26 @@ export class PcmTransport {
         sourceStart = cursor;
         take = Math.min(end - cursor, this.durationFrames - cursor);
       }
-      // Every stem reads the same source-frame range, in parallel, so the
-      // group cannot drift: the fetched length is the group's step.
-      const chunks = await Promise.all(
-        this.loadedSources.map((source) =>
-          source.pcm.fetchRange(sourceStart, sourceStart + take),
-        ),
-      );
+      // Fetch stems in bounded waves (at most 4 concurrent HTTP/1.1 requests)
+      // so 6-stem models + mix never exhaust Safari's 6-connection origin pool
+      // while keeping every loaded source frame-aligned.
+      const maxConcurrent = 4;
+      const chunks: Array<{ frames: number; channels?: Float32Array[] }> = [];
+      for (
+        let offset = 0;
+        offset < this.loadedSources.length;
+        offset += maxConcurrent
+      ) {
+        const batch = await Promise.all(
+          this.loadedSources
+            .slice(offset, offset + maxConcurrent)
+            .map((source) =>
+              source.pcm.fetchRange(sourceStart, sourceStart + take),
+            ),
+        );
+        chunks.push(...batch);
+      }
+      if (!this.loaded) return cursor - start;
       const frames = Math.min(...chunks.map((chunk) => chunk.frames));
       if (frames <= 0) return cursor - start;
       chunks.forEach((chunk, index) => this.deliver(chunk, index));

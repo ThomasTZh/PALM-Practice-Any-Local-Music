@@ -59,7 +59,10 @@ async function handle(job: FetchWorkerJob): Promise<void> {
     reply({ kind: "flushed", generation: job.generation });
     return;
   }
-  if (job.kind === "stop") return;
+  if (job.kind === "stop") {
+    fetcher?.abort();
+    return;
+  }
   if (job.kind !== "fetch") return;
   if (!fetcher) {
     reply({

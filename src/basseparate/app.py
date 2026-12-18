@@ -16,6 +16,8 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.responses import Response
+from starlette.types import Scope
 
 from basseparate import __version__, analysis_jobs, setup, stems
 from basseparate.api import export_routes, import_routes, job_routes, project_routes
@@ -43,16 +45,31 @@ UI_PLACEHOLDER = """<!doctype html>
 """
 
 
+class _UiStaticFiles(StaticFiles):
+    """Serve the Vite build while preventing browsers from caching stale index.html."""
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        media_type = getattr(response, "media_type", None) or ""
+        if (
+            path in {"", ".", "index.html"}
+            or path.endswith("/index.html")
+            or media_type.startswith("text/html")
+        ):
+            response.headers["cache-control"] = "no-cache"
+        return response
+
+
 def mount_ui(app: FastAPI, web_dir: Path) -> None:
     """Serve the Vite build when it exists; otherwise explain how to build it."""
     web_dir = Path(web_dir)
     if (web_dir / "index.html").is_file():
-        app.mount("/", StaticFiles(directory=web_dir, html=True), name="ui")
+        app.mount("/", _UiStaticFiles(directory=web_dir, html=True), name="ui")
         return
 
     @app.get("/", include_in_schema=False)
     def ui_placeholder() -> HTMLResponse:
-        return HTMLResponse(UI_PLACEHOLDER)
+        return HTMLResponse(UI_PLACEHOLDER, headers={"cache-control": "no-cache"})
 
 
 def create_app(

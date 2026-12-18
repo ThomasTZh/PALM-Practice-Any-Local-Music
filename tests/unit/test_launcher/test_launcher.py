@@ -770,3 +770,138 @@ def test_launcher_environment_strips_tcl_and_tk_library(runtime: RuntimePaths) -
     assert "TCL_LIBRARY" not in env
     assert "TK_LIBRARY" not in env
     assert "PYTHONEXECUTABLE" not in env
+
+
+def test_health_url_bypasses_system_http_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression for P3-3: loopback health checks must ignore HTTP_PROXY."""
+    import http.server
+    import threading
+
+    class HealthHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = b'{"status":"ok"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HealthHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # Point HTTP_PROXY at a dead loopback port; urllib default opener would fail.
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+        assert launcher.health_url(f"http://127.0.0.1:{port}/", timeout=2.0) is True
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_launcher_adopts_orphaned_live_server_and_stops_it_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for P2-5: restarting PALM adopts a live orphaned server."""
+    runtime = runtime_paths(mode="packaged", app_root=tmp_path / "app", data_root=tmp_path / "data")
+    paths = LauncherPaths.from_runtime(runtime)
+    paths.ensure()
+    orphan = RunState(
+        url="http://127.0.0.1:49123/",
+        port=49123,
+        pid=54321,
+        launcher_pid=99999,
+        started_at="2026-01-01T00:00:00Z",
+        mode="packaged",
+        app_root=str(runtime.app_root),
+        data_root=str(runtime.data_root),
+    )
+    write_run_state(paths.state_file, orphan)
+
+    alive_pids = {54321}
+    terminated: list[int] = []
+    spawned: list[object] = []
+
+    monkeypatch.setattr(launcher, "process_is_alive", lambda pid: pid in alive_pids)
+    monkeypatch.setattr(
+        launcher,
+        "process_command",
+        lambda pid: "python -m basseparate.cli serve" if pid == 54321 else None,
+    )
+    monkeypatch.setattr(launcher, "health_url", lambda url, timeout=1.0: url == orphan.url)
+    monkeypatch.setattr(
+        launcher,
+        "signal_process",
+        lambda pid, _sig: terminated.append(pid) or alive_pids.discard(pid) or True,
+    )
+    monkeypatch.setattr(
+        launcher.subprocess,
+        "Popen",
+        lambda *args, **kwargs: spawned.append((args, kwargs)),
+    )
+
+    instance = Launcher(paths, open_browser=False)
+    url = instance.start()
+    assert url == orphan.url
+    assert spawned == []
+    assert instance.is_alive() is True
+    rewritten = read_run_state(paths.state_file)
+    assert rewritten is not None
+    assert rewritten.pid == 54321
+    assert rewritten.launcher_pid == launcher.os.getpid()
+
+    instance.stop()
+    assert terminated == [54321]
+    assert instance.is_alive() is False
+    assert not paths.state_file.exists()
+
+
+def test_non_owning_controller_timeout_does_not_stop_existing_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for P2-5: duplicate launcher failing health probe must not kill primary."""
+    runtime = runtime_paths(mode="packaged", app_root=tmp_path / "app", data_root=tmp_path / "data")
+    paths = LauncherPaths.from_runtime(runtime)
+    paths.ensure()
+
+    stopped: list[bool] = []
+    controller = launcher.LauncherController(
+        paths,
+        open_browser=False,
+        health_check=lambda _url: False,
+        health_timeout=0.0,
+    )
+    monkeypatch.setattr(controller._launcher, "start", lambda: "http://127.0.0.1:41111/")
+    monkeypatch.setattr(controller._launcher, "stop", lambda: stopped.append(True))
+    controller._launcher._owns_instance = False
+
+    with pytest.raises(launcher.LauncherError, match="did not become healthy"):
+        controller.start()
+    assert stopped == []
+
+
+def test_env_palm_open_browser_zero_disables_browser_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for P3-2: PALM_OPEN_BROWSER=0 suppresses browser launch for Finder smokes."""
+    from basseparate import control
+
+    seen: list[bool] = []
+    monkeypatch.setenv("PALM_OPEN_BROWSER", "0")
+    monkeypatch.setattr(
+        control,
+        "run_control",
+        lambda _paths, *, open_browser=True, **_kw: seen.append(open_browser) or 0,
+    )
+    code = main(["--window", "--data-dir", str(tmp_path)])
+    assert code == 0
+    assert seen == [False]

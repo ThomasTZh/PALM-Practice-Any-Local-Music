@@ -458,7 +458,11 @@ export function App({
         ordered.map(async (stem): Promise<Lane> => {
           const label = stem.role || stem.id;
           try {
-            const peaks = await api.fetchStemPeaks(next.id, label);
+            const cacheKey = stem.cacheKey ?? next.stemCacheKey ?? null;
+            const peaks =
+              cacheKey !== null
+                ? await api.fetchStemPeaks(next.id, label, { cacheKey })
+                : await api.fetchStemPeaks(next.id, label);
             return { id: stem.id, name: stem.name, peaks };
           } catch {
             // Keep the lane visible with its label even if its peaks are not

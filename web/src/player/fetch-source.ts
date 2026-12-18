@@ -214,9 +214,13 @@ export class DirectPcmSource implements PcmSource {
     if (this.ring) acknowledgeSharedFlush(this.ring, generation, baseFrame);
   }
 
-  stop(): void {}
+  stop(): void {
+    this.fetcher.abort();
+  }
 
-  dispose(): void {}
+  dispose(): void {
+    this.fetcher.abort();
+  }
 }
 
 /**

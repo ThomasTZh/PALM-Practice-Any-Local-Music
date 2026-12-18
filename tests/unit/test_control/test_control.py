@@ -987,3 +987,114 @@ def test_macos_packaging_guards_for_launcher_plist_and_shell_wrapper() -> None:
     shell_launcher = (repo / "packaging" / "launcher" / "palm").read_text(encoding="utf-8")
     assert "Darwin" in shell_launcher
     assert "Library/Application Support/palm" in shell_launcher
+
+
+def test_control_window_liveness_poll_reports_unexpected_server_exit(tmp_path: Path) -> None:
+    """Regression for P2-5: control window detects when the backend server dies."""
+    from types import SimpleNamespace
+
+    class Var:
+        def __init__(self, _root: Any, value: str = "") -> None:
+            self.value = value
+
+        def set(self, value: str) -> None:
+            self.value = value
+
+    class Widget:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def grid(self, **_kwargs: Any) -> None:
+            pass
+
+        def configure(self, **_kwargs: Any) -> None:
+            pass
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def delete(self, *_args: Any) -> None:
+            pass
+
+        def insert(self, *_args: Any) -> None:
+            pass
+
+    class Root:
+        def __init__(self) -> None:
+            self.callbacks: list[tuple[int, Any]] = []
+
+        def title(self, _value: str) -> None:
+            pass
+
+        def minsize(self, *_args: Any) -> None:
+            pass
+
+        def protocol(self, *_args: Any) -> None:
+            pass
+
+        def createcommand(self, *_args: Any) -> None:
+            pass
+
+        def after(self, delay: int, callback: Any) -> None:
+            self.callbacks.append((delay, callback))
+
+        def columnconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def rowconfigure(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def destroy(self) -> None:
+            pass
+
+    class Ttk:
+        Frame = Widget
+        Label = Widget
+        Button = Widget
+
+    class Tk:
+        StringVar = Var
+        Toplevel = Widget
+        Text = Widget
+
+    class Controller:
+        paths = SimpleNamespace(
+            runtime=SimpleNamespace(data_root=tmp_path),
+            server_log=tmp_path / "logs" / "server.log",
+        )
+
+        def __init__(self) -> None:
+            self.alive = True
+            self.url = "http://127.0.0.1:4321/"
+
+        def is_alive(self) -> bool:
+            return self.alive
+
+        def stop(self) -> None:
+            pass
+
+        def log_tail(self, _lines: int = 40) -> str:
+            return ""
+
+    root = Root()
+    controller = Controller()
+    window = control.ControlWindow(root, controller, ttk=Ttk, tk=Tk)  # type: ignore[arg-type]
+    window._started = True
+    window._mainloop_active = True
+    window.status.set("Running at http://127.0.0.1:4321/")
+
+    # While alive, polling reschedules without changing status.
+    window._poll_liveness()
+    assert window.status.value == "Running at http://127.0.0.1:4321/"
+    assert any(delay == 2000 for delay, _ in root.callbacks)
+
+    # Once the server exits, status flips and detail points the user to server_log.
+    root.callbacks.clear()
+    controller.alive = False
+    window._poll_liveness()
+    assert window.status.value == "Server stopped unexpectedly"
+    assert "server.log" in window.detail.value
+    assert root.callbacks == []

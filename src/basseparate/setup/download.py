@@ -41,33 +41,41 @@ def download_file(
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     offset = destination.stat().st_size if destination.is_file() else 0
-    headers = {"User-Agent": "palm-setup/1"}
-    if offset:
-        headers["Range"] = f"bytes={offset}-"
-    request = urllib.request.Request(url, headers=headers)
-    mode = "ab" if offset else "wb"
-    try:
-        with urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
-            if offset and getattr(response, "status", 200) != 206:
-                # The server ignored Range; restart the part file.
-                mode = "wb"
+    for attempt in range(2):
+        headers = {"User-Agent": "palm-setup/1"}
+        if offset:
+            headers["Range"] = f"bytes={offset}-"
+        request = urllib.request.Request(url, headers=headers)
+        mode = "ab" if offset else "wb"
+        try:
+            with urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
+                if offset and getattr(response, "status", 200) != 206:
+                    # The server ignored Range; restart the part file.
+                    mode = "wb"
+                    offset = 0
+                total_header = response.headers.get("Content-Length")
+                total = offset + int(total_header) if total_header and total_header.isdigit() else 0
+                downloaded = offset
+                with destination.open(mode) as handle:
+                    while True:
+                        if cancel is not None and cancel():
+                            raise SetupCancelled("download cancelled")
+                        chunk = response.read(CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        handle.write(chunk)
+                        downloaded += len(chunk)
+                        if progress is not None:
+                            progress(downloaded, total)
+            return
+        except urllib.error.HTTPError as error:
+            if error.code == 416 and offset > 0 and attempt == 0:
+                destination.unlink(missing_ok=True)
                 offset = 0
-            total_header = response.headers.get("Content-Length")
-            total = offset + int(total_header) if total_header and total_header.isdigit() else 0
-            downloaded = offset
-            with destination.open(mode) as handle:
-                while True:
-                    if cancel is not None and cancel():
-                        raise SetupCancelled("download cancelled")
-                    chunk = response.read(CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    handle.write(chunk)
-                    downloaded += len(chunk)
-                    if progress is not None:
-                        progress(downloaded, total)
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
-        raise DownloadError(f"download failed for {url}: {error}") from error
+                continue
+            raise DownloadError(f"download failed for {url}: {error}") from error
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            raise DownloadError(f"download failed for {url}: {error}") from error
 
 
 def download_verified(
@@ -94,6 +102,10 @@ def download_verified(
                 progress(size_bytes, size_bytes)
             return destination
         if not (part.is_file() and part.stat().st_size == size_bytes and _sha256(part) == sha256):
+            if part.is_file() and part.stat().st_size >= size_bytes:
+                # A full-size or oversized .part that failed verification cannot be
+                # resumed via Range (which would trigger HTTP 416); discard it first.
+                part.unlink(missing_ok=True)
             if cancel is not None and cancel():
                 raise SetupCancelled("download cancelled")
             if fetch is None:
