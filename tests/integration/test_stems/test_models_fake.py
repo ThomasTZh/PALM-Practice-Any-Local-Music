@@ -327,7 +327,7 @@ def test_separate_endpoint_rejects_unknown_and_missing_models(tmp_path: Path, mo
             model_dir="models/bs-roformer-sw",
             detail="weights are absent",
         )
-        monkeypatch.setattr(stems, "verify_model", lambda _entry: missing_state)
+        monkeypatch.setattr(stems, "verify_model", lambda _entry, **_kw: missing_state)
         missing = client.post(
             "/api/separate", json={"project_id": project.id, "model_id": "bs-roformer-sw"}
         )
@@ -357,7 +357,7 @@ def test_separate_requires_model_id_and_mentions_setup(tmp_path: Path, monkeypat
             model_dir="models/scnet-xl-ihf",
             detail="weights are absent",
         )
-        monkeypatch.setattr(stems, "verify_model", lambda _entry: missing_state)
+        monkeypatch.setattr(stems, "verify_model", lambda _entry, **_kw: missing_state)
         not_installed = client.post(
             "/api/separate",
             json={"project_id": project.id, "model_id": "scnet-xl-ihf"},

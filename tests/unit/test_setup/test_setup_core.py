@@ -1223,3 +1223,111 @@ def test_default_run_uv_includes_quarantine_hint_and_multiline_stderr(
     assert "error: Failed to resolve" in message
     assert "Caused by: tls handshake failed" in message
     assert "xattr -dr com.apple.quarantine" in message
+
+
+def test_setup_routes_reject_reattach_to_cancelling_job_with_409(tmp_path: Path) -> None:
+    """Regression for F4: submitting while an active job is cancelling returns 409, not 202."""
+    import threading
+
+    from fastapi.testclient import TestClient
+
+    from basseparate.app import create_app
+    from basseparate.config import Settings
+
+    runtime = make_runtime(tmp_path)
+    write_registry(runtime)
+    started = threading.Event()
+    release = threading.Event()
+
+    service = SetupService(
+        runtime,
+        which=lambda _name: None,
+        disk_probe=lambda _root: type("Usage", (), {"free": 10 * 1024**3})(),
+    )
+
+    def slow_models_job(_context: object, _params: object) -> dict[str, object]:
+        started.set()
+        release.wait(timeout=5.0)
+        return {"ok": True}
+
+    service.install_models_job = slow_models_job  # type: ignore[method-assign]
+    settings = Settings(data_dir=runtime.data_root, web_dir=tmp_path / "dist")
+    app = create_app(settings, setup_service=service)
+    payload = {
+        "model_ids": ["fake-model"],
+        "accepted_model_ids": ["fake-model"],
+        "accept_licenses": True,
+    }
+    try:
+        with TestClient(app) as client:
+            first = client.post("/api/setup/models", json=payload)
+            assert first.status_code == 202
+            job_id = first.json()["id"]
+            assert started.wait(timeout=2.0)
+
+            cancel = client.post(f"/api/jobs/{job_id}/cancel")
+            assert cancel.status_code == 200
+
+            # Even with identical parameters, retrying during teardown must not attach to dying job.
+            retry = client.post("/api/setup/models", json=payload)
+            assert retry.status_code == 409
+            assert "cancelling" in retry.json()["detail"].lower()
+    finally:
+        release.set()
+
+
+def test_checks_and_separation_honor_explicit_data_root_without_env_vars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for F3: --data-root is respected without BASSEPARATE_DATA_DIR/PALM_DATA_DIR."""
+    from basseparate import stems
+
+    monkeypatch.delenv("BASSEPARATE_DATA_DIR", raising=False)
+    monkeypatch.delenv("PALM_DATA_DIR", raising=False)
+    monkeypatch.delenv("PALM_FFMPEG", raising=False)
+    monkeypatch.delenv("BASSEPARATE_FFMPEG", raising=False)
+    monkeypatch.delenv("PALM_FFPROBE", raising=False)
+    monkeypatch.delenv("BASSEPARATE_FFPROBE", raising=False)
+
+    app = tmp_path / "app"
+    data = tmp_path / "custom-data"
+    (app / "analysis").mkdir(parents=True)
+    (app / "analysis" / "separate_track.py").write_text("# worker\n", encoding="utf-8")
+    (app / "analysis" / "separate_msst.py").write_text("# worker\n", encoding="utf-8")
+    runtime = RuntimePaths.from_environment(mode="source", app_root=app, data_root=data)
+
+    # Managed FFmpeg/FFprobe inside custom data_root are detected by system_checks without PATH.
+    media_dir = data / "tools" / "ffmpeg"
+    media_dir.mkdir(parents=True)
+    for tool in ("ffmpeg", "ffprobe"):
+        binary = media_dir / tool
+        binary.write_text("#!/bin/sh\n", encoding="utf-8")
+        binary.chmod(0o755)
+    checks = system_checks(
+        runtime,
+        which=lambda _name: None,
+        disk_probe=lambda _root: type("Usage", (), {"free": 10 * 1024**3})(),
+    )
+    assert checks["ffmpeg"]["ok"] is True
+    assert checks["ffmpeg"]["path"] == str(media_dir / "ffmpeg")
+    assert checks["ffprobe"]["ok"] is True
+    assert checks["ffprobe"]["path"] == str(media_dir / "ffprobe")
+
+    # worker_command with explicit runtime uses <data_root>/environments/cpu without env vars.
+    write_registry(runtime)
+    managed = runtime.data_path("environments", "cpu")
+    write_fake_environment(managed, ("demucs", "msst", "psutil"))
+    managed_py = managed / "bin" / "python"
+    managed_py.chmod(0o755)
+    entry = load_registry(runtime.registry_path).get("fake-model")
+    cmd = stems.worker_command(
+        entry,
+        pcm_path=tmp_path / "in.f32",
+        stage=tmp_path / "stage",
+        sample_rate=48000,
+        channels=2,
+        device="cpu",
+        cancel_path=tmp_path / "cancel.flag",
+        runtime=runtime,
+    )
+    assert cmd[0] == str(managed_py)

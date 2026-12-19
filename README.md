@@ -148,7 +148,7 @@ See [docs/portable.md](docs/portable.md),
 git clone https://github.com/ThomasTZh/PALM-Practice-Any-Local-Music.git
 cd PALM-Practice-Any-Local-Music
 
-# 2. Install Python and web dependencies
+# 2. Install Python (uv >= 0.11.0) and web dependencies
 uv sync
 pnpm install
 
@@ -157,7 +157,7 @@ make build-web
 .venv/bin/python scripts/studio.py fixtures-check
 
 # 4. Run the local server (isolated data directory)
-.venv/bin/python -m basseparate.cli serve --no-browser --port 0 --data-root /tmp/palm-demo
+PYTHONPATH=src .venv/bin/python -m basseparate.cli serve --no-browser --port 0 --data-root /tmp/palm-demo
 ```
 
 Optional external tools and separation models (downloaded only on explicit user

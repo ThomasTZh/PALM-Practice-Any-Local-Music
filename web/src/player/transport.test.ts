@@ -934,4 +934,42 @@ describe("AudioContext autoplay resume and hardware sampleRate (C1, C2)", () => 
     unsubscribe();
     transport.dispose();
   });
+
+  it("posts stop to the worklet on dispose without closing a shared AudioContext (F1)", async () => {
+    let closed = false;
+    const context: AudioContextLike = {
+      currentTime: 0,
+      sampleRate: RATE,
+      state: "running",
+      destination: null,
+      close: async () => {
+        closed = true;
+      },
+    };
+    const node = new FakeNode();
+    const transport = new PcmTransport({
+      contextFactory: () => context,
+      workletFactory: () => node,
+      fetchBytes: async (_url, start, end) => applyRange(BYTES, start, end),
+      workerFactory: null,
+      stretchBytes: new ArrayBuffer(8),
+      prebufferFrames: 1024,
+      lookaheadFrames: 2048,
+      chunkFrames: 1024,
+      preRollFrames: 0,
+      capacityFrames: 4096,
+    });
+    await transport.load({
+      url: "memory://source",
+      sampleRate: RATE,
+      channelCount: 2,
+      frameCount: FRAMES,
+    });
+    transport.play();
+    expect(node.messagesOf("stop")).toHaveLength(0);
+
+    transport.dispose();
+    expect(node.messagesOf("stop")).toHaveLength(1);
+    expect(closed).toBe(false);
+  });
 });

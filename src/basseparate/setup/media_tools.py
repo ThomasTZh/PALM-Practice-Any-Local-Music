@@ -290,6 +290,7 @@ def install_media_tools(
                         archive,
                         size_bytes=asset.size,
                         sha256=asset.sha256,
+                        cancel=cancel,
                     )
                 _verify(asset, archive)
                 downloaded[asset.url] = archive

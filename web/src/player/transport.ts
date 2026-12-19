@@ -223,9 +223,14 @@ async function loadStretchBytes(): Promise<ArrayBuffer> {
   return response.arrayBuffer();
 }
 
-const registeredWorkletContexts = new WeakMap<AudioContextLike, Promise<void>>();
+const registeredWorkletContexts = new WeakMap<
+  AudioContextLike,
+  Promise<void>
+>();
 
-async function ensureWorkletRegistered(context: AudioContextLike): Promise<void> {
+async function ensureWorkletRegistered(
+  context: AudioContextLike,
+): Promise<void> {
   const existing = registeredWorkletContexts.get(context);
   if (existing) {
     await existing;
@@ -832,7 +837,10 @@ export class PcmTransport {
       this.contextStateListener &&
       typeof this.context.removeEventListener === "function"
     ) {
-      this.context.removeEventListener("statechange", this.contextStateListener);
+      this.context.removeEventListener(
+        "statechange",
+        this.contextStateListener,
+      );
     }
     this.contextStateListener = null;
     this.lastContextState = null;
@@ -863,9 +871,7 @@ export class PcmTransport {
     try {
       const pending = context.resume();
       const postCallState = context.state as
-        | AudioContextState
-        | "interrupted"
-        | undefined;
+        AudioContextState | "interrupted" | undefined;
       if (postCallState === "running") {
         this.lastContextState = "running";
       }
@@ -874,9 +880,7 @@ export class PcmTransport {
           () => {
             if (this.context !== context) return;
             const resolvedState = context.state as
-              | AudioContextState
-              | "interrupted"
-              | undefined;
+              AudioContextState | "interrupted" | undefined;
             this.lastContextState = resolvedState ?? "running";
             if (resolvedState !== undefined && resolvedState !== "running") {
               this.revertBlockedPlay(context);
@@ -1045,6 +1049,11 @@ export class PcmTransport {
     for (const source of this.loadedSources) source.pcm.dispose();
     this.loadedSources = [];
     if (this.node) {
+      try {
+        this.node.port.postMessage({ type: "stop" });
+      } catch {
+        // Worklet port may already be closed.
+      }
       this.node.onprocessorerror = null;
       this.node.port.onmessage = null;
     }

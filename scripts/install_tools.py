@@ -27,6 +27,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
 TOOLS = ROOT / "storage" / "tools"
 SV_DIR = TOOLS / "sv"
 PLUGIN_DIR = TOOLS / "plugins"
@@ -252,15 +255,41 @@ def _distro_hint() -> str:
     return "install FFmpeg with your distribution package manager"
 
 
+def _parse_version_tuple(text: str) -> tuple[int, ...] | None:
+    for token in text.split():
+        cleaned = token.lstrip("v")
+        parts = cleaned.split(".")
+        if len(parts) >= 2 and all(part.isdigit() for part in parts[:2]):
+            nums = []
+            for part in parts:
+                if part.isdigit():
+                    nums.append(int(part))
+                else:
+                    break
+            return tuple(nums)
+    return None
+
+
 def check_environment() -> list[str]:
     """Return the problems that prevent a complete setup."""
     problems: list[str] = []
     print("[checks]")
-    if platform.system() != "Linux":
-        problems.append("Linux is the supported platform for the packaged tools")
-        print(f"  FAIL  OS: {platform.system()} (Linux expected)")
+    system = platform.system()
+    is_macos = system == "Darwin"
+    if system == "Linux":
+        print(f"  ok    OS: {system} ({platform.release()})")
+    elif is_macos:
+        machine = platform.machine().lower()
+        if machine in {"arm64", "aarch64"}:
+            print(f"  ok    OS: {system} ({platform.release()}, {machine})")
+        else:
+            problems.append(
+                f"macOS source tools target Apple Silicon (arm64) only; detected {machine}"
+            )
+            print(f"  FAIL  OS: {system} ({machine}; Apple Silicon arm64 required)")
     else:
-        print(f"  ok    OS: {platform.system()} ({platform.release()})")
+        problems.append("Linux or Apple Silicon macOS is required for source-mode install-tools")
+        print(f"  FAIL  OS: {system} (Linux or macOS arm64 expected)")
 
     version = sys.version_info
     if version < (3, 11):
@@ -279,6 +308,12 @@ def check_environment() -> list[str]:
     ):
         found = _tool_version(command, args)
         if found is None:
+            if is_macos and command in {"ffmpeg", "ffprobe"}:
+                print(
+                    f"  note  {label}: not on PATH (PALM Setup installs managed arm64 {command}, "
+                    "or run `brew install ffmpeg`)"
+                )
+                continue
             print(f"  FAIL  {label}: not found")
             if command in {"ffmpeg", "ffprobe"}:
                 print(f"        hint: {_distro_hint()}")
@@ -290,7 +325,12 @@ def check_environment() -> list[str]:
                 print("        hint: install uv from https://docs.astral.sh/uv/")
             problems.append(f"{label} is missing")
         else:
-            print(f"  ok    {label}: {found.splitlines()[0]}")
+            first_line = found.splitlines()[0]
+            print(f"  ok    {label}: {first_line}")
+            if command == "uv":
+                parsed_uv = _parse_version_tuple(first_line)
+                if parsed_uv is not None and parsed_uv < (0, 11):
+                    print("  warn  uv 0.11.0 or newer is required for --system-certs")
 
     if shutil.which("node"):
         node_version = _tool_version("node", ("--version",)) or ""
@@ -307,7 +347,12 @@ def check_environment() -> list[str]:
         print("  FAIL  .venv: run `uv sync`")
     else:
         print("  ok    .venv")
-    if not analysis_python.is_file():
+    if is_macos:
+        print(
+            "  ok    macOS separation environment is managed via PALM Setup "
+            "(analysis/envs/cpu-macos)"
+        )
+    elif not analysis_python.is_file():
         problems.append("analysis environment missing")
         print("  FAIL  analysis/.venv: run `(cd analysis && uv sync)`")
     else:

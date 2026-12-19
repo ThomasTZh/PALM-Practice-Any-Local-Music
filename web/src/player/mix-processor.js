@@ -1771,6 +1771,7 @@ if (typeof AudioWorkletProcessor !== "undefined") {
       this.generation = 0;
       this.renderFrame = 0;
       this.lastBufferedReport = 0;
+      this.stopped = false;
       if (engine) {
         const lat = engine.latencies();
         this.port.postMessage({
@@ -1783,7 +1784,23 @@ if (typeof AudioWorkletProcessor !== "undefined") {
     }
 
     onMessage(message) {
-      if (!message || typeof message !== "object") return;
+      if (this.stopped || !message || typeof message !== "object") return;
+      if (message.type === "stop") {
+        this.stopped = true;
+        if (this.core) this.core.pause();
+        this.resampler = null;
+        this.core = null;
+        this.port.onmessage = null;
+        if (typeof this.port.close === "function") {
+          try {
+            this.port.close();
+          } catch {
+            // Port may already be closed.
+          }
+        }
+        return;
+      }
+      if (!this.core || !this.resampler) return;
       if (message.type === "channels") {
         const index = typeof message.source === "number" ? message.source : 0;
         const ok = this.core.enqueueChannels(index, message.channels);
@@ -1830,6 +1847,9 @@ if (typeof AudioWorkletProcessor !== "undefined") {
     }
 
     process(_inputs, outputs) {
+      if (this.stopped || !this.resampler || !this.core) {
+        return false;
+      }
       const time =
         typeof globalThis.currentTime === "number" ? globalThis.currentTime : 0;
       const outputChannels = outputs[0] ?? [];

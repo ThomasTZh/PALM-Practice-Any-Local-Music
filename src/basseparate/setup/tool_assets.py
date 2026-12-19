@@ -27,7 +27,12 @@ from typing import Literal
 
 from basseparate import platform_support
 from basseparate.config import RuntimePaths
-from basseparate.platform_support import hidden_process_kwargs, plugin_suffix
+from basseparate.platform_support import (
+    hidden_process_kwargs,
+    isolated_process_kwargs,
+    plugin_suffix,
+    terminate_subprocess_tree,
+)
 from basseparate.setup.download import download_verified
 from basseparate.setup.errors import SetupCancelled, SetupInstallError
 
@@ -143,14 +148,56 @@ def _verify_archive(asset: PinnedToolAsset, path: Path) -> None:
         )
 
 
-def _download(asset: PinnedToolAsset, path: Path) -> None:
+def _download(asset: PinnedToolAsset, path: Path, *, cancel: Cancel | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     download_verified(
         asset.url,
         path,
         size_bytes=asset.size,
         sha256=asset.sha256,
+        cancel=cancel,
     )
+
+
+def _cancellable_run(
+    command: list[str], *, cancel: Cancel | None = None
+) -> subprocess.CompletedProcess[str]:
+    if cancel is None:
+        return subprocess.run(
+            command, capture_output=True, text=True, check=False, **hidden_process_kwargs()
+        )
+    with (
+        tempfile.TemporaryFile(mode="w+") as stdout_file,
+        tempfile.TemporaryFile(mode="w+") as stderr_file,
+    ):
+        popen_kwargs = {**isolated_process_kwargs(), **hidden_process_kwargs()}
+        process = subprocess.Popen(
+            command,
+            stdout=stdout_file,
+            stderr=stderr_file,
+            text=True,
+            **popen_kwargs,
+        )
+        try:
+            while process.poll() is None:
+                if cancel():
+                    terminate_subprocess_tree(process, grace_seconds=2.0)
+                    raise SetupCancelled("tool installation cancelled")
+                try:
+                    process.wait(timeout=0.1)
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if process.poll() is None:
+                terminate_subprocess_tree(process, grace_seconds=0.0)
+        stdout_file.seek(0)
+        stderr_file.seek(0)
+        return subprocess.CompletedProcess(
+            command,
+            process.returncode if process.returncode is not None else 1,
+            stdout_file.read(),
+            stderr_file.read(),
+        )
 
 
 WINDOWS_ANALYSIS_BLOCKER = (
@@ -248,6 +295,7 @@ def install_sonic_annotator(
     *,
     platform: PlatformName | None = None,
     downloader: Downloader | None = None,
+    cancel: Cancel | None = None,
 ) -> Path:
     selected = platform or platform_name()
     asset = asset_for(selected, "sonic_annotator")
@@ -262,7 +310,7 @@ def install_sonic_annotator(
         if downloader is not None:
             downloader(asset, archive)
         else:
-            _download(asset, archive)
+            _download(asset, archive, cancel=cancel)
         _verify_archive(asset, archive)
         extracted = Path(tmp) / "extracted"
         extracted.mkdir()
@@ -288,6 +336,7 @@ def install_vamp_plugin_pack(
     downloader: Downloader | None = None,
     runner: Runner | None = None,
     which: Callable[[str], str | None] = shutil.which,
+    cancel: Cancel | None = None,
 ) -> Path:
     del downloader  # macOS source builds compile pinned commits via build-macos-vamp.sh.
     selected = platform or platform_name()
@@ -299,12 +348,10 @@ def install_vamp_plugin_pack(
     suffix = plugin_suffix()
     if _macos_vamp_complete(target, suffix):
         return target
+    if cancel is not None and cancel():
+        raise SetupCancelled("tool installation cancelled")
     _ensure_tools_root(runtime)
-    run = runner or (
-        lambda command: subprocess.run(
-            command, capture_output=True, text=True, check=False, **hidden_process_kwargs()
-        )
-    )
+    run = runner or (lambda command: _cancellable_run(command, cancel=cancel))
     _install_vamp_macos_from_source(runtime, target, run, which=which)
     if not _macos_vamp_complete(target, suffix):
         raise SetupInstallError(
@@ -328,7 +375,7 @@ def install_platform_tools(
         raise SetupInstallError("use the preserved Linux Piper installer")
     if progress is not None:
         progress(0.05, "installing Sonic Annotator")
-    install_sonic_annotator(runtime, platform=selected, downloader=downloader)
+    install_sonic_annotator(runtime, platform=selected, downloader=downloader, cancel=cancel)
     if cancel is not None and cancel():
         raise SetupCancelled("tool installation cancelled")
     if selected == "windows":
@@ -337,7 +384,9 @@ def install_platform_tools(
         return
     if progress is not None:
         progress(0.6, "installing Vamp plugin pack")
-    install_vamp_plugin_pack(runtime, platform=selected, downloader=downloader, runner=runner)
+    install_vamp_plugin_pack(
+        runtime, platform=selected, downloader=downloader, runner=runner, cancel=cancel
+    )
     if progress is not None:
         progress(1.0, "tools installed")
 

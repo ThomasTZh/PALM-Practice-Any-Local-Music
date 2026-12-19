@@ -75,6 +75,7 @@ export function SetupWizard({
   const [job, setJob] = useState<SetupJobState | null>(null);
   const [operation, setOperation] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [retry, setRetry] = useState<(() => void) | null>(null);
   const activeJobRef = useRef<string | null>(null);
@@ -401,19 +402,70 @@ export function SetupWizard({
   }
 
   async function cancelJob(): Promise<void> {
+    if (cancelling) return;
     const id = activeJobRef.current;
-    runTokenRef.current += 1;
-    activeJobRef.current = null;
-    setBusy(false);
-    setJob(null);
-    setOperation(null);
-    setError("Setup was cancelled. You can retry when ready.");
+    const token = runTokenRef.current + 1;
+    runTokenRef.current = token;
     setRetry(null);
-    if (id !== null) {
+    if (id === null) {
+      setBusy(false);
+      setJob(null);
+      setOperation(null);
+      setError("Setup was cancelled. You can retry when ready.");
+      return;
+    }
+    setBusy(true);
+    setCancelling(true);
+    setError(null);
+    setJob((prev) =>
+      prev
+        ? { ...prev, message: "Cancelling…" }
+        : {
+            id,
+            status: "running",
+            progress: 0,
+            message: "Cancelling…",
+            error: null,
+          },
+    );
+    let cancelFailure: string | null = null;
+    try {
+      let current = await client.cancel(id);
+      const stepMs = Math.max(10, Math.min(pollIntervalMs, 250));
+      const deadline = Date.now() + 15_000;
+      while (
+        !isTerminal(current.status) &&
+        Date.now() < deadline &&
+        mountedRef.current &&
+        token === runTokenRef.current
+      ) {
+        await delay(stepMs);
+        if (!mountedRef.current || token !== runTokenRef.current) return;
+        current = await client.job(id);
+        if (!mountedRef.current || token !== runTokenRef.current) return;
+        setJob({ ...current, message: "Cancelling…" });
+      }
+      if (!mountedRef.current || token !== runTokenRef.current) return;
       try {
-        await client.cancel(id);
-      } catch (failure) {
-        if (mountedRef.current) setError(errorMessage(failure));
+        const next = await client.status();
+        if (mountedRef.current && token === runTokenRef.current) {
+          onStatus(next);
+        }
+      } catch {
+        // Ignore status refresh failures after cancel.
+      }
+    } catch (failure) {
+      cancelFailure = errorMessage(failure);
+    } finally {
+      if (mountedRef.current && token === runTokenRef.current) {
+        activeJobRef.current = null;
+        setCancelling(false);
+        setBusy(false);
+        setJob(null);
+        setOperation(null);
+        setError(
+          cancelFailure ?? "Setup was cancelled. You can retry when ready.",
+        );
       }
     }
   }
@@ -601,11 +653,12 @@ export function SetupWizard({
               <button
                 type="button"
                 data-testid="setup-cancel"
+                disabled={cancelling}
                 onClick={() => {
                   void cancelJob();
                 }}
               >
-                Cancel
+                {cancelling ? "Cancelling…" : "Cancel"}
               </button>
             </div>
           </div>

@@ -116,9 +116,9 @@ def system_checks(
         if len(version_parts) >= 2 and version_parts < (2, 31):
             glibc_ok = False
         libc_detail = f"{libc_name or 'libc'} {libc_version or 'unknown'}"
-    resolved_ffmpeg = ffmpeg_binary(which=find)
+    resolved_ffmpeg = ffmpeg_binary(which=find, runtime=runtime)
     ffmpeg = resolved_ffmpeg if resolved_ffmpeg != "ffmpeg" else None
-    resolved_ffprobe = ffprobe_binary(which=find)
+    resolved_ffprobe = ffprobe_binary(which=find, runtime=runtime)
     ffprobe = resolved_ffprobe if resolved_ffprobe != "ffprobe" else None
     return {
         "glibc": {

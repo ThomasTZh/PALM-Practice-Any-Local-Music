@@ -151,15 +151,22 @@ support is not claimed.
 `PALM.app` is an unsigned (ad-hoc signed) Apple Silicon arm64 app with a
 compiled Mach-O launcher (`packaging/macos/palm_launcher.c`) and generated
 `PALM.icns` icon. Open the DMG and drag `PALM.app` onto **Applications** (or
-`~/Applications`), then double-click it. On first launch under macOS 15+, click
-**Done** on the unidentified-developer warning, then open **System Settings >
-Privacy & Security > Security > Open Anyway**, authenticate, and click **Open**.
-(Optional troubleshooting appendix for terminal users only:
-`xattr -dr com.apple.quarantine /Applications/PALM.app`.) It is not Developer
-ID signed or notarized. The DMG contains `PALM.app` and an `Applications`
-symlink; the ZIP contains the same app with preserved symlinks. Place the app's
-payload at `Contents/Resources/app` if you assemble it manually; the packaged
-ZIP/DMG already contains it.
+`~/Applications`). Because browser downloads attach `com.apple.quarantine`
+recursively and macOS 15+ **Open Anyway** approves only the outer app bundle,
+clear quarantine once in Terminal:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/PALM.app
+```
+
+(Use `~/Applications/PALM.app` if you installed into your user Applications
+folder. You can also try **System Settings > Privacy & Security > Security >
+Open Anyway** first, then run the `xattr` command above if macOS blocks nested
+bundled libraries or tools.) Then double-click `PALM.app` in Finder. It is not
+Developer ID signed or notarized. The DMG contains `PALM.app` and an
+`Applications` symlink; the ZIP contains the same app with preserved symlinks.
+Place the app's payload at `Contents/Resources/app` if you assemble it
+manually; the packaged ZIP/DMG already contains it.
 
 The native launcher sets `PALM_MODE=packaged`, `PALM_APP_ROOT`, the native
 `PALM_DATA_DIR` (`~/Library/Application Support/palm` unless overridden), and

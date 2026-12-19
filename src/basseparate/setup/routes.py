@@ -121,6 +121,13 @@ def _submit(jobs: JobManager, kind: str, params: dict[str, Any]) -> dict[str, An
             if existing.state in _ACTIVE_JOB_STATES:
                 active_ids.add(existing.id)
                 if existing.kind == kind:
+                    if jobs.is_cancel_requested(existing.id):
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail=(
+                                "Previous setup job is still cancelling. Wait a moment and retry."
+                            ),
+                        )
                     existing_sig = _ACTIVE_JOB_SIGNATURES.get((manager_id, existing.id))
                     if existing_sig == signature:
                         return existing.to_dict()

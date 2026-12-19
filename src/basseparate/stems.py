@@ -534,6 +534,11 @@ def _validate_worker_output(
     return meta
 
 
+def _runtime_for(paths: DataPaths) -> RuntimePaths:
+    base = runtime_paths()
+    return base.with_data_root(paths.root) if base.data_root != paths.root else base
+
+
 def resolve_model(model_id: str, *, registry: Registry | None = None) -> ModelEntry:
     """Look up a model id in the registry with a user-facing error."""
     try:
@@ -543,8 +548,10 @@ def resolve_model(model_id: str, *, registry: Registry | None = None) -> ModelEn
         raise StemError(str(error)) from error
 
 
-def require_model_installed(entry: ModelEntry) -> ModelState:
-    state = verify_model(entry)
+def require_model_installed(
+    entry: ModelEntry, *, runtime: RuntimePaths | None = None
+) -> ModelState:
+    state = verify_model(entry, root=runtime.models_root if runtime is not None else None)
     if not state.installed:
         raise SeparationSetupError(
             f"Stem separation needs the {entry.name} model ({state.detail}). "
@@ -568,16 +575,19 @@ def worker_command(
     analysis_python: Path | None = None,
     worker_script: Path | None = None,
     bundle_dir: Path | None = None,
+    runtime: RuntimePaths | None = None,
 ) -> list[str]:
     """Build the engine-specific child command for the selected model."""
-    runtime = runtime_paths()
+    active_runtime = runtime or runtime_paths()
     if model.engine == "demucs":
         interpreter = (
-            Path(analysis_python) if analysis_python is not None else runtime.demucs_python
+            Path(analysis_python) if analysis_python is not None else active_runtime.demucs_python
         )
-        worker = Path(worker_script) if worker_script is not None else runtime.demucs_worker
+        worker = Path(worker_script) if worker_script is not None else active_runtime.demucs_worker
         bundle = (
-            Path(bundle_dir) if bundle_dir is not None else runtime.models_root / model.install_dir
+            Path(bundle_dir)
+            if bundle_dir is not None
+            else active_runtime.models_root / model.install_dir
         )
         return [
             str(interpreter),
@@ -589,7 +599,7 @@ def worker_command(
             "--bundle-dir",
             str(bundle),
             "--manifest",
-            str(runtime.checkpoint_manifest),
+            str(active_runtime.checkpoint_manifest),
             "--device",
             device,
             "--sample-rate",
@@ -606,8 +616,10 @@ def worker_command(
             str(cancel_path),
         ]
     if model.engine == "msst":
-        interpreter = Path(analysis_python) if analysis_python is not None else runtime.msst_python
-        worker = Path(worker_script) if worker_script is not None else runtime.msst_worker
+        interpreter = (
+            Path(analysis_python) if analysis_python is not None else active_runtime.msst_python
+        )
+        worker = Path(worker_script) if worker_script is not None else active_runtime.msst_worker
         return [
             str(interpreter),
             str(worker),
@@ -622,9 +634,9 @@ def worker_command(
             "--channels",
             str(channels),
             "--models-root",
-            str(runtime.models_root),
+            str(active_runtime.models_root),
             "--registry",
-            str(runtime.registry_path),
+            str(active_runtime.registry_path),
             "--device",
             device,
         ]
@@ -763,15 +775,17 @@ def separate_asset(
     is_cancelled: CancelCallback | None = None,
     analysis_python: Path | None = None,
     worker_script: Path | None = None,
+    runtime: RuntimePaths | None = None,
 ) -> StemSet:
     """Separate one prepared PCM into the selected model's cached f32 stems."""
+    active_runtime = runtime or _runtime_for(paths)
     if model is not None:
         entry = model
     else:
         if not model_id:
             raise StemError("model_id is required; choose a separation model in setup")
         entry = resolve_model(model_id, registry=registry)
-        require_model_installed(entry)
+        require_model_installed(entry, runtime=active_runtime)
     labels = entry.labels
     model_hashes = model_cache_hashes(entry)
     pcm = Path(pcm_path)
@@ -803,14 +817,19 @@ def separate_asset(
                 progress(1.0, "stems already cached")
             return cached
 
-    runtime = runtime_paths()
     analysis = (
         Path(analysis_python)
         if analysis_python is not None
-        else _separation_analysis(runtime, entry.engine)
+        else _separation_analysis(active_runtime, entry.engine)
     )
-    worker = Path(worker_script) if worker_script is not None else runtime.worker(entry.engine)
-    bundle = Path(bundle_dir) if bundle_dir is not None else runtime.models_root / entry.install_dir
+    worker = (
+        Path(worker_script) if worker_script is not None else active_runtime.worker(entry.engine)
+    )
+    bundle = (
+        Path(bundle_dir)
+        if bundle_dir is not None
+        else active_runtime.models_root / entry.install_dir
+    )
     if not analysis.is_file() or not os.access(analysis, os.X_OK):
         raise SeparationSetupError(
             "Stem separation needs the managed CPU environment. "
@@ -833,6 +852,7 @@ def separate_asset(
         stage=stage,
         sample_rate=sample_rate,
         channels=channels,
+        runtime=active_runtime,
         bundle_dir=bundle,
         device=device,
         window_seconds=window_seconds,
@@ -994,7 +1014,9 @@ def separate_project(
     is_cancelled: CancelCallback | None = None,
     analysis_python: Path | None = None,
     worker_script: Path | None = None,
+    runtime: RuntimePaths | None = None,
 ) -> StemSet:
+    active_runtime = runtime or _runtime_for(paths)
     pcm = paths.asset_dir(project.audio.asset_id) / "pcm.f32"
     if not pcm.is_file():
         raise StemError(f"decoded PCM for project {project.id} is missing")
@@ -1010,7 +1032,7 @@ def separate_project(
         if not model_id:
             raise StemError("model_id is required; choose a separation model in setup")
         entry = resolve_model(model_id, registry=registry)
-        require_model_installed(entry)
+        require_model_installed(entry, runtime=active_runtime)
     return separate_asset(
         pcm,
         sample_rate=project.audio.sample_rate,
@@ -1028,6 +1050,7 @@ def separate_project(
         is_cancelled=is_cancelled,
         analysis_python=analysis_python,
         worker_script=worker_script,
+        runtime=active_runtime,
     )
 
 
@@ -1069,8 +1092,9 @@ def _runner(
 ) -> Callable[[JobContext, Mapping[str, Any]], object]:
     def run(context: JobContext, params: Mapping[str, Any]) -> object:
         request = SeparateRequest.model_validate(dict(params))
+        runtime = _runtime_for(paths)
         entry = resolve_model(request.model_id)
-        require_model_installed(entry)
+        require_model_installed(entry, runtime=runtime)
         project = store.get(request.project_id)
         _acquire_separation_slot(context)
         try:
@@ -1083,6 +1107,7 @@ def _runner(
                 force=request.force,
                 progress=lambda fraction, message: context.progress(fraction, message),
                 is_cancelled=lambda: context.cancelled,
+                runtime=runtime,
             )
         except StemsCancelled as error:
             raise JobCancelled(str(error)) from error
@@ -1164,9 +1189,10 @@ router = APIRouter(tags=["stems"])
 
 
 @router.get("/separation/models")
-def separation_models() -> dict[str, Any]:
-    registry = load_registry(runtime_paths().registry_path)
-    states = verify_registry(registry)
+def separation_models(paths: PathsDep) -> dict[str, Any]:
+    runtime = _runtime_for(paths)
+    registry = load_registry(runtime.registry_path)
+    states = verify_registry(registry, root=runtime.models_root)
     models = []
     for state in states:
         payload = state.to_dict()
@@ -1183,10 +1209,12 @@ def start_separation(
     body: SeparateRequest,
     jobs: JobsDep,
     store: StoreDep,
+    paths: PathsDep,
 ) -> dict[str, Any]:
+    runtime = _runtime_for(paths)
     try:
         entry = resolve_model(body.model_id)
-        require_model_installed(entry)
+        require_model_installed(entry, runtime=runtime)
     except StemError as error:
         raise HTTPException(
             status_code=400,
@@ -1194,7 +1222,7 @@ def start_separation(
         ) from error
     project = store.get(body.project_id)  # 404 before the job is queued
     del project
-    problem = separation_setup_problem(runtime_paths(), entry)
+    problem = separation_setup_problem(runtime, entry)
     if problem is not None:
         raise HTTPException(status_code=409, detail=problem)
     try:

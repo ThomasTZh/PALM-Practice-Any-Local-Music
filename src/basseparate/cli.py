@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import os
 import signal
 import socket
 import sys
@@ -174,9 +175,20 @@ def serve(args: argparse.Namespace) -> int:
         )
         return 1
 
+    previous_env: dict[str, str | None] = {}
+    if args.data_root is not None:
+        resolved_root = str(settings.data_paths.root)
+        for key in ("BASSEPARATE_DATA_DIR", "PALM_DATA_DIR"):
+            previous_env[key] = os.environ.get(key)
+            os.environ[key] = resolved_root
     try:
         return _serve_locked(args, host=host, settings=settings)
     finally:
+        for key, old in previous_env.items():
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
         server_lock.release()
 
 

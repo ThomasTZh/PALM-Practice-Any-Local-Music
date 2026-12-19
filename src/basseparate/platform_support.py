@@ -265,11 +265,11 @@ def plugin_glob(stem: str = "*") -> str:
     return f"{stem}{plugin_suffix()}"
 
 
-def managed_media_binary(name: str) -> Path | None:
+def managed_media_binary(name: str, *, runtime: Any = None) -> Path | None:
     """The setup-managed FFmpeg/FFprobe under the runtime data root."""
     from basseparate.config import runtime_paths
 
-    active = runtime_paths()
+    active = runtime if runtime is not None else runtime_paths()
     suffix = ".exe" if WINDOWS else ""
     bundled = active.app_root / "tools" / "ffmpeg" / f"{name}{suffix}"
     if bundled.is_file():
@@ -278,24 +278,24 @@ def managed_media_binary(name: str) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
-def ffmpeg_binary(*, which: Any = None) -> str:
+def ffmpeg_binary(*, which: Any = None, runtime: Any = None) -> str:
     for key in ("PALM_FFMPEG", "BASSEPARATE_FFMPEG"):
         override = os.environ.get(key)
         if override:
             return override
-    managed = managed_media_binary("ffmpeg")
+    managed = managed_media_binary("ffmpeg", runtime=runtime)
     if managed is not None:
         return str(managed)
     find = which or shutil.which
     return find("ffmpeg") or "ffmpeg"
 
 
-def ffprobe_binary(*, which: Any = None) -> str:
+def ffprobe_binary(*, which: Any = None, runtime: Any = None) -> str:
     for key in ("PALM_FFPROBE", "BASSEPARATE_FFPROBE"):
         override = os.environ.get(key)
         if override:
             return override
-    managed = managed_media_binary("ffprobe")
+    managed = managed_media_binary("ffprobe", runtime=runtime)
     if managed is not None:
         return str(managed)
     find = which or shutil.which

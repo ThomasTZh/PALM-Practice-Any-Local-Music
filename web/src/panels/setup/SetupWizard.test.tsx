@@ -806,4 +806,59 @@ describe("SetupWizard", () => {
     await waitFor(() => expect(client.job).toHaveBeenCalledWith("reattach-1"));
     await waitFor(() => expect(onStatus).toHaveBeenCalled());
   });
+
+  it("keeps Install controls disabled while a cancelled job is still stopping (F4)", async () => {
+    const client = createFakeSetupClient(incompleteSetupStatus());
+    let pollCalls = 0;
+    let resolveFinish!: (value: SetupJobState) => void;
+    const finishPromise = new Promise<SetupJobState>((resolve) => {
+      resolveFinish = resolve;
+    });
+    client.startTools = vi.fn(async () =>
+      job("running", 0.2, { id: "cancel-race-1" }),
+    );
+    client.cancel = vi.fn(async (id: string) =>
+      job("running", 0.2, { id, message: "cancellation requested" }),
+    );
+    client.job = vi.fn(async (id: string) => {
+      pollCalls += 1;
+      if (pollCalls === 1) {
+        return finishPromise;
+      }
+      return job("cancelled", 0.2, { id, message: "cancelled" });
+    });
+
+    render(
+      <SetupWizard
+        client={client}
+        status={client.getStatus()}
+        onStatus={vi.fn()}
+        onClose={vi.fn()}
+        pollIntervalMs={10}
+      />,
+    );
+
+    fireEvent.click(screen.getByLabelText("Accept GPL tool licences"));
+    fireEvent.click(screen.getByTestId("setup-tools-install"));
+    expect(await screen.findByTestId("setup-progress")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("setup-cancel"));
+    await waitFor(() =>
+      expect(client.cancel).toHaveBeenCalledWith("cancel-race-1"),
+    );
+    // Still tearing down on server: Install and Cancel buttons must remain disabled.
+    expect(screen.getByTestId("setup-tools-install")).toBeDisabled();
+    expect(screen.getByTestId("setup-cancel")).toBeDisabled();
+    expect(screen.getByTestId("setup-progress-stage")).toHaveTextContent(
+      /Cancelling/,
+    );
+
+    resolveFinish(
+      job("cancelled", 0.2, { id: "cancel-race-1", message: "cancelled" }),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("setup-error")).toHaveTextContent("cancelled"),
+    );
+    expect(screen.getByTestId("setup-tools-install")).toBeEnabled();
+  });
 });

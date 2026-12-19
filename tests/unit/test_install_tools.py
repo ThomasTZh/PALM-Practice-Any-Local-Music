@@ -68,3 +68,36 @@ def test_model_is_skipped_without_consent(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr(installer.sys.stdin, "isatty", lambda: False)
     assert installer.install_model(accept_terms=False, force=False) is False
     assert not model_dir.exists()
+
+
+def test_install_tools_inserts_src_and_accepts_apple_silicon_macos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for F2: install_tools adds src to sys.path and accepts arm64 macOS."""
+    assert str(installer.ROOT / "src") in sys.path
+
+    fake_root = tmp_path / "repo"
+    (fake_root / ".venv" / "bin").mkdir(parents=True)
+    (fake_root / ".venv" / "bin" / "python").write_text("py", encoding="utf-8")
+    (fake_root / ".gitignore").write_text("/models/\n/storage/\naudio2test/\n", encoding="utf-8")
+    monkeypatch.setattr(installer, "ROOT", fake_root)
+    monkeypatch.setattr(installer.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(installer.platform, "release", lambda: "24.0.0")
+    monkeypatch.setattr(installer.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(
+        installer,
+        "_tool_version",
+        lambda cmd, _args: {
+            "node": "v22.0.0",
+            "uv": "uv 0.12.0",
+            "pnpm": "10.0.0",
+            "make": "GNU Make 3.81",
+        }.get(cmd),
+    )
+    # Without ffmpeg/ffprobe on PATH and without Linux analysis/.venv, macOS arm64 passes cleanly.
+    assert installer.check_environment() == []
+
+    # Intel macOS is explicitly rejected.
+    monkeypatch.setattr(installer.platform, "machine", lambda: "x86_64")
+    problems = installer.check_environment()
+    assert any("Apple Silicon" in item for item in problems)

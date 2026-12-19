@@ -165,6 +165,12 @@ class JobManager:
             jobs = list(self._jobs.values())
         return sorted(jobs, key=lambda job: (job.created_at, job.id))
 
+    def is_cancel_requested(self, job_id: str) -> bool:
+        """Return True when cancellation has been requested for ``job_id``."""
+        with self._lock:
+            event = self._cancel_events.get(job_id)
+        return event.is_set() if event is not None else False
+
     def cancel(self, job_id: str) -> Job:
         job = self.get(job_id)
         if job.state in TERMINAL_STATES:

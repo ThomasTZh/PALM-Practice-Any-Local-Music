@@ -96,4 +96,60 @@ describe("player worklet adapter", () => {
     expect(sawAudio).toBe(true);
     expect(posted.some((message) => message.type === "anchor")).toBe(true);
   });
+
+  it("stops processing, closes port, and returns false after receiving stop (F1)", async () => {
+    const posted: PostedMessage[] = [];
+    let portClosed = false;
+    vi.stubGlobal(
+      "AudioWorkletProcessor",
+      class {
+        port: {
+          postMessage: (message: unknown) => void;
+          close: () => void;
+          onmessage: ((event: { data: unknown }) => void) | null;
+        };
+        constructor() {
+          this.port = {
+            postMessage: (message: unknown) =>
+              posted.push(message as PostedMessage),
+            close: () => {
+              portClosed = true;
+            },
+            onmessage: null,
+          };
+        }
+        process(): boolean {
+          return true;
+        }
+      },
+    );
+    const register = vi.fn();
+    vi.stubGlobal("registerProcessor", register);
+    vi.resetModules();
+    await import("./mix-processor.js");
+    const Processor = register.mock.calls[0][1] as new (options: {
+      processorOptions: Record<string, unknown>;
+    }) => ProcessorInstance;
+    const processor = new Processor({
+      processorOptions: {
+        sampleRate: RATE,
+        frameCount: 48_000,
+        sources: [{ channelCount: 2 }],
+        stretch: { wasmBytes: stretchBytes() },
+        rate: 1,
+        transpose: 0,
+      },
+    });
+    processor.port.onmessage?.({ data: { type: "resume" } });
+    const outL = new Float32Array(QUANTUM);
+    const outR = new Float32Array(QUANTUM);
+    expect(processor.process([], [[outL, outR]])).toBe(true);
+
+    const postedBeforeStop = posted.length;
+    processor.port.onmessage?.({ data: { type: "stop" } });
+    expect(portClosed).toBe(true);
+    expect(processor.port.onmessage).toBeNull();
+    expect(processor.process([], [[outL, outR]])).toBe(false);
+    expect(posted.length).toBe(postedBeforeStop);
+  });
 });
