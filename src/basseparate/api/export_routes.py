@@ -203,7 +203,7 @@ def download_export(
     store: StoreDep,
     paths: PathsDep,
 ) -> FileResponse:
-    store.get(project_id)  # 404 when the project is unknown
+    project = store.get(project_id)  # 404 when the project is unknown
     if not EXPORT_ID_PATTERN.fullmatch(export_id):
         raise HTTPException(status_code=404, detail="export not found")
     path = _export_root(paths, project_id) / f"{export_id}.wav"
@@ -212,7 +212,7 @@ def download_export(
     return FileResponse(
         path,
         media_type="audio/wav",
-        filename=safe_export_component(project_id) + ".wav",
+        filename=safe_export_component(project.name or project_id) + ".wav",
     )
 
 

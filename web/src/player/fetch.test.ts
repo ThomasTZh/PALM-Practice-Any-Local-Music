@@ -191,6 +191,104 @@ describe("HTTP range boundary", () => {
     ).rejects.toThrow("HTTP 500");
     vi.unstubAllGlobals();
   });
+
+  it("enforces cache:no-store, HTTP 206, Content-Range match, and byte bounds (P1-3)", async () => {
+    const capturedInit: RequestInit[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      capturedInit.push(init);
+      return new Response(new Uint8Array([1, 2, 3, 4]), {
+        status: 206,
+        headers: { "Content-Range": "bytes 8-11/100" },
+      });
+    });
+    const ok = await fetchBytesWithRange("http://local/asset", 8, 11);
+    expect(ok.byteLength).toBe(4);
+    expect(capturedInit[0].cache).toBe("no-store");
+
+    // HTTP 200 full-file body must be rejected rather than corrupting audio.
+    vi.stubGlobal(
+      "fetch",
+      async () => new Response(new Uint8Array(64), { status: 200 }),
+    );
+    await expect(
+      fetchBytesWithRange("http://local/asset", 8, 11),
+    ).rejects.toThrow("expected 206 Partial Content");
+
+    // Mismatched Content-Range start must be rejected.
+    vi.stubGlobal(
+      "fetch",
+      async () =>
+        new Response(new Uint8Array([1, 2, 3, 4]), {
+          status: 206,
+          headers: { "Content-Range": "bytes 0-3/100" },
+        }),
+    );
+    await expect(
+      fetchBytesWithRange("http://local/asset", 8, 11),
+    ).rejects.toThrow("unexpected Content-Range");
+
+    // Oversized body without Content-Range must be rejected.
+    vi.stubGlobal(
+      "fetch",
+      async () =>
+        new Response(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]), { status: 206 }),
+    );
+    await expect(
+      fetchBytesWithRange("http://local/asset", 8, 11),
+    ).rejects.toThrow("exceeds requested");
+    vi.unstubAllGlobals();
+  });
+
+  it("aborts in-flight requests on generation change and retries once on transient 5xx (P1-3)", async () => {
+    const bytes = makeSourceBytes(stereoRamp());
+    let aborted = false;
+    let resolveBlocked!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      resolveBlocked = resolve;
+    });
+    const fetcher = new RangedPcmFetcher({
+      url: "memory://source",
+      channelCount: CHANNELS,
+      fetchBytes: async (_url, start, end, signal) => {
+        if (signal) {
+          signal.addEventListener("abort", () => {
+            aborted = true;
+            resolveBlocked();
+          });
+        }
+        await blocked;
+        if (signal?.aborted) {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          throw err;
+        }
+        return applyRange(bytes, start, end);
+      },
+    });
+    fetcher.setGeneration(1);
+    const pending = fetcher.fetchRange(0, 32);
+    fetcher.setGeneration(2);
+    await expect(pending).rejects.toBeInstanceOf(StaleGenerationError);
+    expect(aborted).toBe(true);
+
+    // Transient 503 retries once and succeeds.
+    let attempts = 0;
+    const retryFetcher = new RangedPcmFetcher({
+      url: "memory://source",
+      channelCount: CHANNELS,
+      fetchBytes: async (_url, start, end) => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error("HTTP 503");
+        }
+        return applyRange(bytes, start, end);
+      },
+    });
+    retryFetcher.setGeneration(1);
+    const chunk = await retryFetcher.fetchRange(0, 32);
+    expect(attempts).toBe(2);
+    expect(chunk.frames).toBe(32);
+  });
 });
 
 describe("PcmSource implementations", () => {
@@ -255,5 +353,53 @@ describe("PcmSource implementations", () => {
     const pending = source.fetchRange(0, 32);
     source.dispose();
     await expect(pending).rejects.toThrow("fetch source disposed");
+  });
+
+  it("falls back to DirectPcmSource when worker fires onerror or times out during init", async () => {
+    let terminated = false;
+    const errorSource = await createPcmSource({
+      url: "memory://source",
+      channelCount: CHANNELS,
+      fetchBytes: async (_url, start, end) => applyRange(bytes, start, end),
+      workerFactory: () => {
+        const stub = {
+          onmessage: null as ((event: { data: unknown }) => void) | null,
+          onerror: null as
+            ((event: { message?: string; error?: unknown }) => void) | null,
+          postMessage: () => {
+            queueMicrotask(() =>
+              stub.onerror?.({ message: "module load failed" }),
+            );
+          },
+          terminate: () => {
+            terminated = true;
+          },
+        };
+        return stub;
+      },
+    });
+    expect(terminated).toBe(true);
+    expect(errorSource).toBeInstanceOf(DirectPcmSource);
+    errorSource.setGeneration(1);
+    const chunk = await errorSource.fetchRange(0, 32);
+    expect(chunk.frames).toBe(32);
+
+    let timedOutTerminated = false;
+    const timeoutSource = await createPcmSource({
+      url: "memory://source",
+      channelCount: CHANNELS,
+      fetchBytes: async (_url, start, end) => applyRange(bytes, start, end),
+      workerInitTimeoutMs: 15,
+      workerFactory: () => ({
+        onmessage: null,
+        onerror: null,
+        postMessage: () => undefined,
+        terminate: () => {
+          timedOutTerminated = true;
+        },
+      }),
+    });
+    expect(timedOutTerminated).toBe(true);
+    expect(timeoutSource).toBeInstanceOf(DirectPcmSource);
   });
 });

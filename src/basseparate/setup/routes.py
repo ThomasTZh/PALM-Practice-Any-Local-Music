@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping
 from typing import Any, Literal
 
@@ -93,12 +94,59 @@ class SetupSkipRequest(BaseModel):
     skip: bool = True
 
 
+_SETUP_SUBMIT_LOCK = threading.Lock()
+_ACTIVE_JOB_STATES = frozenset({"queued", "running"})
+_ACTIVE_JOB_SIGNATURES: dict[tuple[int, str], tuple[tuple[str, object], ...]] = {}
+
+
+def _job_signature(params: Mapping[str, Any]) -> tuple[tuple[str, object], ...]:
+    normalized: list[tuple[str, object]] = []
+    for key in sorted(params):
+        if key == "accepted_model_ids":
+            continue
+        value = params[key]
+        if isinstance(value, (list, tuple, set, frozenset)):
+            normalized.append((key, tuple(sorted({str(item) for item in value}))))
+        else:
+            normalized.append((key, value))
+    return tuple(normalized)
+
+
 def _submit(jobs: JobManager, kind: str, params: dict[str, Any]) -> dict[str, Any]:
-    try:
-        job = jobs.submit(kind, params)
-    except KeyError as error:
-        raise HTTPException(status_code=500, detail="setup jobs are not installed") from error
-    return job.to_dict()
+    manager_id = id(jobs)
+    signature = _job_signature(params)
+    with _SETUP_SUBMIT_LOCK:
+        active_ids: set[str] = set()
+        for existing in jobs.list():
+            if existing.state in _ACTIVE_JOB_STATES:
+                active_ids.add(existing.id)
+                if existing.kind == kind:
+                    if jobs.is_cancel_requested(existing.id):
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail=(
+                                "Previous setup job is still cancelling. Wait a moment and retry."
+                            ),
+                        )
+                    existing_sig = _ACTIVE_JOB_SIGNATURES.get((manager_id, existing.id))
+                    if existing_sig == signature:
+                        return existing.to_dict()
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=(
+                            "Another setup job is already in progress. "
+                            "Wait for it to finish or cancel it first."
+                        ),
+                    )
+        for key in list(_ACTIVE_JOB_SIGNATURES):
+            if key[0] == manager_id and key[1] not in active_ids:
+                _ACTIVE_JOB_SIGNATURES.pop(key, None)
+        try:
+            job = jobs.submit(kind, params)
+        except KeyError as error:
+            raise HTTPException(status_code=500, detail="setup jobs are not installed") from error
+        _ACTIVE_JOB_SIGNATURES[(manager_id, job.id)] = signature
+        return job.to_dict()
 
 
 def install(app: Any) -> None:

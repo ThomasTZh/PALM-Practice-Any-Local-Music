@@ -1,8 +1,12 @@
 FFmpeg / FFprobe managed media licence record
 ===========================================
 
-These binaries are downloaded by setup only after explicit media-tool consent.
-They are not committed or bundled in any release asset.
+Linux binaries are downloaded by setup only after explicit media-tool consent
+and are never bundled in Linux release assets (Martin Riedl's Linux build sets
+--enable-nonfree). Packaged Windows and macOS releases bundle redistributable
+GPL-3.0-or-later FFmpeg/FFprobe 9.0.2 builds with corresponding source archives
+under licenses/bundled-tools/sources/; source checkouts and fallback setups
+download the pinned binaries below after explicit consent.
 
 Linux x86_64 pins (Martin Riedl build 1789931100_9.0.2)
   ffmpeg.zip  https://ffmpeg.martin-riedl.de/download/linux/amd64/1789931100_9.0.2/ffmpeg.zip

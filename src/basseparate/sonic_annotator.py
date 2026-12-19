@@ -29,6 +29,7 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 
+from basseparate import platform_support
 from basseparate.analysis_backend import (
     TAIL_PADDING_SECONDS,
     AnalysisBackendError,
@@ -362,6 +363,18 @@ class SonicAnnotatorBackend:
         if not os.access(self.binary, os.X_OK):
             raise SonicAnnotatorUnavailable(f"Sonic Annotator is not executable: {self.binary}")
 
+    def _plugin_quarantine_hint(self, detail: str = "") -> str:
+        suffix = platform_support.plugin_suffix()
+        candidates: list[Path] = []
+        for directory in self.plugin_paths:
+            if directory.is_dir():
+                candidates.extend(sorted(directory.glob(f"*{suffix}")))
+        for candidate in candidates:
+            hint = platform_support.macos_quarantine_hint(candidate, detail=detail)
+            if hint:
+                return hint
+        return platform_support.macos_quarantine_hint(self.binary, detail=detail)
+
     def discover_plugins(self) -> ResolvedPlugins:
         """Run ``sonic-annotator --list`` and resolve the four transforms."""
         if self._resolved is not None:
@@ -377,11 +390,26 @@ class SonicAnnotatorBackend:
                 check=False,
                 **hidden_process_kwargs(),
             )
+        except OSError as error:
+            hint = platform_support.macos_quarantine_hint(
+                self.binary,
+                permission_error=isinstance(error, PermissionError),
+                detail=str(error),
+            )
+            raise SonicCommandError(
+                f"sonic-annotator --list could not be started: {error}{hint}"
+            ) from error
         except subprocess.TimeoutExpired as error:
             raise SonicTimeout("sonic-annotator --list timed out") from error
         if result.returncode != 0:
+            detail = _tail(result.stderr)
+            hint = platform_support.macos_quarantine_hint(
+                self.binary,
+                returncode=result.returncode,
+                detail=detail,
+            )
             raise SonicCommandError(
-                f"sonic-annotator --list failed: {_tail(result.stderr) or 'unknown error'}"
+                f"sonic-annotator --list failed: {detail or 'unknown error'}{hint}"
             )
         available: list[SonicPlugin] = []
         for line in result.stdout.splitlines():
@@ -389,7 +417,12 @@ class SonicAnnotatorBackend:
             if len(parts) >= 4 and parts[0] == "vamp":
                 available.append(SonicPlugin(parts[1], parts[2], parts[3]))
         if not available:
-            raise SonicPluginError("sonic-annotator --list returned no Vamp transforms")
+            detail = _tail(result.stderr)
+            hint = self._plugin_quarantine_hint(detail)
+            suffix = f" ({detail})" if detail else ""
+            raise SonicPluginError(
+                f"sonic-annotator --list returned no Vamp transforms{suffix}{hint}"
+            )
         chord = _choose(available, "chordino", "simplechord")
         key = _choose(available, "qm-keydetector", "key")
         beats = _choose(available, "qm-barbeattracker", "beats")
@@ -407,10 +440,14 @@ class SonicAnnotatorBackend:
                 )
                 if plugin is None
             ]
+            detail = _tail(result.stderr)
+            hint = self._plugin_quarantine_hint(detail)
+            suffix = f" ({detail})" if detail else ""
             raise SonicPluginError(
                 "required Vamp plugins are missing from sonic-annotator --list: "
                 + ", ".join(missing)
                 + f". Install 'Vamp Plugin Pack' with PALM Setup under {self.tools_root}."
+                + f"{suffix}{hint}"
             )
         self._resolved = ResolvedPlugins(
             chord=chord,
@@ -437,12 +474,25 @@ class SonicAnnotatorBackend:
                 check=False,
                 **hidden_process_kwargs(),
             )
-        except (OSError, subprocess.TimeoutExpired) as error:
+        except OSError as error:
+            hint = platform_support.macos_quarantine_hint(
+                self.binary,
+                permission_error=isinstance(error, PermissionError),
+                detail=str(error),
+            )
+            raise SonicCommandError(f"cannot query plugin skeleton: {error}{hint}") from error
+        except subprocess.TimeoutExpired as error:
             raise SonicCommandError(f"cannot query plugin skeleton: {error}") from error
         if result.returncode != 0 or not result.stdout.strip():
+            detail = _tail(result.stderr)
+            hint = platform_support.macos_quarantine_hint(
+                self.binary,
+                returncode=result.returncode,
+                detail=detail,
+            )
             raise SonicCommandError(
                 f"sonic-annotator -s failed for {plugin.transform}: "
-                f"{_tail(result.stderr) or f'exit {result.returncode}'}"
+                f"{detail or f'exit {result.returncode}'}{hint}"
             )
         self._skeletons[plugin.transform] = result.stdout
         return result.stdout
@@ -502,14 +552,25 @@ class SonicAnnotatorBackend:
         if on_progress is not None:
             on_progress(fraction, stage)
         with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-            process = subprocess.Popen(
-                command,
-                stdout=stdout,
-                stderr=stderr,
-                env=self._env(),
-                shell=False,
-                **hidden_process_kwargs(),
-            )
+            try:
+                process = subprocess.Popen(
+                    command,
+                    stdout=stdout,
+                    stderr=stderr,
+                    env=self._env(),
+                    shell=False,
+                    start_new_session=platform_support.POSIX and not platform_support.WINDOWS,
+                    **hidden_process_kwargs(),
+                )
+            except OSError as error:
+                hint = platform_support.macos_quarantine_hint(
+                    self.binary,
+                    permission_error=isinstance(error, PermissionError),
+                    detail=str(error),
+                )
+                raise SonicCommandError(
+                    f"sonic-annotator could not be started for {plugin.transform}: {error}{hint}"
+                ) from error
             deadline = time.monotonic() + self.timeout_seconds
             while process.poll() is None:
                 if is_cancelled is not None and is_cancelled():
@@ -525,9 +586,14 @@ class SonicAnnotatorBackend:
             stderr.seek(0)
             detail = _tail(stderr.read().decode("utf-8", "replace"))
         if process.returncode != 0:
+            hint = platform_support.macos_quarantine_hint(
+                self.binary,
+                returncode=process.returncode,
+                detail=detail,
+            )
             raise SonicCommandError(
                 f"sonic-annotator failed for {plugin.transform}: "
-                f"{detail or f'exit {process.returncode}'}"
+                f"{detail or f'exit {process.returncode}'}{hint}"
             )
 
     def analyze(
@@ -626,6 +692,19 @@ class SonicAnnotatorBackend:
                     csv_paths["mode"], default_columns=("time", "values", "label")
                 )
                 key_feature_map["mode"] = [_row(row) for row in mode_rows]
+            beats_ttl: Path | None = None
+            bars_ttl: Path | None = None
+            if bpb != 4:
+                beats_ttl = root / "beats.ttl"
+                beats_ttl.write_text(
+                    _bpb_transform(self.plugin_skeleton(resolved.beats), bpb),
+                    encoding="utf-8",
+                )
+                bars_ttl = root / "bars.ttl"
+                bars_ttl.write_text(
+                    _bpb_transform(self.plugin_skeleton(resolved.bars), bpb),
+                    encoding="utf-8",
+                )
             self._run(
                 resolved.beats,
                 beats_path,
@@ -634,6 +713,7 @@ class SonicAnnotatorBackend:
                 stage="Sonic Annotator: beats",
                 on_progress=on_progress,
                 fraction=0.6,
+                transform_path=beats_ttl,
             )
             self._run(
                 resolved.bars,
@@ -643,6 +723,7 @@ class SonicAnnotatorBackend:
                 stage="Sonic Annotator: bars",
                 on_progress=on_progress,
                 fraction=0.8,
+                transform_path=bars_ttl,
             )
             if on_progress is not None:
                 on_progress(0.9, "Sonic Annotator: parsing CSV")
@@ -716,6 +797,18 @@ def _chordino_transform(skeleton: str) -> str:
     return updated
 
 
+def _bpb_transform(skeleton: str, bpb: int) -> str:
+    """Bind the requested beats-per-bar value on a host-generated bar/beat skeleton."""
+    pattern = re.compile(
+        r'(vamp:identifier "bpb"\s*\][^;]*;\s*vamp:value ")[^"]+("\^\^xsd:float)',
+        re.DOTALL,
+    )
+    updated, count = pattern.subn(rf"\g<1>{int(bpb)}\g<2>", skeleton)
+    if count != 1:
+        raise SonicParseError("qm-barbeattracker skeleton does not expose the bpb parameter")
+    return updated
+
+
 def _choose(available: Sequence[SonicPlugin], plugin: str, output: str) -> SonicPlugin | None:
     matches = [item for item in available if item.plugin == plugin and item.output == output]
     if not matches:
@@ -757,11 +850,4 @@ def _tail(text: str, limit: int = STDERR_TAIL_BYTES) -> str:
 
 
 def _terminate(process: subprocess.Popen[bytes]) -> None:
-    if process.poll() is not None:
-        return
-    process.terminate()
-    try:
-        process.wait(timeout=TERMINATION_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
+    platform_support.terminate_subprocess_tree(process, grace_seconds=TERMINATION_GRACE_SECONDS)

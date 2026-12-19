@@ -32,17 +32,28 @@ from pathlib import Path
 from types import FrameType
 from typing import IO, Any
 from urllib.parse import urlsplit
-from urllib.request import urlopen
+from urllib.request import ProxyHandler, build_opener
 
-from basseparate.config import DataPaths, RuntimePathError, RuntimePaths, runtime_paths
+from basseparate import __version__
+from basseparate.config import (
+    DataPaths,
+    RuntimePathError,
+    RuntimePaths,
+    runtime_build_id,
+    runtime_paths,
+)
 from basseparate.doctor import DoctorLayout, diagnose
 from basseparate.platform_support import (
     FileLock,
     hidden_process_kwargs,
+    macos_quarantine_hint,
     process_command,
     process_is_alive,
     signal_process,
 )
+from basseparate.setup.recovery import cleanup_abandoned_staging
+
+_LOOPBACK_OPENER = build_opener(ProxyHandler({}))
 
 LOOPBACK_HOST = "127.0.0.1"
 DEFAULT_PORT = 0
@@ -128,9 +139,10 @@ class RunState:
     mode: str
     app_root: str
     data_root: str
+    build_id: str = ""
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "version": STATE_VERSION,
             "url": self.url,
             "port": self.port,
@@ -141,6 +153,9 @@ class RunState:
             "app_root": self.app_root,
             "data_root": self.data_root,
         }
+        if self.build_id:
+            payload["build_id"] = self.build_id
+        return payload
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> RunState:
@@ -155,12 +170,15 @@ class RunState:
         mode = payload.get("mode")
         app_root = payload.get("app_root")
         data_root = payload.get("data_root")
+        build_id = payload.get("build_id", "")
         if not isinstance(url, str) or not isinstance(started_at, str):
             raise ValueError("run state has an invalid url or started_at")
         if not isinstance(mode, str) or not isinstance(app_root, str):
             raise ValueError("run state has an invalid mode or app_root")
         if not isinstance(data_root, str):
             raise ValueError("run state has an invalid data_root")
+        if not isinstance(build_id, str):
+            raise ValueError("run state has an invalid build_id")
         if (
             not isinstance(port, int)
             or not isinstance(pid, int)
@@ -176,6 +194,7 @@ class RunState:
             mode=mode,
             app_root=app_root,
             data_root=data_root,
+            build_id=build_id,
         )
 
 
@@ -233,6 +252,7 @@ def inspect_run_state(
             "basseparate.launcher" in launcher_command
             or "basseparate/launcher.py" in launcher_command
             or "/bin/palm" in launcher_command
+            or "/Contents/MacOS/palm" in launcher_command
         )
     )
     return RunStateHealth(
@@ -490,6 +510,31 @@ class InstanceLock:
         self.release()
 
 
+def open_url_in_browser(url: str) -> bool:
+    """Open ``url`` in the default browser.
+
+    On macOS, invoke ``/usr/bin/open`` directly rather than Python 3.11's
+    ``webbrowser`` AppleScript (``osascript``) backend, which can trigger
+    MDM/TCC blocks on macOS Sonoma and Sequoia.
+    """
+    if sys.platform == "darwin":
+        open_bin = "/usr/bin/open" if Path("/usr/bin/open").is_file() else shutil.which("open")
+        if open_bin:
+            try:
+                completed = subprocess.run(
+                    [open_bin, url],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                    timeout=15,
+                )
+                return completed.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                return False
+    return bool(webbrowser.open(url))
+
+
 def launcher_environment(
     runtime: RuntimePaths,
     *,
@@ -497,12 +542,18 @@ def launcher_environment(
 ) -> dict[str, str]:
     """Environment the server child must inherit, including packaged roots."""
     environment = dict(os.environ if base is None else base)
+    environment.pop("PYTHONEXECUTABLE", None)
+    environment.pop("PYTHONUSERBASE", None)
+    environment.pop("TCL_LIBRARY", None)
+    environment.pop("TK_LIBRARY", None)
     environment["PALM_MODE"] = runtime.mode
     environment["PALM_APP_ROOT"] = str(runtime.app_root)
     environment["PALM_DATA_DIR"] = str(runtime.data_root)
     environment["BASSEPARATE_DATA_DIR"] = str(runtime.data_root)
-    # Packaged app roots are read-only; never let imports create __pycache__.
+    # Packaged app roots are read-only; never let imports create __pycache__
+    # or let host user-site packages shadow bundled dependencies.
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    environment["PYTHONNOUSERSITE"] = "1"
     if runtime.packaged:
         source = runtime.app_root / "src"
         if source.is_dir():
@@ -520,7 +571,12 @@ def build_server_command(
     python: Path | None = None,
 ) -> list[str]:
     """The existing CLI server command; no server logic is reimplemented here."""
-    executable = Path(python) if python is not None else Path(sys.executable)
+    if python is not None:
+        executable = Path(python)
+    elif runtime.packaged and runtime.bundled_python.is_file():
+        executable = runtime.bundled_python
+    else:
+        executable = Path(sys.executable)
     return [
         str(executable),
         "-m",
@@ -709,20 +765,28 @@ class Launcher:
         self._should_open_browser = open_browser
         self.startup_timeout = startup_timeout
         self.state_timeout = state_timeout
-        self._browser_open = browser_open if browser_open is not None else webbrowser.open
+        self._browser_open = browser_open if browser_open is not None else open_url_in_browser
         self._popen_factory = popen_factory if popen_factory is not None else subprocess.Popen
         self._sleep = sleep
         self._stream = stream
         self._lock = InstanceLock(paths)
         self._server: subprocess.Popen[str] | None = None
+        self._server_executable: str | None = None
+        self._adopted_server_pid: int | None = None
         self._server_log: IO[str] | None = None
+        self._pump_thread: threading.Thread | None = None
         self._owns_instance = False
         self._browser_opened = False
         self._stop = threading.Event()
         self._url_event = threading.Event()
+        self._state_lock = threading.RLock()
         self._url: str | None = None
         self._signum: int | None = None
         self._previous_handlers: dict[int, Any] = {}
+
+    def request_stop(self) -> None:
+        """Signal any in-flight startup to abort promptly without mutating state."""
+        self._stop.set()
 
     def _open_browser(self, url: str) -> bool:
         if not self._should_open_browser:
@@ -734,9 +798,12 @@ class Launcher:
             return False
 
     def _write_log(self, line: str) -> None:
-        if self._server_log is not None:
-            self._server_log.write(line)
-            self._server_log.flush()
+        with self._state_lock:
+            log = self._server_log
+            if log is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    log.write(line)
+                    log.flush()
 
     def _pump(self, stream: IO[str]) -> None:
         try:
@@ -756,9 +823,17 @@ class Launcher:
             stream.close()
 
     def _start_server(self) -> subprocess.Popen[str]:
+        if self._stop.is_set():
+            raise LauncherError("launcher stopped during startup")
         command = build_server_command(self.paths.runtime, port=self.port)
+        self._server_executable = command[0] if command else str(self.paths.runtime.bundled_python)
         environment = launcher_environment(self.paths.runtime)
-        self._server_log = self.paths.server_log.open("a", encoding="utf-8")
+        server_log = self.paths.server_log.open("a", encoding="utf-8")
+        with self._state_lock:
+            if self._stop.is_set():
+                server_log.close()
+                raise LauncherError("launcher stopped during startup")
+            self._server_log = server_log
         try:
             process = self._popen_factory(
                 command,
@@ -771,23 +846,61 @@ class Launcher:
                 **hidden_process_kwargs(),
             )
         except OSError as error:
-            self._server_log.close()
-            self._server_log = None
-            raise LauncherError(f"cannot start the server: {error}") from error
-        self._server = process
+            with self._state_lock:
+                if self._server_log is server_log:
+                    self._server_log = None
+                server_log.close()
+            hint = macos_quarantine_hint(
+                self._server_executable,
+                permission_error=isinstance(error, PermissionError),
+                detail=str(error),
+            )
+            raise LauncherError(f"cannot start the server: {error}{hint}") from error
+        with self._state_lock:
+            self._server = process
+            stopped = self._stop.is_set()
+        if stopped:
+            raise LauncherError("launcher stopped during startup")
         if process.stdout is None:
             raise LauncherError("the server child exposed no stdout")
-        threading.Thread(
+        pump_thread = threading.Thread(
             target=self._pump, args=(process.stdout,), name="palm-server-log", daemon=True
-        ).start()
+        )
+        self._pump_thread = pump_thread
+        pump_thread.start()
         return process
 
     def _wait_for_url(self) -> str:
-        if not self._url_event.wait(self.startup_timeout):
-            raise LauncherError(
-                f"the server did not print a bootstrap URL within {self.startup_timeout:.0f}s; "
-                f"see {self.paths.server_log}"
-            )
+        deadline = time.monotonic() + self.startup_timeout
+        while True:
+            if self._url_event.is_set():
+                break
+            if self._stop.is_set():
+                raise LauncherError("launcher stopped during startup")
+            with self._state_lock:
+                process = self._server
+                pump_thread = self._pump_thread
+            if (
+                process is not None
+                and process.poll() is not None
+                and (pump_thread is None or not pump_thread.is_alive())
+                and not self._url_event.is_set()
+            ):
+                hint = macos_quarantine_hint(
+                    self._server_executable or self.paths.runtime.bundled_python,
+                    returncode=process.returncode,
+                )
+                raise LauncherError(
+                    f"the server exited with code {process.returncode} before startup completed; "
+                    f"see {self.paths.server_log}{hint}"
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise LauncherError(
+                    f"the server did not print a bootstrap URL within {self.startup_timeout:.0f}s; "
+                    f"see {self.paths.server_log}"
+                )
+            self._url_event.wait(min(0.05, remaining))
         if self._url is None:  # pragma: no cover - event implies URL
             raise LauncherError("the server URL was not recorded")
         return self._url
@@ -809,6 +922,7 @@ class Launcher:
             mode=self.paths.runtime.mode,
             app_root=str(self.paths.runtime.app_root),
             data_root=str(self.paths.runtime.data_root),
+            build_id=runtime_build_id(self.paths.runtime),
         )
         write_run_state(self.paths.state_file, state)
         return state
@@ -819,10 +933,14 @@ class Launcher:
         forward_signal(self._server, signum)
 
     def _install_signal_handlers(self) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            return
         for signum in (signal.SIGINT, signal.SIGTERM):
             self._previous_handlers[signum] = signal.signal(signum, self._handle_signal)
 
     def _restore_signal_handlers(self) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            return
         for signum, handler in self._previous_handlers.items():
             if handler is not None:
                 signal.signal(signum, handler)
@@ -831,6 +949,12 @@ class Launcher:
     def _wait_for_exit(self) -> int:
         process = self._server
         if process is None:
+            adopted = self._adopted_server_pid
+            if adopted is None:
+                return 0
+            while process_is_alive(adopted):
+                if self._stop.wait(0.1):
+                    break
             return 0
         while process.poll() is None:
             if self._stop.wait(0.1):
@@ -845,8 +969,29 @@ class Launcher:
             return 0
         return process.returncode if process.returncode is not None else 0
 
+    def is_alive(self) -> bool:
+        """Return whether the managed or adopted server process is still alive."""
+        if self._stop.is_set():
+            return False
+        with self._state_lock:
+            process = self._server
+            adopted = self._adopted_server_pid
+            url = self._url
+        if process is not None:
+            return process.poll() is None
+        if adopted is not None:
+            return process_is_alive(adopted)
+        if url is not None:
+            return health_url(url, timeout=0.5)
+        return False
+
     def _cleanup(self) -> None:
-        process = self._server
+        with self._state_lock:
+            process = self._server
+            adopted = self._adopted_server_pid
+            self._server = None
+            self._adopted_server_pid = None
+            owned = self._owns_instance
         if process is not None and process.poll() is None:
             forward_signal(process, signal.SIGTERM)
             try:
@@ -854,12 +999,17 @@ class Launcher:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
-        self.paths.state_file.unlink(missing_ok=True)
-        if self._server_log is not None:
-            self._server_log.close()
-            self._server_log = None
-        self._lock.release()
-        self._owns_instance = False
+        elif adopted is not None and process_is_alive(adopted):
+            _terminate(adopted, "server", timeout=SHUTDOWN_GRACE_SECONDS, sleep=self._sleep)
+        with self._state_lock:
+            if owned or process is not None or adopted is not None:
+                self.paths.state_file.unlink(missing_ok=True)
+            if self._server_log is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    self._server_log.close()
+                self._server_log = None
+            self._lock.release()
+            self._owns_instance = False
         self._restore_signal_handlers()
 
     def _report_running(self) -> int:
@@ -885,6 +1035,8 @@ class Launcher:
         URL and leave ownership false. The control window and terminal runner
         both use this operation.
         """
+        if self._stop.is_set():
+            raise LauncherError("launcher stopped before startup")
         try:
             self.paths.ensure()
         except (OSError, RuntimePathError) as error:
@@ -897,16 +1049,101 @@ class Launcher:
                 raise LauncherError("another instance is starting; retry in a moment")
             self._url = state.url
             return state.url
-        self._owns_instance = True
-        self._install_signal_handlers()
-        log = self.paths.launcher_log.open("a", encoding="utf-8")
-        log.write(
-            f"{utc_now()} starting mode={self.paths.runtime.mode} "
-            f"app={self.paths.runtime.app_root} data={self.paths.runtime.data_root}\n"
-        )
-        log.flush()
-        log.close()
+        with self._state_lock:
+            self._owns_instance = True
         try:
+            self._install_signal_handlers()
+            expected_app_root = str(self.paths.runtime.app_root)
+            expected_data_root = str(self.paths.runtime.data_root)
+            expected_build_id = runtime_build_id(self.paths.runtime)
+            existing = read_run_state(self.paths.state_file)
+            if existing is not None:
+                existing_health = inspect_run_state(existing)
+                if existing_health.server_valid:
+                    state_matches = (
+                        existing.mode == self.paths.runtime.mode
+                        and existing.app_root == expected_app_root
+                        and existing.data_root == expected_data_root
+                        and (not existing.build_id or existing.build_id == expected_build_id)
+                    )
+                    payload: dict[str, Any] | None = None
+                    if state_matches:
+                        for attempt in range(2):
+                            payload = health_payload(existing.url, timeout=0.75)
+                            if payload is not None:
+                                break
+                            if attempt == 0:
+                                self._sleep(0.2)
+                    payload_matches = (
+                        payload is not None
+                        and ("version" not in payload or payload.get("version") == __version__)
+                        and (
+                            "app_root" not in payload
+                            or payload.get("app_root") == expected_app_root
+                        )
+                        and (
+                            "data_root" not in payload
+                            or payload.get("data_root") == expected_data_root
+                        )
+                        and (
+                            "build_id" not in payload
+                            or payload.get("build_id") == expected_build_id
+                        )
+                    )
+                    if state_matches and payload_matches:
+                        # Adopt a healthy server orphaned by a prior Force Quit / crash
+                        # only when app root, version, and build identity all match.
+                        with self._state_lock:
+                            self._adopted_server_pid = existing.pid
+                            self._url = existing.url
+                        adopted_state = RunState(
+                            url=existing.url,
+                            port=existing.port,
+                            pid=existing.pid,
+                            launcher_pid=os.getpid(),
+                            started_at=existing.started_at,
+                            mode=self.paths.runtime.mode,
+                            app_root=expected_app_root,
+                            data_root=expected_data_root,
+                            build_id=expected_build_id,
+                        )
+                        write_run_state(self.paths.state_file, adopted_state)
+                        with self.paths.launcher_log.open("a", encoding="utf-8") as log:
+                            log.write(
+                                f"{utc_now()} adopted live server pid={existing.pid} "
+                                f"url={existing.url} build={expected_build_id}\n"
+                            )
+                            log.flush()
+                        print(f"palm: adopted running server at {existing.url}")
+                        return existing.url
+                    reason = (
+                        "app version/location changed"
+                        if not state_matches or (payload is not None and not payload_matches)
+                        else "server did not pass health check"
+                    )
+                    with self.paths.launcher_log.open("a", encoding="utf-8") as log:
+                        log.write(
+                            f"{utc_now()} stopping orphaned server pid={existing.pid} ({reason})\n"
+                        )
+                        log.flush()
+                    _terminate(
+                        existing.pid,
+                        "server",
+                        timeout=SHUTDOWN_GRACE_SECONDS,
+                        sleep=self._sleep,
+                    )
+                self.paths.state_file.unlink(missing_ok=True)
+            recovered = cleanup_abandoned_staging(self.paths.runtime)
+            if any(recovered.values()):
+                with self.paths.launcher_log.open("a", encoding="utf-8") as log:
+                    log.write(f"{utc_now()} startup recovery: {recovered}\n")
+                    log.flush()
+            with self.paths.launcher_log.open("a", encoding="utf-8") as log:
+                log.write(
+                    f"{utc_now()} starting mode={self.paths.runtime.mode} "
+                    f"app={self.paths.runtime.app_root} data={self.paths.runtime.data_root}\n"
+                )
+                log.flush()
             self._start_server()
             url = self._wait_for_url()
             self._write_running_state(url)
@@ -929,7 +1166,9 @@ class Launcher:
     def stop(self) -> None:
         """Stop this instance and remove its state; safe to call repeatedly."""
         self._stop.set()
-        forward_signal(self._server, signal.SIGTERM)
+        with self._state_lock:
+            process = self._server
+        forward_signal(process, signal.SIGTERM)
         self._cleanup()
 
     def run(self) -> int:
@@ -961,6 +1200,8 @@ class LauncherController:
         self,
         paths: LauncherPaths,
         *,
+        port: int = DEFAULT_PORT,
+        open_browser: bool = True,
         launcher_factory: Callable[..., Launcher] = Launcher,
         health_check: Callable[[str], bool] | None = None,
         browser_open: Callable[[str], bool] | None = None,
@@ -968,18 +1209,26 @@ class LauncherController:
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.paths = paths
-        self._launcher = launcher_factory(paths, open_browser=False)
+        self.port = port
+        self._should_open_browser = open_browser
+        self._launcher = launcher_factory(paths, port=port, open_browser=False)
         self._health_check = health_check or health_url
-        self._browser_open = browser_open or webbrowser.open
+        self._browser_open = browser_open or open_url_in_browser
         self._health_timeout = health_timeout
         self._sleep = sleep
         self._url: str | None = None
         self._browser_opened = False
         self._started = False
+        self._stop_requested = threading.Event()
+        self._lock = threading.RLock()
 
     @property
     def url(self) -> str | None:
         return self._url
+
+    @property
+    def owns_instance(self) -> bool:
+        return bool(getattr(self._launcher, "owns_instance", True))
 
     @property
     def log_path(self) -> Path:
@@ -990,6 +1239,8 @@ class LauncherController:
             return False
         deadline = time.monotonic() + self._health_timeout
         while True:
+            if self._stop_requested.is_set():
+                return False
             if self._health_check(self._url):
                 return True
             if time.monotonic() >= deadline:
@@ -999,15 +1250,24 @@ class LauncherController:
     def start(self) -> str:
         if self._started and self._url is not None:
             return self._url
+        if self._stop_requested.is_set():
+            raise LauncherError("launcher stopped before startup")
         self._url = self._launcher.start()
+        if self._stop_requested.is_set():
+            if self._launcher.owns_instance:
+                self._launcher.stop()
+            raise LauncherError("launcher stopped during startup")
         if not self._wait_health():
-            self._launcher.stop()
+            if self._launcher.owns_instance:
+                self._launcher.stop()
+            if self._stop_requested.is_set():
+                raise LauncherError("launcher stopped during startup")
             raise LauncherError(
                 f"the server did not become healthy within {self._health_timeout:.0f}s; "
                 f"see {self.paths.server_log}"
             )
         self._started = True
-        if not self._browser_opened:
+        if self._should_open_browser and not self._browser_opened:
             try:
                 self._browser_open(self._url)
             except OSError as error:
@@ -1055,20 +1315,45 @@ class LauncherController:
     def open_logs(self) -> Path:
         return self.paths.logs_root
 
+    def is_alive(self) -> bool:
+        if not self._started:
+            return False
+        launcher_alive = getattr(self._launcher, "is_alive", None)
+        if callable(launcher_alive):
+            return bool(launcher_alive())
+        return self._url is not None and self._health_check(self._url)
+
     def stop(self) -> None:
-        if self._launcher.owns_instance:
-            self._launcher.stop()
-        self._started = False
+        self._stop_requested.set()
+        request_stop = getattr(self._launcher, "request_stop", None)
+        if callable(request_stop):
+            request_stop()
+        with self._lock:
+            if self._launcher.owns_instance:
+                self._launcher.stop()
+            self._started = False
+
+
+def loopback_urlopen(url: str, *, timeout: float = 1.0) -> Any:
+    """Open a local loopback URL directly without consulting OS/env HTTP proxies."""
+    return _LOOPBACK_OPENER.open(url, timeout=timeout)
+
+
+def health_payload(url: str, *, timeout: float = 1.0) -> dict[str, Any] | None:
+    """Return the parsed /api/health JSON payload when healthy, else None."""
+    try:
+        with loopback_urlopen(url.rstrip("/") + "/api/health", timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    if isinstance(payload, dict) and payload.get("status") == "ok":
+        return payload
+    return None
 
 
 def health_url(url: str, *, timeout: float = 1.0) -> bool:
     """Return whether the local server reports a healthy API."""
-    try:
-        with urlopen(url.rstrip("/") + "/api/health", timeout=timeout) as response:  # noqa: S310
-            payload = json.loads(response.read().decode("utf-8"))
-    except (OSError, ValueError, json.JSONDecodeError):
-        return False
-    return isinstance(payload, dict) and payload.get("status") == "ok"
+    return health_payload(url, timeout=timeout) is not None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1136,7 +1421,26 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _show_macos_window_error(log_path: Path) -> None:
+    """Show a native macOS modal alert without opening Terminal.app."""
+    os.environ["PALM_GUI_ALERT_SHOWN"] = "1"
+    if os.environ.get("PALM_NO_GUI_ALERT"):
+        return
+    osascript = shutil.which("osascript")
+    if osascript is None:
+        return
+    safe_path = str(log_path).replace("\\", "\\\\").replace('"', '\\"')
+    script = (
+        'display alert "PALM could not open its control window" '
+        f'message "See {safe_path} for details." as critical'
+    )
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        subprocess.run([osascript, "-e", script], check=False, timeout=30)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    # Clear embedded-launcher bootstrap hint so child virtualenvs never inherit it.
+    os.environ.pop("PYTHONEXECUTABLE", None)
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     args = parser.parse_args(raw_argv)
@@ -1162,14 +1466,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         or os.environ.get("WAYLAND_DISPLAY")
         or sys.platform in {"darwin", "win32"}
     )
+    env_browser = os.environ.get("PALM_OPEN_BROWSER", "").strip().lower()
+    open_browser = not args.no_browser and env_browser not in {"0", "false", "no", "off"}
     want_window = args.window or (not args.console and not sys.stdin.isatty() and graphical)
     if want_window:
         from basseparate.control import run_control
 
-        result = run_control(paths)
+        result = run_control(paths, port=args.port, open_browser=open_browser)
         if result is not None:
             return result
-        # Tk/display unavailable: fall through to terminal/headless fallback.
+        if args.window:
+            paths.ensure()
+            with (
+                contextlib.suppress(OSError),
+                paths.launcher_log.open("a", encoding="utf-8") as handle,
+            ):
+                handle.write(f"{utc_now()} control window unavailable under --window\n")
+            print(
+                f"palm: could not open the control window; see {paths.launcher_log} for details.",
+                file=sys.stderr,
+            )
+            if sys.platform == "darwin":
+                _show_macos_window_error(paths.launcher_log)
+            return 1
+        # Tk/display unavailable on implicit launch: fall through to terminal/headless fallback.
     if (
         not args.console
         and not args.no_terminal
@@ -1193,7 +1513,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     launcher = Launcher(
         paths,
         port=args.port,
-        open_browser=not args.no_browser,
+        open_browser=open_browser,
         stream=sys.stdout if sys.stdout.isatty() else None,
     )
     return launcher.run()

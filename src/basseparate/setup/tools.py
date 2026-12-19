@@ -87,6 +87,14 @@ def tools_status(runtime: RuntimePaths | None = None) -> dict[str, dict[str, obj
         # Windows analysis requires the bundled 64-bit plugin payload.
         return {}
     executable, plugin = tool_paths(active)
+    chordino = plugin.parent / f"nnls-chroma{plugin_suffix()}"
+    vamp_installed = plugin.is_file() and (selected == "linux" or chordino.is_file())
+    bundled_vamp = (
+        selected in {"macos", "windows"}
+        and (
+            active.app_root / "tools" / "vamp-plugins" / f"qm-vamp-plugins{plugin_suffix()}"
+        ).is_file()
+    )
     return {
         "sonic_visualiser": {
             "name": "Sonic Annotator" if selected != "linux" else "Sonic Visualiser / Piper",
@@ -95,9 +103,14 @@ def tools_status(runtime: RuntimePaths | None = None) -> dict[str, dict[str, obj
             "license": "GPL-2.0-or-later",
         },
         "vamp_plugin_pack": {
-            "installed": plugin.is_file(),
+            "name": "QM Vamp & NNLS-Chroma Plugins" if bundled_vamp else "Vamp Plugin Pack",
+            "installed": vamp_installed,
             "path": str(plugin),
-            "license": "AGPL-3.0 (pack); individual plugins GPL/AGPL",
+            "license": (
+                "GPL-2.0-or-later"
+                if bundled_vamp
+                else "AGPL-3.0 (pack); individual plugins GPL/AGPL"
+            ),
         },
     }
 
@@ -139,7 +152,20 @@ def install_tools(
             "Windows analysis requires the bundled 64-bit tool payload; this build "
             "does not offer a download or UAC plugin install."
         )
-    active.ensure_data_path(active.tools_root)
+    if platform_name() == "macos" and active.packaged:
+        bundled = tools_status(active)
+        if all(bool(item.get("installed")) for item in bundled.values()) and bundled:
+            if progress is not None:
+                progress(1.0, "bundled macOS analysis tools already installed")
+            return bundled
+        raise SetupInstallError(
+            "macOS analysis requires the bundled arm64 Sonic Annotator and Vamp "
+            "plugin payload; reinstall PALM.app."
+        )
+    if active.packaged:
+        active.ensure_data_path(active.tools_root)
+    else:
+        active.tools_root.mkdir(parents=True, exist_ok=True)
     if installer is not None:
         if cancel is not None and cancel():
             raise SetupCancelled("tool installation cancelled")

@@ -121,3 +121,27 @@ def test_project_list_and_media_endpoints(client: TestClient) -> None:
     assert media["frames"] == 88_200
     assert set(media["peaks"]) == {"256", "1024", "4096", "16384"}
     assert client.get("/api/projects/missing").status_code == 404
+
+
+def test_import_caps_hires_96k_source_to_48k_canonical_pcm(
+    client: TestClient, settings, tmp_path
+) -> None:
+    """Regression for F2: Hi-Res > 48 kHz sources resample to <= 48 kHz for Safari/WebAudio."""
+    import struct
+    import wave
+
+    hires = tmp_path / "hires_96k.wav"
+    with wave.open(str(hires), "wb") as wav:
+        wav.setnchannels(2)
+        wav.setsampwidth(2)
+        wav.setframerate(96_000)
+        wav.writeframes(struct.pack("<hh", 1000, -1000) * 96_000)
+
+    payload = import_path(client, hires, name="HiRes 96k")
+    assert payload["audio"]["sample_rate"] == 48_000
+    assert payload["audio"]["channels"] == 2
+    assert payload["audio"]["frames"] == 48_000
+    assert asset_pcm(settings, payload).stat().st_size == 48_000 * 2 * 4
+
+    caps = client.get("/api/capabilities").json()
+    assert caps["sample_rates"] == [44_100, 48_000]

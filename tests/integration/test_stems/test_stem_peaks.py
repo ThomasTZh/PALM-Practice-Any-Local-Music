@@ -170,13 +170,30 @@ def test_unknown_label_missing_stem_set_and_no_stem_project_are_404(tmp_path: Pa
 
 def test_peak_headers_match_the_mix_peak_header_shape(tmp_path: Path) -> None:
     client, project, _expected, _frames, _channels = make_stem_workspace(tmp_path)
+    key = project.document["stemCacheKey"]
     with client:
-        stem_response = client.get(
+        unversioned = client.get(
             f"/api/projects/{project.id}/stems/bass/peaks", params={"buckets": 1024}
         )
-        assert stem_response.status_code == 200
-        assert stem_response.headers["x-bucket-size"] == "1024"
-        assert stem_response.headers["x-channels"] == "2"
-        assert stem_response.headers["x-sample-rate"] == "48000"
-        assert stem_response.headers["x-stem-label"] == "bass"
-        assert stem_response.headers["cache-control"] == "private, max-age=3600"
+        assert unversioned.status_code == 200
+        assert unversioned.headers["x-bucket-size"] == "1024"
+        assert unversioned.headers["x-channels"] == "2"
+        assert unversioned.headers["x-sample-rate"] == "48000"
+        assert unversioned.headers["x-stem-label"] == "bass"
+        assert unversioned.headers["cache-control"] == "no-store"
+        assert unversioned.headers["etag"] == f'"{key}"'
+
+        stale = client.get(
+            f"/api/projects/{project.id}/stems/bass/peaks",
+            params={"buckets": 1024, "v": "other-key"},
+        )
+        assert stale.status_code == 200
+        assert stale.headers["cache-control"] == "no-store"
+
+        versioned = client.get(
+            f"/api/projects/{project.id}/stems/bass/peaks",
+            params={"buckets": 1024, "v": key},
+        )
+        assert versioned.status_code == 200
+        assert versioned.headers["cache-control"] == "private, max-age=3600, immutable"
+        assert versioned.headers["etag"] == f'"{key}"'

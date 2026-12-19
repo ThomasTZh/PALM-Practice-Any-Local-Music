@@ -29,6 +29,7 @@ export interface StudioStem extends Stem {
   channels: number;
   sampleRate: number;
   model: string | null;
+  cacheKey?: string | null;
 }
 
 export interface RestoredPractice {
@@ -49,6 +50,7 @@ export interface StudioProject extends Project {
   bpb: number;
   sections: Section[];
   stemModel: string | null;
+  stemCacheKey?: string | null;
   restored: RestoredPractice;
 }
 
@@ -166,6 +168,7 @@ interface RawStemMeta {
   channels: number | null;
   sampleRate: number | null;
   model: string | null;
+  cacheKey: string | null;
 }
 
 function parseStemRows(value: unknown): RawStemMeta[] {
@@ -190,6 +193,7 @@ function parseStemRows(value: unknown): RawStemMeta[] {
       channels: firstNumber(raw, ["channels", "channelCount", "channel_count"]),
       sampleRate: firstNumber(raw, ["sampleRate", "sample_rate"]),
       model: textOf(raw.model) ?? textOf(raw.model_id),
+      cacheKey: textOf(raw.cache_key) ?? textOf(raw.cacheKey) ?? textOf(raw.key),
     });
   });
   return rows;
@@ -548,14 +552,22 @@ export function parseStudioProject(value: unknown): StudioProject {
         durationSeconds * sampleRate,
     ),
   );
+  const stemCacheKey =
+    textOf(document.stemCacheKey) ??
+    textOf(document.stem_cache_key) ??
+    textOf(raw.stemCacheKey) ??
+    stemMeta.find((meta) => meta.cacheKey !== null)?.cacheKey ??
+    null;
   const stems: StudioStem[] = base.stems.map((stem, index) => {
     const meta = stemMeta[index];
+    const cacheKey = meta?.cacheKey ?? stemCacheKey;
     return {
       ...stem,
       frames: Math.max(0, Math.round(meta?.frames ?? frames)),
       channels: Math.max(1, Math.round(meta?.channels ?? base.asset.channels)),
       sampleRate: Math.max(1, Math.round(meta?.sampleRate ?? sampleRate)),
       model: meta?.model ?? null,
+      ...(cacheKey !== null ? { cacheKey } : {}),
     };
   });
   const stemModel =
@@ -603,6 +615,7 @@ export function parseStudioProject(value: unknown): StudioProject {
     bpb,
     sections,
     stemModel,
+    ...(stemCacheKey !== null ? { stemCacheKey } : {}),
     restored,
   };
 }

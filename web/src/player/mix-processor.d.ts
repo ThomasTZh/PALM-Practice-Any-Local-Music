@@ -146,6 +146,16 @@ export class PlaybackCore {
   nextCrossingFrom(streamFrame: number): number;
 }
 
+export class ResamplingCore {
+  constructor(core: PlaybackCore, outputSampleRate: number);
+  readonly core: PlaybackCore;
+  readonly sourceRate: number;
+  readonly outputRate: number;
+  readonly bypass: boolean;
+  reset(): void;
+  process(time: number, outputChannels: Float32Array[]): CoreResult;
+}
+
 export const MIN_RATE: number;
 export const MAX_RATE: number;
 export const MIN_TRANSPOSE: number;

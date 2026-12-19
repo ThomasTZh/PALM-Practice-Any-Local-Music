@@ -8,6 +8,7 @@ practice session is portable and easy to remove.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import sys
@@ -166,23 +167,42 @@ class RuntimePaths:
     def bundled_interpreter(self) -> Path:
         return self.bundled_python
 
+    def _managed_environment_python(self) -> Path | None:
+        managed_root = self.data_root / "environments"
+        for variant in ("cuda", "cpu"):
+            candidate = venv_python(managed_root / variant)
+            if candidate.is_file():
+                return candidate
+        return None
+
     @property
     def demucs_python(self) -> Path:
         if self.packaged:
             return venv_python(self.environments_root / "demucs")
-        return venv_python(self.app_root / "analysis" / ".venv")
+        checkout = venv_python(self.app_root / "analysis" / ".venv")
+        if checkout.is_file():
+            return checkout
+        managed = self._managed_environment_python()
+        if managed is not None:
+            return managed
+        return checkout
 
     @property
     def msst_python(self) -> Path:
         if self.packaged:
             # Setup creates environments/<variant>; use whichever variant is
             # actually installed, preferring CUDA when both exist.
-            for variant in ("cuda", "cpu"):
-                candidate = venv_python(self.environments_root / variant)
-                if candidate.is_file():
-                    return candidate
+            managed = self._managed_environment_python()
+            if managed is not None:
+                return managed
             return venv_python(self.environments_root / "cpu")
-        return venv_python(self.app_root / "analysis-models" / ".venv")
+        checkout = venv_python(self.app_root / "analysis-models" / ".venv")
+        if checkout.is_file():
+            return checkout
+        managed = self._managed_environment_python()
+        if managed is not None:
+            return managed
+        return checkout
 
     @property
     def analysis_python(self) -> Path:
@@ -265,6 +285,31 @@ class RuntimePaths:
         return target
 
 
+def runtime_build_id(runtime: RuntimePaths) -> str:
+    """Deterministic fingerprint for the running app bundle/checkout identity.
+
+    Changes whenever the app version, app root path, built UI manifest, server
+    entry code, or bundled tools metadata changes, even when a replacement
+    bundle keeps the same ``0.1.0-dev`` version at the same filesystem path.
+    """
+    from basseparate import __version__
+
+    digest = hashlib.sha256()
+    digest.update(f"{__version__}\0{runtime.mode}\0{runtime.app_root}\0".encode())
+    for relative in (
+        runtime.web_dir / "index.html",
+        runtime.app_root / "src" / "basseparate" / "app.py",
+        runtime.app_root / "tools" / "bundled-tools.json",
+    ):
+        digest.update(f"\0{relative.name}\0".encode())
+        try:
+            if relative.is_file():
+                digest.update(relative.read_bytes())
+        except OSError:
+            digest.update(b"<unreadable>")
+    return digest.hexdigest()[:16]
+
+
 def runtime_paths(
     *,
     mode: str | None = None,
@@ -276,7 +321,7 @@ def runtime_paths(
 
 
 DEFAULT_SAMPLE_RATE = 48_000
-SUPPORTED_SAMPLE_RATES = (44_100, 48_000, 88_200, 96_000)
+SUPPORTED_SAMPLE_RATES = (44_100, 48_000)
 MAX_UPLOAD_BYTES = 4 * 1024**3
 
 

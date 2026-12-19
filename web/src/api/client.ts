@@ -32,6 +32,8 @@ export interface RequestOptions {
 export interface PeaksRequestOptions extends RequestOptions {
   /** One of PEAKS_BUCKET_OPTIONS; anything else falls back to 1024. */
   buckets?: number;
+  /** Content-addressed stem cache key for cache busting across model switches. */
+  cacheKey?: string | null;
 }
 
 export interface StudioApi {
@@ -461,8 +463,12 @@ export function createStudioApi(options: StudioApiOptions = {}): StudioApi {
       request: PeaksRequestOptions = {},
     ) {
       const buckets = normalizeBuckets(request.buckets);
+      const version =
+        typeof request.cacheKey === "string" && request.cacheKey.length > 0
+          ? `&v=${encodeURIComponent(request.cacheKey)}`
+          : "";
       const response = await call(
-        `/api/projects/${encodeURIComponent(projectId)}/stems/${encodeURIComponent(label)}/peaks?buckets=${buckets}`,
+        `/api/projects/${encodeURIComponent(projectId)}/stems/${encodeURIComponent(label)}/peaks?buckets=${buckets}${version}`,
         request.signal ? { signal: request.signal } : undefined,
       );
       if (!response.ok) {

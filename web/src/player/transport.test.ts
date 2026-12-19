@@ -33,6 +33,7 @@ type Message = Record<string, unknown>;
 class FakeNode implements WorkletNodeLike {
   readonly posted: Message[] = [];
   readonly port: WorkletNodeLike["port"];
+  onprocessorerror: ((event: unknown) => void) | null = null;
   connect(): void {}
   disconnect(): void {}
   constructor() {
@@ -478,5 +479,497 @@ describe("count-in on any play (t37)", () => {
     });
     expect(transport.state).toBe("playing");
     transport.dispose();
+  });
+});
+
+describe("AudioContext autoplay resume and hardware sampleRate (C1, C2)", () => {
+  it("calls context.resume() synchronously on play() for suspended and interrupted contexts", async () => {
+    let resumeCalls = 0;
+    const context: AudioContextLike & {
+      state: AudioContextState | "interrupted";
+    } = {
+      currentTime: 0,
+      sampleRate: 48_000,
+      state: "suspended",
+      destination: null,
+      resume: () => {
+        resumeCalls += 1;
+        context.state = "running";
+        return Promise.resolve();
+      },
+    };
+    const node = new FakeNode();
+    let capturedOptions: Record<string, unknown> | null = null;
+    const transport = new PcmTransport({
+      contextFactory: () => context,
+      workletFactory: (_ctx, opts) => {
+        capturedOptions = opts;
+        return node;
+      },
+      fetchBytes: async (_url, start, end) => applyRange(BYTES, start, end),
+      workerFactory: null,
+      stretchBytes: new ArrayBuffer(8),
+      prebufferFrames: 1024,
+      lookaheadFrames: 2048,
+      chunkFrames: 1024,
+      preRollFrames: 0,
+      capacityFrames: 4096,
+    });
+    await transport.load({
+      url: "memory://source",
+      sampleRate: 44_100,
+      channelCount: 2,
+      frameCount: FRAMES,
+    });
+    expect(capturedOptions).toMatchObject({
+      sampleRate: 44_100,
+      outputSampleRate: 48_000,
+    });
+    expect(resumeCalls).toBe(0);
+
+    // Must call context.resume() synchronously inside play().
+    transport.play();
+    expect(resumeCalls).toBe(1);
+    expect(transport.state).toBe("playing");
+
+    // Interrupted (e.g. Safari route change) also resumes on next play().
+    transport.pause();
+    context.state = "interrupted";
+    transport.play();
+    expect(resumeCalls).toBe(2);
+
+    // Already running context does not re-call resume().
+    transport.pause();
+    transport.play();
+    expect(resumeCalls).toBe(2);
+    transport.dispose();
+  });
+
+  it("reverts to paused non-error state if context.resume() rejects or stays suspended (F5)", async () => {
+    let resumeCalls = 0;
+    let shouldReject = true;
+    const context: AudioContextLike = {
+      currentTime: 0,
+      sampleRate: 48_000,
+      state: "suspended",
+      destination: null,
+      resume: () => {
+        resumeCalls += 1;
+        if (shouldReject) {
+          return Promise.reject(new Error("user gesture required"));
+        }
+        context.state = "running";
+        return Promise.resolve();
+      },
+    };
+    const node = new FakeNode();
+    const transport = new PcmTransport({
+      contextFactory: () => context,
+      workletFactory: () => node,
+      fetchBytes: async (_url, start, end) => applyRange(BYTES, start, end),
+      workerFactory: null,
+      stretchBytes: new ArrayBuffer(8),
+      prebufferFrames: 1024,
+      lookaheadFrames: 2048,
+      chunkFrames: 1024,
+      preRollFrames: 0,
+      capacityFrames: 4096,
+    });
+    await transport.load({
+      url: "memory://source",
+      sampleRate: RATE,
+      channelCount: 2,
+      frameCount: FRAMES,
+    });
+    node.clear();
+    transport.play();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(resumeCalls).toBe(1);
+    expect(transport.state).toBe("paused");
+    expect(transport.error).toBeNull();
+    expect(node.messagesOf("pause").length).toBeGreaterThanOrEqual(1);
+
+    // Safari autoplay can also resolve resume() while leaving context suspended.
+    shouldReject = false;
+    context.resume = () => {
+      resumeCalls += 1;
+      return Promise.resolve();
+    };
+    transport.play();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(resumeCalls).toBe(2);
+    expect(transport.state).toBe("paused");
+    expect(transport.error).toBeNull();
+
+    // Once a user gesture unlocks AudioContext, play() succeeds cleanly.
+    context.resume = () => {
+      resumeCalls += 1;
+      context.state = "running";
+      return Promise.resolve();
+    };
+    transport.play();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(resumeCalls).toBe(3);
+    expect(transport.state).toBe("playing");
+    transport.dispose();
+  });
+
+  it("transitions to error state when AudioWorklet fires onprocessorerror (F2)", async () => {
+    const { transport, node } = await makeRig();
+    expect(typeof node.onprocessorerror).toBe("function");
+    node.onprocessorerror?.(new Event("processorerror"));
+    expect(transport.state).toBe("error");
+    expect(transport.error).toContain("audio worklet");
+    transport.dispose();
+  });
+
+  it("reuses a shared AudioContext across reloads without re-registering the worklet module (F5)", async () => {
+    let addModuleCalls = 0;
+    let closeCalls = 0;
+    const sharedContext = {
+      currentTime: 0,
+      sampleRate: 48_000,
+      state: "running" as const,
+      destination: null,
+      audioWorklet: {
+        addModule: async () => {
+          addModuleCalls += 1;
+        },
+      },
+      resume: async () => undefined,
+      close: async () => {
+        closeCalls += 1;
+      },
+    } as unknown as AudioContextLike;
+    const prevAudioWorkletNode = (
+      globalThis as unknown as { AudioWorkletNode?: unknown }
+    ).AudioWorkletNode;
+    (globalThis as unknown as { AudioWorkletNode: unknown }).AudioWorkletNode =
+      class MockAudioWorkletNode extends FakeNode {
+        connect(): void {
+          /* noop */
+        }
+      };
+    try {
+      const transport = new PcmTransport({
+        contextFactory: () => sharedContext,
+        fetchBytes: async (_url, start, end) => applyRange(BYTES, start, end),
+        workerFactory: null,
+        stretchBytes: new ArrayBuffer(8),
+        prebufferFrames: 1024,
+        lookaheadFrames: 2048,
+        chunkFrames: 1024,
+        preRollFrames: 0,
+        capacityFrames: 4096,
+      });
+      const source = {
+        url: "memory://source",
+        sampleRate: RATE,
+        channelCount: 2,
+        frameCount: FRAMES,
+      };
+      await transport.load(source);
+      await transport.load(source);
+      expect(addModuleCalls).toBe(1);
+      expect(closeCalls).toBe(0);
+      transport.dispose();
+      expect(closeCalls).toBe(0);
+    } finally {
+      if (prevAudioWorkletNode === undefined) {
+        delete (globalThis as unknown as { AudioWorkletNode?: unknown })
+          .AudioWorkletNode;
+      } else {
+        (
+          globalThis as unknown as { AudioWorkletNode: unknown }
+        ).AudioWorkletNode = prevAudioWorkletNode;
+      }
+    }
+  });
+
+  it("resumes the worklet (and count-in) when play() is called during seeking (H1)", async () => {
+    const { transport, node } = await makeRig();
+    transport.setCountIn(1);
+    node.clear();
+
+    // Reproduces replay-after-end and stem-ready auto-resume: seek() followed
+    // immediately by play() while stateValue is synchronously "seeking".
+    transport.seek(0);
+    expect(transport.state).toBe("seeking");
+    transport.play();
+    expect(node.messagesOf("resume")).toHaveLength(0);
+
+    await finishSeek(node);
+    expect(transport.state).toBe("playing");
+    expect(node.messagesOf("count-in")).toHaveLength(1);
+    expect(node.messagesOf("resume")).toHaveLength(1);
+
+    // Seeking while ALREADY playing must not re-trigger count-in or duplicate resume.
+    node.clear();
+    transport.seek(RATE);
+    await finishSeek(node);
+    expect(transport.state).toBe("playing");
+    expect(node.messagesOf("count-in")).toHaveLength(0);
+    expect(node.messagesOf("resume")).toHaveLength(0);
+
+    // After natural track end, replay (seek(0) + play()) must pause on end and resume cleanly.
+    node.clear();
+    node.post({ type: "ended", generation: 1 });
+    expect(transport.state).toBe("paused");
+    expect(node.messagesOf("pause")).toHaveLength(1);
+    node.clear();
+    transport.seek(0);
+    transport.play();
+    await finishSeek(node);
+    expect(transport.state).toBe("playing");
+    expect(node.messagesOf("count-in")).toHaveLength(1);
+    expect(node.messagesOf("resume")).toHaveLength(1);
+    transport.dispose();
+  });
+
+  it("pauses cleanly when Safari AudioContext transitions to interrupted or suspended (H1)", async () => {
+    const listeners = new Set<() => void>();
+    const context: AudioContextLike = {
+      currentTime: 0,
+      sampleRate: 48_000,
+      state: "running",
+      destination: null,
+      resume: () => {
+        context.state = "running";
+        return Promise.resolve();
+      },
+      addEventListener: (_type, listener) => {
+        listeners.add(listener);
+      },
+      removeEventListener: (_type, listener) => {
+        listeners.delete(listener);
+      },
+    };
+    const node = new FakeNode();
+    const transport = new PcmTransport({
+      contextFactory: () => context,
+      workletFactory: () => node,
+      fetchBytes: async (_url, start, end) => applyRange(BYTES, start, end),
+      workerFactory: null,
+      stretchBytes: new ArrayBuffer(8),
+      prebufferFrames: 1024,
+      lookaheadFrames: 2048,
+      chunkFrames: 1024,
+      preRollFrames: 0,
+      capacityFrames: 4096,
+    });
+    await transport.load({
+      url: "memory://source",
+      sampleRate: RATE,
+      channelCount: 2,
+      frameCount: FRAMES,
+    });
+    transport.play();
+    expect(transport.state).toBe("playing");
+    node.clear();
+
+    // Simulate macOS Safari audio route interruption (e.g. AirPods disconnect / lid close).
+    context.state = "interrupted";
+    for (const listener of listeners) listener();
+    expect(transport.state).toBe("paused");
+    expect(transport.notice).toContain("Audio output changed");
+    expect(node.messagesOf("pause")).toHaveLength(1);
+
+    // Explicit Play resumes cleanly and clears the notice.
+    node.clear();
+    transport.play();
+    expect(transport.state).toBe("playing");
+    expect(transport.notice).toBeNull();
+    expect(node.messagesOf("resume")).toHaveLength(1);
+
+    // Also handle running -> suspended transition.
+    node.clear();
+    context.state = "suspended";
+    for (const listener of listeners) listener();
+    expect(transport.state).toBe("paused");
+    expect(transport.notice).toContain("Audio output changed");
+    expect(node.messagesOf("pause")).toHaveLength(1);
+
+    transport.dispose();
+    expect(listeners.size).toBe(0);
+    expect(transport.notice).toBeNull();
+  });
+
+  it("cleans up node when disposed mid-load while workletFactory is pending (P1-2)", async () => {
+    let disconnected = 0;
+    let factoryEntered!: () => void;
+    const onFactoryEntered = new Promise<void>((resolve) => {
+      factoryEntered = resolve;
+    });
+    let resolveWorklet!: (node: FakeNode) => void;
+    const workletReady = new Promise<FakeNode>((resolve) => {
+      resolveWorklet = resolve;
+    });
+    const node = new FakeNode();
+    const realDisconnect = node.disconnect.bind(node);
+    node.disconnect = () => {
+      disconnected += 1;
+      realDisconnect();
+    };
+    const context: AudioContextLike = {
+      currentTime: 0,
+      sampleRate: RATE,
+      destination: null,
+    };
+    const transport = new PcmTransport({
+      contextFactory: () => context,
+      workletFactory: () => {
+        factoryEntered();
+        return workletReady;
+      },
+      fetchBytes: async (_url, start, end) => applyRange(BYTES, start, end),
+      workerFactory: null,
+      stretchBytes: new ArrayBuffer(8),
+      prebufferFrames: 1024,
+      lookaheadFrames: 2048,
+      chunkFrames: 1024,
+      preRollFrames: 0,
+      capacityFrames: 4096,
+    });
+    const loadPromise = transport.load({
+      url: "memory://source",
+      sampleRate: RATE,
+      channelCount: 2,
+      frameCount: FRAMES,
+    });
+    // Wait until workletFactory has been invoked, then dispose mid-load.
+    await onFactoryEntered;
+    transport.dispose();
+    resolveWorklet(node);
+    await loadPromise;
+
+    expect(transport.state).toBe("unloaded");
+    expect(disconnected).toBeGreaterThanOrEqual(1);
+    expect(node.messagesOf("stop").length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("bounds concurrent multi-stem range fetches to 4 in flight for Safari HTTP/1.1 (P2-1)", async () => {
+    let active = 0;
+    let peakActive = 0;
+    const context = { currentTime: 0, sampleRate: RATE, destination: null };
+    const node = new FakeNode();
+    const transport = new PcmTransport({
+      contextFactory: () => context,
+      workletFactory: () => node,
+      fetchBytes: async (_url, start, end) => {
+        active += 1;
+        peakActive = Math.max(peakActive, active);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        active -= 1;
+        return applyRange(BYTES, start, end);
+      },
+      workerFactory: null,
+      stretchBytes: new ArrayBuffer(8),
+      prebufferFrames: 1024,
+      lookaheadFrames: 1024,
+      chunkFrames: 1024,
+      preRollFrames: 0,
+      capacityFrames: 4096,
+    });
+    const labels = ["drums", "bass", "other", "vocals", "guitar", "piano"];
+    await transport.load({
+      url: "memory://mix",
+      sampleRate: RATE,
+      channelCount: 2,
+      frameCount: FRAMES,
+      sources: [
+        { id: "mix", url: "memory://mix", channelCount: 2 },
+        ...labels.map((id) => ({
+          id,
+          url: `memory://${id}`,
+          channelCount: 2,
+        })),
+      ],
+    });
+    expect(transport.sourceIds).toEqual(["mix", ...labels]);
+    expect(peakActive).toBeGreaterThan(0);
+    expect(peakActive).toBeLessThanOrEqual(4);
+    transport.dispose();
+  });
+
+  it("reverts to paused with a notice when AudioContext.resume() throws synchronously (F10)", async () => {
+    const context: AudioContextLike = {
+      currentTime: 0,
+      sampleRate: RATE,
+      state: "suspended",
+      destination: null,
+      resume: () => {
+        throw new Error("AudioContext resume blocked synchronously");
+      },
+    };
+    const node = new FakeNode();
+    const transport = new PcmTransport({
+      contextFactory: () => context,
+      workletFactory: () => node,
+      fetchBytes: async (_url, start, end) => applyRange(BYTES, start, end),
+      workerFactory: null,
+      stretchBytes: new ArrayBuffer(8),
+      prebufferFrames: 1024,
+      lookaheadFrames: 2048,
+      chunkFrames: 1024,
+      preRollFrames: 0,
+      capacityFrames: 4096,
+    });
+    await transport.load({
+      url: "memory://source",
+      sampleRate: RATE,
+      channelCount: 2,
+      frameCount: FRAMES,
+    });
+    let notifications = 0;
+    const unsubscribe = transport.subscribe(() => {
+      notifications += 1;
+    });
+    notifications = 0;
+
+    transport.play();
+    expect(transport.state).toBe("paused");
+    expect(transport.notice).toContain("browser audio policy");
+    expect(notifications).toBeGreaterThanOrEqual(1);
+    expect(node.messagesOf("resume")).toHaveLength(0);
+    unsubscribe();
+    transport.dispose();
+  });
+
+  it("posts stop to the worklet on dispose without closing a shared AudioContext (F1)", async () => {
+    let closed = false;
+    const context: AudioContextLike = {
+      currentTime: 0,
+      sampleRate: RATE,
+      state: "running",
+      destination: null,
+      close: async () => {
+        closed = true;
+      },
+    };
+    const node = new FakeNode();
+    const transport = new PcmTransport({
+      contextFactory: () => context,
+      workletFactory: () => node,
+      fetchBytes: async (_url, start, end) => applyRange(BYTES, start, end),
+      workerFactory: null,
+      stretchBytes: new ArrayBuffer(8),
+      prebufferFrames: 1024,
+      lookaheadFrames: 2048,
+      chunkFrames: 1024,
+      preRollFrames: 0,
+      capacityFrames: 4096,
+    });
+    await transport.load({
+      url: "memory://source",
+      sampleRate: RATE,
+      channelCount: 2,
+      frameCount: FRAMES,
+    });
+    transport.play();
+    expect(node.messagesOf("stop")).toHaveLength(0);
+
+    transport.dispose();
+    expect(node.messagesOf("stop")).toHaveLength(1);
+    expect(closed).toBe(false);
   });
 });

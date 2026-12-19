@@ -174,7 +174,15 @@ export function studioPlayerOptionsFromProject(
     id: string;
     durationSeconds: number;
     asset: { sampleRate: number; channels: number };
-    stems: Array<{ id: string; role?: string; audioUrl?: string }>;
+    stems: Array<{
+      id: string;
+      role?: string;
+      audioUrl?: string;
+      channels?: number;
+      frames?: number;
+      cacheKey?: string | null;
+    }>;
+    stemCacheKey?: string | null;
     grid?: { bpm: number; meter: { numerator: number } } | null;
   },
   extras: {
@@ -197,11 +205,21 @@ export function studioPlayerOptionsFromProject(
       stem.role && (STEM_LABELS as readonly string[]).includes(stem.role)
         ? stem.role
         : stem.id;
+    const rawUrl =
+      stem.audioUrl ??
+      joinUrl(base, `/api/projects/${project.id}/stems/${label}/pcm`);
+    const cacheKey = stem.cacheKey ?? project.stemCacheKey ?? null;
+    const url =
+      cacheKey && !/[?&]v=/.test(rawUrl)
+        ? `${rawUrl}${rawUrl.includes("?") ? "&" : "?"}v=${encodeURIComponent(cacheKey)}`
+        : rawUrl;
     return {
       id: label,
-      url:
-        stem.audioUrl ??
-        joinUrl(base, `/api/projects/${project.id}/stems/${label}/pcm`),
+      url,
+      ...(stem.channels && stem.channels >= 1
+        ? { channelCount: stem.channels }
+        : {}),
+      ...(stem.frames && stem.frames > 0 ? { frameCount: stem.frames } : {}),
     };
   });
   return {
@@ -311,7 +329,7 @@ export function createStudioPlayer(options: StudioPlayerOptions): StudioEngine {
     if (transport.diagnose.droppedChunks > 0) {
       return "Audio buffer overflow; some frames were dropped.";
     }
-    return fallbackNotice;
+    return fallbackNotice ?? transport.notice;
   }
 
   function status(): PlaybackStatus {
@@ -609,6 +627,7 @@ export function createStudioPlayer(options: StudioPlayerOptions): StudioEngine {
   };
 
   transport.subscribe(() => {
+    if (disposed) return;
     if (transport.state === "error" && phase !== "loading") {
       fatalError = fatalError ?? transport.error ?? "Playback failed";
       stopTicker();
@@ -646,6 +665,10 @@ export function createStudioPlayer(options: StudioPlayerOptions): StudioEngine {
       frameCount: groupFrames,
       ...(hasStems ? { sources: withStems } : {}),
     });
+    if (disposed) {
+      transport.dispose();
+      return;
+    }
     let stemsLoaded = hasStems;
     if (transport.state === "error" && hasStems) {
       // One missing/stale stem must not cost the user the whole project.
@@ -658,6 +681,10 @@ export function createStudioPlayer(options: StudioPlayerOptions): StudioEngine {
         channelCount: options.channelCount,
         frameCount: groupFrames,
       });
+      if (disposed) {
+        transport.dispose();
+        return;
+      }
     }
     if (transport.state === "error") {
       fatalError = transport.error ?? "Playback failed";

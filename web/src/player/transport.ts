@@ -144,6 +144,7 @@ export interface WorkletNodeLike {
     postMessage(message: unknown, transfer?: Transferable[]): void;
     onmessage: ((event: { data: unknown }) => void) | null;
   };
+  onprocessorerror?: ((event: unknown) => void) | null;
   connect?(destination: unknown): void;
   disconnect?(): void;
 }
@@ -151,10 +152,13 @@ export interface WorkletNodeLike {
 export interface AudioContextLike {
   currentTime: number;
   sampleRate: number;
+  state?: AudioContextState | "interrupted";
   destination?: unknown;
   audioWorklet?: { addModule(url: string): Promise<void> };
   resume?(): Promise<void>;
   close?(): Promise<void>;
+  addEventListener?(type: "statechange", listener: () => void): void;
+  removeEventListener?(type: "statechange", listener: () => void): void;
 }
 
 export interface TransportOptions {
@@ -219,22 +223,45 @@ async function loadStretchBytes(): Promise<ArrayBuffer> {
   return response.arrayBuffer();
 }
 
+const registeredWorkletContexts = new WeakMap<
+  AudioContextLike,
+  Promise<void>
+>();
+
+async function ensureWorkletRegistered(
+  context: AudioContextLike,
+): Promise<void> {
+  const existing = registeredWorkletContexts.get(context);
+  if (existing) {
+    await existing;
+    return;
+  }
+  const real = context as unknown as BaseAudioContext;
+  if (!real.audioWorklet)
+    throw new Error("AudioWorklet is not available in this context");
+  const blob = new Blob([stretchWorkletSource, processorSource], {
+    type: "application/javascript",
+  });
+  const url = URL.createObjectURL(blob);
+  const registration = real.audioWorklet
+    .addModule(url)
+    .catch((error: unknown) => {
+      registeredWorkletContexts.delete(context);
+      throw error;
+    })
+    .finally(() => {
+      URL.revokeObjectURL(url);
+    });
+  registeredWorkletContexts.set(context, registration);
+  await registration;
+}
+
 async function defaultWorkletFactory(
   context: AudioContextLike,
   processorOptions: Record<string, unknown>,
 ): Promise<WorkletNodeLike> {
   const real = context as unknown as BaseAudioContext;
-  const blob = new Blob([stretchWorkletSource, processorSource], {
-    type: "application/javascript",
-  });
-  const url = URL.createObjectURL(blob);
-  try {
-    if (!real.audioWorklet)
-      throw new Error("AudioWorklet is not available in this context");
-    await real.audioWorklet.addModule(url);
-  } finally {
-    URL.revokeObjectURL(url);
-  }
+  await ensureWorkletRegistered(context);
   const node = new AudioWorkletNode(real, "basseparate-player", {
     numberOfInputs: 0,
     numberOfOutputs: 1,
@@ -253,6 +280,8 @@ async function defaultWorkletFactory(
 export class PcmTransport {
   private stateValue: TransportState = "unloaded";
   private errorValue: string | null = null;
+  private noticeValue: string | null = null;
+  private loadToken = 0;
   private readonly listeners = new Set<(snapshot: TransportSnapshot) => void>();
   private context: AudioContextLike | null = null;
   private ownsContext = false;
@@ -261,6 +290,9 @@ export class PcmTransport {
   private asset: PlayerSource | null = null;
   private loaded = false;
   private desiredPlaying = false;
+  private workletPaused = true;
+  private lastContextState: AudioContextState | "interrupted" | null = null;
+  private contextStateListener: (() => void) | null = null;
   private generation = 0;
   private anchor: Anchor | null = null;
   private pendingPosition = 0;
@@ -311,6 +343,10 @@ export class PcmTransport {
 
   get error(): string | null {
     return this.errorValue;
+  }
+
+  get notice(): string | null {
+    return this.noticeValue;
   }
 
   /** True after a natural end-of-source / finite-loop completion, not a seek. */
@@ -519,9 +555,11 @@ export class PcmTransport {
       this.fail(error);
       return;
     }
+    const token = ++this.loadToken;
     this.teardownGraph();
     this.asset = source;
     this.errorValue = null;
+    this.noticeValue = null;
     this.desiredPlaying = false;
     this.loopValue = null;
     this.pendingPosition = 0;
@@ -538,14 +576,41 @@ export class PcmTransport {
       ]),
     );
     this.setState("loading");
+    let localContext: AudioContextLike | null = null;
+    let localOwnsContext = false;
+    let localNode: WorkletNodeLike | null = null;
+    const createdSources: PcmSource[] = [];
+    const cleanupLocal = (): void => {
+      for (const pcm of createdSources) pcm.dispose();
+      createdSources.length = 0;
+      if (localNode) {
+        try {
+          localNode.port.postMessage({ type: "stop" });
+        } catch {
+          // Worklet port may already be closed.
+        }
+        localNode.onprocessorerror = null;
+        localNode.port.onmessage = null;
+        localNode.disconnect?.();
+        localNode = null;
+      }
+      if (localOwnsContext && localContext?.close) {
+        void localContext.close();
+      }
+      localContext = null;
+    };
     try {
       const context = this.options.contextFactory
         ? this.options.contextFactory()
         : defaultContextFactory();
       if (!context) throw new Error("AudioContext is not available");
-      this.context = context;
-      this.ownsContext = !this.options.contextFactory;
+      localContext = context;
+      localOwnsContext = !this.options.contextFactory;
       const stretchBytes = await this.resolveStretchBytes();
+      if (token !== this.loadToken) {
+        cleanupLocal();
+        return;
+      }
       const capacity =
         this.capacityFrames ||
         Math.ceil(source.sampleRate * DEFAULT_CAPACITY_SECONDS);
@@ -560,6 +625,7 @@ export class PcmTransport {
       );
       const processorOptions: Record<string, unknown> = {
         sampleRate: source.sampleRate,
+        outputSampleRate: context.sampleRate,
         frameCount: source.frameCount,
         sources: specs.map((spec) => ({ channelCount: spec.channelCount })),
         capacityFrames: capacity,
@@ -577,11 +643,11 @@ export class PcmTransport {
           : {}),
       };
       const factory = this.options.workletFactory ?? defaultWorkletFactory;
-      this.node = await factory(context, processorOptions);
-      this.node.port.onmessage = (event) => this.onMessage(event.data);
-      // Explicit silence first: the core starts paused, and this message
-      // keeps a load silent even if the worklet default ever changes.
-      this.node.port.postMessage({ type: "pause" });
+      localNode = await factory(context, processorOptions);
+      if (token !== this.loadToken) {
+        cleanupLocal();
+        return;
+      }
       const sources = await Promise.all(
         specs.map(async (spec, index) => {
           const ring = rings[index];
@@ -596,6 +662,7 @@ export class PcmTransport {
               ? { workerFactory: this.options.workerFactory }
               : {}),
           });
+          createdSources.push(pcm);
           return {
             id: spec.id,
             url: spec.url,
@@ -605,14 +672,45 @@ export class PcmTransport {
           } satisfies LoadedSource;
         }),
       );
+      if (token !== this.loadToken) {
+        cleanupLocal();
+        return;
+      }
+      // Ownership transfers atomically once all async load steps have completed.
+      this.context = localContext;
+      this.ownsContext = localOwnsContext;
+      this.attachContextStateListener(localContext);
+      localContext = null;
+      this.node = localNode;
+      localNode = null;
+      createdSources.length = 0;
+      this.node.port.onmessage = (event) => this.onMessage(event.data);
+      this.node.onprocessorerror = (event) => {
+        const message =
+          event &&
+          typeof event === "object" &&
+          "message" in event &&
+          typeof (event as { message?: unknown }).message === "string" &&
+          (event as { message: string }).message.trim()
+            ? (event as { message: string }).message
+            : "audio worklet failed to initialize or process audio";
+        this.fail(new Error(message));
+      };
+      // Explicit silence first: the core starts paused, and this message
+      // keeps a load silent even if the worklet default ever changes.
+      this.workletPaused = true;
+      this.node.port.postMessage({ type: "pause" });
       this.loadedSources = sources;
       this.loaded = true;
       this.generation += 1;
       this.postSeek(0);
       this.emitMixer();
       await this.fill(this.prebuffer());
+      if (token !== this.loadToken) return;
       if (this.stateValue !== "error") this.setState("paused");
     } catch (error) {
+      cleanupLocal();
+      if (token !== this.loadToken) return;
       this.fail(error);
     }
   }
@@ -668,10 +766,29 @@ export class PcmTransport {
       this.fail(new Error("no source loaded"));
       return;
     }
-    if (this.stateValue === "playing") return;
+    this.noticeValue = null;
+    if (this.stateValue === "playing") {
+      this.resumeContext();
+      return;
+    }
     this.desiredPlaying = true;
-    if (this.stateValue === "buffering") return;
+    // Unlock suspended/interrupted browser AudioContexts synchronously inside
+    // the user gesture before any async boundary.
+    if (!this.resumeContext()) {
+      return;
+    }
     if (this.stateValue === "seeking") return;
+    if (this.stateValue === "buffering") {
+      this.resumeWorklet();
+      return;
+    }
+    this.resumeWorklet();
+    this.setState("playing");
+    void this.fill(this.lookahead());
+  }
+
+  private resumeWorklet(): void {
+    if (!this.workletPaused) return;
     // Count-in is a start-of-play feature, independent of the metronome
     // toggle and of whether a loop is installed. The worklet owns a
     // dedicated count-in click pool, so a muted metronome cannot silence it.
@@ -684,12 +801,110 @@ export class PcmTransport {
       });
     }
     this.node?.port.postMessage({ type: "resume" });
-    this.setState("playing");
-    void this.fill(this.lookahead());
+    this.workletPaused = false;
+  }
+
+  private attachContextStateListener(context: AudioContextLike): void {
+    this.detachContextStateListener();
+    this.lastContextState = context.state ?? null;
+    if (typeof context.addEventListener !== "function") return;
+    const listener = (): void => {
+      const next = context.state ?? null;
+      const previous = this.lastContextState;
+      this.lastContextState = next;
+      // On macOS Safari, switching audio outputs (AirPods/Bluetooth), closing
+      // the lid, or system audio interruptions transition AudioContext to
+      // "interrupted" or "suspended" from "running". Sync transport state to
+      // paused instead of leaving the UI showing "Playing" in silence.
+      const interrupted =
+        next === "interrupted" ||
+        (next === "suspended" && previous === "running");
+      if (interrupted && this.loaded && this.desiredPlaying) {
+        this.desiredPlaying = false;
+        this.workletPaused = true;
+        this.noticeValue = "Audio output changed; press Play to resume.";
+        this.node?.port.postMessage({ type: "pause" });
+        if (this.stateValue !== "error") this.setState("paused");
+      }
+    };
+    this.contextStateListener = listener;
+    context.addEventListener("statechange", listener);
+  }
+
+  private detachContextStateListener(): void {
+    if (
+      this.context &&
+      this.contextStateListener &&
+      typeof this.context.removeEventListener === "function"
+    ) {
+      this.context.removeEventListener(
+        "statechange",
+        this.contextStateListener,
+      );
+    }
+    this.contextStateListener = null;
+    this.lastContextState = null;
+  }
+
+  private revertBlockedPlay(context: AudioContextLike): void {
+    if (this.context !== context || !this.loaded) return;
+    if (!this.desiredPlaying || this.stateValue === "error") return;
+    this.desiredPlaying = false;
+    this.workletPaused = true;
+    this.noticeValue =
+      "Playback paused by browser audio policy; press Play to resume.";
+    this.node?.port.postMessage({ type: "pause" });
+    if (this.stateValue === "paused") {
+      this.notify();
+    } else {
+      this.setState("paused");
+    }
+  }
+
+  private resumeContext(): boolean {
+    const context = this.context;
+    if (!context?.resume) return true;
+    if (context.state === "running") {
+      this.lastContextState = "running";
+      return true;
+    }
+    try {
+      const pending = context.resume();
+      const postCallState = context.state as
+        AudioContextState | "interrupted" | undefined;
+      if (postCallState === "running") {
+        this.lastContextState = "running";
+      }
+      if (pending && typeof pending.then === "function") {
+        void pending.then(
+          () => {
+            if (this.context !== context) return;
+            const resolvedState = context.state as
+              AudioContextState | "interrupted" | undefined;
+            this.lastContextState = resolvedState ?? "running";
+            if (resolvedState !== undefined && resolvedState !== "running") {
+              this.revertBlockedPlay(context);
+            }
+          },
+          () => {
+            // Keep transport alive (non-error) and revert to paused so UI never
+            // displays "Playing" in silence when Safari autoplay or a route
+            // interruption rejects resume(); the next Play click retries cleanly.
+            this.revertBlockedPlay(context);
+          },
+        );
+      }
+      return true;
+    } catch {
+      this.revertBlockedPlay(context);
+      return false;
+    }
   }
 
   pause(): void {
     this.desiredPlaying = false;
+    this.workletPaused = true;
+    this.noticeValue = null;
     this.node?.port.postMessage({ type: "pause" });
     if (this.loaded && this.stateValue !== "error") this.setState("paused");
   }
@@ -818,6 +1033,8 @@ export class PcmTransport {
   }
 
   dispose(): void {
+    this.loadToken += 1;
+    this.noticeValue = null;
     this.teardownGraph();
     if (this.ownsContext && this.context?.close) void this.context.close();
     this.context = null;
@@ -828,11 +1045,22 @@ export class PcmTransport {
   // -- internals ------------------------------------------------------------
 
   private teardownGraph(): void {
+    this.detachContextStateListener();
     for (const source of this.loadedSources) source.pcm.dispose();
     this.loadedSources = [];
+    if (this.node) {
+      try {
+        this.node.port.postMessage({ type: "stop" });
+      } catch {
+        // Worklet port may already be closed.
+      }
+      this.node.onprocessorerror = null;
+      this.node.port.onmessage = null;
+    }
     this.node?.disconnect?.();
     this.node = null;
     this.stretchReady = null;
+    this.workletPaused = true;
     this.loaded = false;
   }
 
@@ -934,7 +1162,13 @@ export class PcmTransport {
     await this.waitForFlush(generation);
     if (generation !== this.generation || !this.loaded) return;
     this.pendingPosition = this.positionFrame;
-    this.setState(this.desiredPlaying ? "playing" : "paused");
+    if (this.desiredPlaying) {
+      this.resumeContext();
+      this.resumeWorklet();
+      this.setState("playing");
+    } else {
+      this.setState("paused");
+    }
     await this.fill(this.prebuffer());
   }
 
@@ -1028,13 +1262,26 @@ export class PcmTransport {
         sourceStart = cursor;
         take = Math.min(end - cursor, this.durationFrames - cursor);
       }
-      // Every stem reads the same source-frame range, in parallel, so the
-      // group cannot drift: the fetched length is the group's step.
-      const chunks = await Promise.all(
-        this.loadedSources.map((source) =>
-          source.pcm.fetchRange(sourceStart, sourceStart + take),
-        ),
-      );
+      // Fetch stems in bounded waves (at most 4 concurrent HTTP/1.1 requests)
+      // so 6-stem models + mix never exhaust Safari's 6-connection origin pool
+      // while keeping every loaded source frame-aligned.
+      const maxConcurrent = 4;
+      const chunks: Array<{ frames: number; channels?: Float32Array[] }> = [];
+      for (
+        let offset = 0;
+        offset < this.loadedSources.length;
+        offset += maxConcurrent
+      ) {
+        const batch = await Promise.all(
+          this.loadedSources
+            .slice(offset, offset + maxConcurrent)
+            .map((source) =>
+              source.pcm.fetchRange(sourceStart, sourceStart + take),
+            ),
+        );
+        chunks.push(...batch);
+      }
+      if (!this.loaded) return cursor - start;
       const frames = Math.min(...chunks.map((chunk) => chunk.frames));
       if (frames <= 0) return cursor - start;
       chunks.forEach((chunk, index) => this.deliver(chunk, index));
@@ -1122,12 +1369,16 @@ export class PcmTransport {
         return;
       case "ended":
         this.desiredPlaying = false;
+        this.workletPaused = true;
+        this.node?.port.postMessage({ type: "pause" });
         this.reachedEndValue = true;
         this.pendingPosition = this.durationFrames;
         this.setState("paused");
         return;
       case "loop-complete":
         this.desiredPlaying = false;
+        this.workletPaused = true;
+        this.node?.port.postMessage({ type: "pause" });
         this.reachedEndValue = true;
         this.pendingPosition = this.loopValue
           ? this.loopValue.endFrame

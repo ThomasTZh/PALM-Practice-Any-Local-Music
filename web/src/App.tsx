@@ -458,7 +458,11 @@ export function App({
         ordered.map(async (stem): Promise<Lane> => {
           const label = stem.role || stem.id;
           try {
-            const peaks = await api.fetchStemPeaks(next.id, label);
+            const cacheKey = stem.cacheKey ?? next.stemCacheKey ?? null;
+            const peaks =
+              cacheKey !== null
+                ? await api.fetchStemPeaks(next.id, label, { cacheKey })
+                : await api.fetchStemPeaks(next.id, label);
             return { id: stem.id, name: stem.name, peaks };
           } catch {
             // Keep the lane visible with its label even if its peaks are not
@@ -477,14 +481,31 @@ export function App({
       setMessage(`Opening ${projectId}…`);
       const token = openTokenRef.current + 1;
       openTokenRef.current = token;
+      if (separationAbortRef.current !== null) {
+        separationAbortRef.current.abort();
+        separationAbortRef.current = null;
+        setSeparation({
+          running: false,
+          progress: 0,
+          stage: "",
+          error: null,
+        });
+      }
       try {
         const next = await api.openProject(projectId);
+        if (token !== openTokenRef.current) {
+          return;
+        }
         const [peaks, nextStemLanes] = await Promise.all([
           api.fetchPeaks(next.asset.id),
           loadStemLanes(next),
         ]);
+        if (token !== openTokenRef.current) {
+          return;
+        }
         const opened = await transport.open(next, next.analysis);
         if (token !== openTokenRef.current) {
+          opened.dispose?.();
           return;
         }
         revisionRef.current = next.revision;
@@ -537,7 +558,13 @@ export function App({
   );
 
   const handleAnalyzed = useCallback(
-    (snapshot: AnalysisSnapshot) => {
+    (snapshot: AnalysisSnapshot, originProjectId?: string) => {
+      if (
+        originProjectId !== undefined &&
+        projectRef.current?.id !== originProjectId
+      ) {
+        return;
+      }
       const player = active.player;
       player.updateGrid?.({
         bpm: snapshot.bpm ?? 120,
@@ -671,16 +698,25 @@ export function App({
         progress: 1,
         stage: "Activating stems…",
       }));
-      const refreshed = await api.openProject(project.id);
-      if (controller.signal.aborted) {
+      const refreshed = await api.openProject(separationProjectId);
+      if (
+        controller.signal.aborted ||
+        projectRef.current?.id !== separationProjectId
+      ) {
         return;
       }
       const nextStemLanes = await loadStemLanes(refreshed);
-      if (controller.signal.aborted) {
+      if (
+        controller.signal.aborted ||
+        projectRef.current?.id !== separationProjectId
+      ) {
         return;
       }
       const opened = await transport.open(refreshed, refreshed.analysis);
-      if (controller.signal.aborted) {
+      if (
+        controller.signal.aborted ||
+        projectRef.current?.id !== separationProjectId
+      ) {
         opened.dispose?.();
         return;
       }
@@ -690,7 +726,10 @@ export function App({
       setSections(preservedSections);
       setRuntime(opened);
       await opened.ready;
-      if (controller.signal.aborted) {
+      if (
+        controller.signal.aborted ||
+        projectRef.current?.id !== separationProjectId
+      ) {
         return;
       }
       applyStudioRuntimeSnapshot(opened, snapshot, {
@@ -1041,6 +1080,7 @@ export function App({
         <aside className="studio-rail" data-testid="studio-rail">
           {project !== null && (
             <AnalysisPanel
+              key={project.id}
               projectId={project.id}
               analysis={project.analysis}
               client={analysisClient}

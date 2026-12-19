@@ -133,14 +133,37 @@ export function createRangedPcmLoader({
       );
     }
 
-    const view = new DataView(buffer);
     const samples = new Float32Array(frames);
-    for (let frame = 0; frame < frames; frame += 1) {
-      let sum = 0;
-      for (let channel = 0; channel < channels; channel += 1) {
-        sum += view.getFloat32((frame * channels + channel) * 4, true);
+    const isLittleEndian =
+      new Uint8Array(new Uint16Array([0x00ff]).buffer)[0] === 0xff;
+    if (isLittleEndian && buffer.byteLength % 4 === 0) {
+      const floats = new Float32Array(buffer);
+      if (channels === 1) {
+        samples.set(floats);
+      } else if (channels === 2) {
+        for (let frame = 0; frame < frames; frame += 1) {
+          samples[frame] = (floats[frame * 2] + floats[frame * 2 + 1]) * 0.5;
+        }
+      } else {
+        const inv = 1 / channels;
+        for (let frame = 0; frame < frames; frame += 1) {
+          let sum = 0;
+          const base = frame * channels;
+          for (let channel = 0; channel < channels; channel += 1) {
+            sum += floats[base + channel];
+          }
+          samples[frame] = sum * inv;
+        }
       }
-      samples[frame] = sum / channels;
+    } else {
+      const view = new DataView(buffer);
+      for (let frame = 0; frame < frames; frame += 1) {
+        let sum = 0;
+        for (let channel = 0; channel < channels; channel += 1) {
+          sum += view.getFloat32((frame * channels + channel) * 4, true);
+        }
+        samples[frame] = sum / channels;
+      }
     }
 
     return {

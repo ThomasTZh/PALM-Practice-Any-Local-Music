@@ -128,3 +128,116 @@ def test_stem_pcm_416_and_no_range_and_query_paths(tmp_path: Path) -> None:
         assert query.status_code == 200
         assert query.content == expected["bass"][100 * frame_size : 200 * frame_size]
         assert query.headers["x-frame-count"] == "100"
+
+
+def test_stem_pcm_cache_headers_require_matching_version_key(tmp_path: Path) -> None:
+    """Regression for P1-1: unversioned or stale stem PCM requests must not be cached."""
+    client, project, _expected, _frames, channels = make_stem_workspace(tmp_path)
+    key = project.document["stemCacheKey"]
+    frame_size = channels * 4
+    range_header = {"Range": f"bytes=0-{16 * frame_size - 1}"}
+    with client:
+        metadata = client.get(f"/api/projects/{project.id}/stems")
+        assert metadata.status_code == 200
+        urls = [item["url"] for item in metadata.json()["stems"]]
+        assert all(url.endswith(f"?v={key}") for url in urls)
+
+        unversioned = client.get(
+            f"/api/projects/{project.id}/stems/bass/pcm",
+            headers=range_header,
+        )
+        assert unversioned.status_code == 206
+        assert unversioned.headers["cache-control"] == "no-store"
+        assert unversioned.headers["etag"] == f'"{key}"'
+
+        stale = client.get(
+            f"/api/projects/{project.id}/stems/bass/pcm",
+            params={"v": "stale-key"},
+            headers=range_header,
+        )
+        assert stale.status_code == 206
+        assert stale.headers["cache-control"] == "no-store"
+
+        versioned = client.get(
+            f"/api/projects/{project.id}/stems/bass/pcm",
+            params={"v": key},
+            headers=range_header,
+        )
+        assert versioned.status_code == 206
+        assert versioned.headers["cache-control"] == "private, max-age=3600, immutable"
+        assert versioned.headers["etag"] == f'"{key}"'
+
+
+def test_separation_slot_serializes_concurrent_jobs_and_honors_cancel() -> None:
+    """Regression for P2-4: concurrent separation jobs wait their turn and cancel cleanly."""
+    import threading
+    import time
+
+    from basseparate import stems
+    from basseparate.jobs import JobCancelled
+
+    class FakeContext:
+        def __init__(self) -> None:
+            self.cancelled = False
+            self.stages: list[tuple[float, str]] = []
+
+        def check_cancelled(self) -> None:
+            if self.cancelled:
+                raise JobCancelled("cancelled while waiting")
+
+        def progress(self, fraction: float, stage: str) -> None:
+            self.stages.append((fraction, stage))
+
+    first = FakeContext()
+    second = FakeContext()
+    cancelled_ctx = FakeContext()
+    events: list[str] = []
+    first_entered = threading.Event()
+    release_first = threading.Event()
+
+    def run_first() -> None:
+        stems._acquire_separation_slot(first)  # type: ignore[arg-type]
+        try:
+            events.append("first_in")
+            first_entered.set()
+            release_first.wait(timeout=5.0)
+            events.append("first_out")
+        finally:
+            stems._SEPARATION_SERIAL_LOCK.release()
+
+    def run_second() -> None:
+        stems._acquire_separation_slot(second)  # type: ignore[arg-type]
+        try:
+            events.append("second_in")
+        finally:
+            stems._SEPARATION_SERIAL_LOCK.release()
+
+    t1 = threading.Thread(target=run_first)
+    t1.start()
+    assert first_entered.wait(timeout=2.0)
+
+    t2 = threading.Thread(target=run_second)
+    t2.start()
+
+    # While first holds the lock, a third job that gets cancelled raises JobCancelled.
+    def cancel_soon() -> None:
+        time.sleep(0.15)
+        cancelled_ctx.cancelled = True
+
+    canceller = threading.Thread(target=cancel_soon)
+    canceller.start()
+    try:
+        try:
+            stems._acquire_separation_slot(cancelled_ctx)  # type: ignore[arg-type]
+            stems._SEPARATION_SERIAL_LOCK.release()
+            raise AssertionError("cancelled waiter should not acquire separation slot")
+        except JobCancelled:
+            pass
+    finally:
+        canceller.join(timeout=2.0)
+        release_first.set()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+
+    assert events == ["first_in", "first_out", "second_in"]
+    assert any("waiting" in stage for _, stage in second.stages)

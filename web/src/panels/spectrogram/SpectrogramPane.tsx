@@ -80,11 +80,13 @@ function scaleGradient(): string {
   return `linear-gradient(to right, ${stops.join(", ")})`;
 }
 
+const MAX_SPECTROGRAM_PCM_FRAMES = 48_000 * 360; // 6 minutes @ 48 kHz
+
 /**
  * Collapsible spectrogram pane. It shares the viewport, width and playhead of
  * the waveform pane, computes the image in a worker (never on this thread) and
- * caches it per (start, width, FFT). Collapsing only hides the body, so the
- * shared timeline above keeps its geometry.
+ * caches it per (start, zoom, width, FFT). Collapsing only hides the body, so
+ * the shared timeline above keeps its geometry.
  */
 export function SpectrogramPane({
   projectId,
@@ -146,7 +148,12 @@ export function SpectrogramPane({
       return;
     }
     let cancelled = false;
-    const key = spectrogramCacheKey(viewport.startSeconds, widthPx, fftSize);
+    const key = spectrogramCacheKey(
+      viewport.startSeconds,
+      widthPx,
+      fftSize,
+      viewport.secondsPerPixel,
+    );
 
     function consume(promise: Promise<SpectrogramImage>): void {
       promise
@@ -193,6 +200,12 @@ export function SpectrogramPane({
     );
     const startFrame = Math.min(frames - 1, requestedStart);
     const endFrame = Math.min(frames, Math.max(startFrame + 1, requestedEnd));
+    if (endFrame - startFrame > MAX_SPECTROGRAM_PCM_FRAMES) {
+      setLoading(false);
+      setImage(null);
+      setError("Zoom in to 6 minutes or less to render the spectrogram.");
+      return;
+    }
 
     setLoading(true);
     setError(null);

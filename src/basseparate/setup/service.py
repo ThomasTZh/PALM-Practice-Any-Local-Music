@@ -8,6 +8,7 @@ from typing import Any
 from basseparate.config import RuntimePaths, runtime_paths
 from basseparate.jobs import JobCancelled, JobContext, JobManager
 from basseparate.model_registry import ModelRegistryError, load_registry, verify_registry
+from basseparate.platform_support import macos_sleep_guard
 from basseparate.setup.checks import system_checks
 from basseparate.setup.download import Fetch
 from basseparate.setup.environments import (
@@ -74,6 +75,9 @@ class SetupService:
         state = self.state.load()
         skipped = state.get("skipped") is True
         checks_ok = all(bool(check.get("ok")) for check in checks.values())
+        runtime_checks_ok = all(
+            bool(check.get("ok")) for name, check in checks.items() if name != "disk"
+        )
         env_installed = any(bool(item.get("installed")) for item in environments.values())
         env_complete = any(
             bool(item.get("installed")) and bool(item.get("complete"))
@@ -89,7 +93,10 @@ class SetupService:
         media_ready = media_tools_ready(self.runtime) or (
             bool(checks.get("ffmpeg", {}).get("ok")) and bool(checks.get("ffprobe", {}).get("ok"))
         )
-        ready = checks_ok and env_ready and model_ready and media_ready and not skipped
+        # Keep the 5 GiB free-disk gate in checks_ok for setup downloads, but
+        # do not reopen Setup or lock out local separation once the runtime,
+        # media tools, and at least one model are already installed.
+        ready = runtime_checks_ok and env_ready and model_ready and media_ready and not skipped
         return {
             "mode": self.runtime.mode,
             "platform": platform_name(),
@@ -149,12 +156,13 @@ class SetupService:
         if not params.get("accept_licenses"):
             raise SetupError("licence acceptance is required before installing tools")
         try:
-            result = install_tools(
-                self.runtime,
-                progress=self._job_progress(context),
-                cancel=lambda: context.cancelled,
-                installer=self.tool_installer,
-            )
+            with macos_sleep_guard():
+                result = install_tools(
+                    self.runtime,
+                    progress=self._job_progress(context),
+                    cancel=lambda: context.cancelled,
+                    installer=self.tool_installer,
+                )
         except SetupCancelled as error:
             raise JobCancelled(context.job_id) from error
         self.state.record("tools", installed=result)
@@ -164,11 +172,12 @@ class SetupService:
         if not params.get("accept_licenses"):
             raise SetupError("licence acceptance is required before installing media tools")
         try:
-            result = install_media_tools(
-                self.runtime,
-                progress=self._job_progress(context),
-                cancel=lambda: context.cancelled,
-            )
+            with macos_sleep_guard():
+                result = install_media_tools(
+                    self.runtime,
+                    progress=self._job_progress(context),
+                    cancel=lambda: context.cancelled,
+                )
         except SetupCancelled as error:
             raise JobCancelled(context.job_id) from error
         self.state.record("media_tools", installed=result)
@@ -179,24 +188,25 @@ class SetupService:
         results: dict[str, object] = {}
         count = len(variants)
         try:
-            for index, variant in enumerate(variants):
-                context.check_cancelled()
+            with macos_sleep_guard():
+                for index, variant in enumerate(variants):
+                    context.check_cancelled()
 
-                def report_environment(
-                    fraction: float,
-                    message: str,
-                    *,
-                    base: int = index,
-                ) -> None:
-                    self._job_progress(context)((base + fraction) / count, message)
+                    def report_environment(
+                        fraction: float,
+                        message: str,
+                        *,
+                        base: int = index,
+                    ) -> None:
+                        self._job_progress(context)((base + fraction) / count, message)
 
-                results[variant] = create_environment(
-                    variant,
-                    runtime=self.runtime,
-                    run_uv=self.run_uv,
-                    progress=report_environment,
-                    cancel=lambda: context.cancelled,
-                )
+                    results[variant] = create_environment(
+                        variant,
+                        runtime=self.runtime,
+                        run_uv=self.run_uv,
+                        progress=report_environment,
+                        cancel=lambda: context.cancelled,
+                    )
         except SetupCancelled as error:
             raise JobCancelled(context.job_id) from error
         self.state.record("environments", installed=results)
@@ -207,14 +217,15 @@ class SetupService:
             raise SetupError("licence acceptance is required before installing models")
         model_ids = params.get("model_ids") or []
         try:
-            states = install_models(
-                model_ids,
-                runtime=self.runtime,
-                fetch=self.fetch,
-                progress=self._job_progress(context),
-                cancel=lambda: context.cancelled,
-                force=bool(params.get("force")),
-            )
+            with macos_sleep_guard():
+                states = install_models(
+                    model_ids,
+                    runtime=self.runtime,
+                    fetch=self.fetch,
+                    progress=self._job_progress(context),
+                    cancel=lambda: context.cancelled,
+                    force=bool(params.get("force")),
+                )
         except SetupCancelled as error:
             raise JobCancelled(context.job_id) from error
         result = [state.to_dict() for state in states]

@@ -518,3 +518,169 @@ describe("count-in independence (t37)", () => {
     engine.dispose();
   });
 });
+
+describe("mono source with stereo stems (H2)", () => {
+  it("preserves per-stem channelCount and frameCount and fetches 8-byte stereo ranges", async () => {
+    const monoFrames = 4096;
+    const options = studioPlayerOptionsFromProject(
+      {
+        id: "mono-project",
+        durationSeconds: monoFrames / RATE,
+        asset: {
+          sampleRate: RATE,
+          channels: 1,
+        },
+        stems: [
+          {
+            id: "bass",
+            role: "bass",
+            channels: 2,
+            frames: monoFrames,
+          },
+        ],
+        grid: null,
+      },
+      { frameCount: monoFrames },
+    );
+
+    expect(options.channelCount).toBe(1);
+    expect(options.stems).toEqual([
+      {
+        id: "bass",
+        url: "/api/projects/mono-project/stems/bass/pcm",
+        channelCount: 2,
+        frameCount: monoFrames,
+      },
+    ]);
+
+    const monoBytes = makeSourceBytes([new Float32Array(monoFrames).fill(0.2)]);
+    const stereoBytes = makeSourceBytes([
+      new Float32Array(monoFrames).fill(0.1),
+      new Float32Array(monoFrames).fill(-0.1),
+    ]);
+    const requestedRanges: Array<{ url: string; start: number; end: number }> =
+      [];
+    const node = new FakeNode();
+    const engine = createStudioPlayer({
+      ...options,
+      transportOptions: {
+        contextFactory: () => ({
+          currentTime: 0,
+          sampleRate: RATE,
+          destination: null,
+        }),
+        workletFactory: () => node,
+        fetchBytes: async (url, start, end) => {
+          requestedRanges.push({ url, start, end });
+          return applyRange(
+            url.includes("/stems/") ? stereoBytes : monoBytes,
+            start,
+            end,
+          );
+        },
+        workerFactory: null,
+        stretchBytes: new ArrayBuffer(8),
+        prebufferFrames: 1024,
+        lookaheadFrames: 2048,
+        chunkFrames: 1024,
+        preRollFrames: 0,
+        capacityFrames: 4096,
+      },
+    });
+    await engine.ready;
+    const mixReq = requestedRanges.find((r) => !r.url.includes("/stems/"));
+    const stemReq = requestedRanges.find((r) => r.url.includes("/stems/"));
+    expect(mixReq).toBeDefined();
+    expect(stemReq).toBeDefined();
+    // 1024 frames * 4 bytes = 4096 bytes for mono mix; 1024 * 8 = 8192 bytes for stereo stem.
+    expect(mixReq!.end - mixReq!.start + 1).toBe(1024 * 4);
+    expect(stemReq!.end - stemReq!.start + 1).toBe(1024 * 8);
+    expect(stemReq!.start % 8).toBe(0);
+    expect((stemReq!.end + 1) % 8).toBe(0);
+    engine.dispose();
+  });
+
+  it("appends stemCacheKey to stem PCM URLs when missing (P1-1)", () => {
+    const options = studioPlayerOptionsFromProject({
+      id: "p1",
+      durationSeconds: 10,
+      asset: { sampleRate: 48_000, channels: 2 },
+      stemCacheKey: "cache-v2",
+      stems: [
+        {
+          id: "stem-bass",
+          role: "bass",
+          audioUrl: "/api/projects/p1/stems/bass/pcm",
+        },
+        {
+          id: "stem-drums",
+          role: "drums",
+          audioUrl: "/api/projects/p1/stems/drums/pcm?v=explicit-v1",
+        },
+      ],
+      grid: null,
+    });
+    expect(options.stems?.[0].url).toBe(
+      "/api/projects/p1/stems/bass/pcm?v=cache-v2",
+    );
+    expect(options.stems?.[1].url).toBe(
+      "/api/projects/p1/stems/drums/pcm?v=explicit-v1",
+    );
+  });
+
+  it("surfaces audio output change notice through StudioPlayer and clears on play (P2-2)", async () => {
+    const listeners = new Set<() => void>();
+    const context: AudioContextLike = {
+      currentTime: 0,
+      sampleRate: RATE,
+      state: "running",
+      destination: null,
+      resume: () => {
+        context.state = "running";
+        return Promise.resolve();
+      },
+      addEventListener: (_type: string, listener: () => void) => {
+        listeners.add(listener);
+      },
+      removeEventListener: (_type: string, listener: () => void) => {
+        listeners.delete(listener);
+      },
+    };
+    const mixBytes = makeSourceBytes([
+      new Float32Array(FRAMES).fill(0.1),
+      new Float32Array(FRAMES).fill(-0.1),
+    ]);
+    const node = new FakeNode();
+    const engine = createStudioPlayer({
+      projectId: "p1",
+      mixUrl: "memory://mix",
+      sampleRate: RATE,
+      channelCount: 2,
+      frameCount: FRAMES,
+      transportOptions: {
+        contextFactory: () => context,
+        workletFactory: () => node,
+        fetchBytes: async (_url, start, end) => applyRange(mixBytes, start, end),
+        workerFactory: null,
+        stretchBytes: new ArrayBuffer(8),
+        prebufferFrames: 1024,
+        lookaheadFrames: 2048,
+        chunkFrames: 1024,
+        preRollFrames: 0,
+        capacityFrames: 4096,
+      },
+    });
+    await engine.ready;
+    engine.player.play();
+    expect(engine.getNotice()).toBeNull();
+
+    context.state = "interrupted";
+    for (const listener of listeners) listener();
+    expect(engine.player.getState().status).toBe("paused");
+    expect(engine.getNotice()).toContain("Audio output changed");
+
+    engine.player.play();
+    expect(engine.getNotice()).toBeNull();
+    engine.dispose();
+  });
+});

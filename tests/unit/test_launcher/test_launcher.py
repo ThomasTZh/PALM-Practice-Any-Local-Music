@@ -272,7 +272,9 @@ def test_terminal_command_selects_the_first_available_emulator() -> None:
         seen.append(name)
         return "/usr/bin/xterm" if name == "xterm" else None
 
-    command = terminal_command(["python", "-m", "basseparate.launcher"], which=which)
+    command = terminal_command(
+        ["python", "-m", "basseparate.launcher"], which=which, platform="linux"
+    )
     assert command == ["/usr/bin/xterm", "-e", "python", "-m", "basseparate.launcher"]
     assert seen == ["x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "xterm"]
 
@@ -373,6 +375,7 @@ def test_open_terminal_attaches_a_guarded_child_and_falls_back() -> None:
         which=which,
         popen=popen,
         environment={"DISPLAY": ":0"},
+        platform="linux",
     )
     command, kwargs = calls[0]
     assert command[:2] == ["/usr/bin/x-terminal-emulator", "-e"]
@@ -387,9 +390,10 @@ def test_open_terminal_attaches_a_guarded_child_and_falls_back() -> None:
         which=which,
         popen=popen,
         environment={launcher.TERMINAL_MARKER: "1"},
+        platform="linux",
     )
     assert len(calls) == before
-    assert not open_terminal([], which=lambda _name: None, popen=popen)
+    assert not open_terminal([], which=lambda _name: None, popen=popen, platform="linux")
     assert terminal_active({launcher.TERMINAL_MARKER: "1"}) is True
     assert terminal_active({}) is False
 
@@ -694,3 +698,373 @@ def test_uvicorn_owned_socket_is_not_closed_again() -> None:
     unowned = Socket()
     cli._close_if_owned(unowned, False, "server shutdown")  # type: ignore[arg-type]
     assert unowned.closed is True
+
+
+def test_explicit_window_failure_never_opens_terminal_and_notifies_on_macos(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from basseparate import control
+
+    opened_terminal: list[object] = []
+    alerts: list[Path] = []
+
+    monkeypatch.setattr(control, "run_control", lambda _paths, **_kw: None)
+    monkeypatch.setattr(
+        launcher, "open_terminal", lambda argv: opened_terminal.append(argv) or True
+    )
+    monkeypatch.setattr(launcher, "_show_macos_window_error", lambda log: alerts.append(log))
+    monkeypatch.setattr(launcher.sys, "platform", "darwin")
+    monkeypatch.setattr(launcher.sys, "stdin", io.StringIO())
+
+    code = main(["--window", "--data-dir", str(tmp_path)])
+    assert code == 1
+    assert opened_terminal == []
+    assert alerts == [tmp_path / "logs" / "launcher.log"]
+    assert (
+        "control window unavailable under --window"
+        in (tmp_path / "logs" / "launcher.log").read_text()
+    )
+    assert "could not open the control window" in capsys.readouterr().err
+
+
+def test_open_url_in_browser_uses_usr_bin_open_on_macos(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> Any:
+        seen.append(cmd)
+        return launcher.subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(launcher.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        launcher.shutil, "which", lambda name: "/usr/bin/open" if name == "open" else None
+    )
+    monkeypatch.setattr(launcher.subprocess, "run", fake_run)
+    assert launcher.open_url_in_browser("http://127.0.0.1:4321/") is True
+    assert seen == [["/usr/bin/open", "http://127.0.0.1:4321/"]]
+
+
+def test_show_macos_window_error_suppresses_timeout_expired(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("PALM_NO_GUI_ALERT", raising=False)
+    monkeypatch.setattr(launcher.shutil, "which", lambda name: "/usr/bin/osascript")
+
+    def slow_run(*_args: object, **_kwargs: object) -> Any:
+        raise launcher.subprocess.TimeoutExpired(["osascript"], 30)
+
+    monkeypatch.setattr(launcher.subprocess, "run", slow_run)
+    launcher._show_macos_window_error(tmp_path / "launcher.log")
+
+
+def test_launcher_environment_strips_tcl_and_tk_library(runtime: RuntimePaths) -> None:
+    env = launcher.launcher_environment(
+        runtime,
+        base={
+            "TCL_LIBRARY": "/opt/tcl",
+            "TK_LIBRARY": "/opt/tk",
+            "PYTHONEXECUTABLE": "/tmp/python",
+            "PYTHONUSERBASE": "/tmp/userbase",
+        },
+    )
+    assert "TCL_LIBRARY" not in env
+    assert "TK_LIBRARY" not in env
+    assert "PYTHONEXECUTABLE" not in env
+    assert "PYTHONUSERBASE" not in env
+    assert env["PYTHONNOUSERSITE"] == "1"
+
+
+def test_health_url_bypasses_system_http_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression for P3-3: loopback health checks must ignore HTTP_PROXY."""
+    import http.server
+    import threading
+
+    class HealthHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = b'{"status":"ok"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HealthHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # Point HTTP_PROXY at a dead loopback port; urllib default opener would fail.
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+        assert launcher.health_url(f"http://127.0.0.1:{port}/", timeout=2.0) is True
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_launcher_adopts_orphaned_live_server_and_stops_it_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for P2-5 & F2: adopts an orphaned server only when build identity matches."""
+    from basseparate import __version__
+    from basseparate.config import runtime_build_id
+
+    runtime = runtime_paths(mode="packaged", app_root=tmp_path / "app", data_root=tmp_path / "data")
+    paths = LauncherPaths.from_runtime(runtime)
+    paths.ensure()
+    build_id = runtime_build_id(runtime)
+    orphan = RunState(
+        url="http://127.0.0.1:49123/",
+        port=49123,
+        pid=54321,
+        launcher_pid=99999,
+        started_at="2026-01-01T00:00:00Z",
+        mode="packaged",
+        app_root=str(runtime.app_root),
+        data_root=str(runtime.data_root),
+        build_id=build_id,
+    )
+    write_run_state(paths.state_file, orphan)
+
+    alive_pids = {54321}
+    terminated: list[int] = []
+    spawned: list[object] = []
+
+    monkeypatch.setattr(launcher, "process_is_alive", lambda pid: pid in alive_pids)
+    monkeypatch.setattr(
+        launcher,
+        "process_command",
+        lambda pid: "python -m basseparate.cli serve" if pid == 54321 else None,
+    )
+    monkeypatch.setattr(
+        launcher,
+        "health_payload",
+        lambda url, timeout=1.0: (
+            {
+                "status": "ok",
+                "version": __version__,
+                "app_root": str(runtime.app_root),
+                "data_root": str(runtime.data_root),
+                "build_id": build_id,
+            }
+            if url == orphan.url
+            else None
+        ),
+    )
+    monkeypatch.setattr(
+        launcher,
+        "signal_process",
+        lambda pid, _sig: terminated.append(pid) or alive_pids.discard(pid) or True,
+    )
+    monkeypatch.setattr(
+        launcher.subprocess,
+        "Popen",
+        lambda *args, **kwargs: spawned.append((args, kwargs)),
+    )
+
+    instance = Launcher(paths, open_browser=False)
+    url = instance.start()
+    assert url == orphan.url
+    assert spawned == []
+    assert instance.is_alive() is True
+    rewritten = read_run_state(paths.state_file)
+    assert rewritten is not None
+    assert rewritten.pid == 54321
+    assert rewritten.launcher_pid == launcher.os.getpid()
+    assert rewritten.build_id == build_id
+
+    instance.stop()
+    assert terminated == [54321]
+    assert instance.is_alive() is False
+    assert not paths.state_file.exists()
+
+
+@pytest.mark.parametrize("case", ["different_app_root", "same_path_new_build_id", "unhealthy"])
+def test_launcher_replaces_mismatched_or_unhealthy_orphan_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Regressions for F2 and F4: stale or unhealthy orphans are terminated, not adopted."""
+    from basseparate import __version__
+    from basseparate.config import runtime_build_id
+
+    app_dir = tmp_path / "app"
+    (app_dir / "web" / "dist").mkdir(parents=True)
+    (app_dir / "web" / "dist" / "index.html").write_text("<html>new</html>", encoding="utf-8")
+    runtime = runtime_paths(mode="packaged", app_root=app_dir, data_root=tmp_path / "data")
+    paths = LauncherPaths.from_runtime(runtime)
+    paths.ensure()
+
+    orphan_app_root = (
+        str(tmp_path / "old-app") if case == "different_app_root" else str(runtime.app_root)
+    )
+    orphan_build = (
+        "oldbuild00000000" if case == "same_path_new_build_id" else runtime_build_id(runtime)
+    )
+    orphan = RunState(
+        url="http://127.0.0.1:49124/",
+        port=49124,
+        pid=65432,
+        launcher_pid=99999,
+        started_at="2026-01-01T00:00:00Z",
+        mode="packaged",
+        app_root=orphan_app_root,
+        data_root=str(runtime.data_root),
+        build_id=orphan_build,
+    )
+    write_run_state(paths.state_file, orphan)
+
+    alive_pids = {65432}
+    terminated: list[int] = []
+    started_fresh: list[bool] = []
+
+    monkeypatch.setattr(launcher, "process_is_alive", lambda pid: pid in alive_pids)
+    monkeypatch.setattr(
+        launcher,
+        "process_command",
+        lambda pid: "python -m basseparate.cli serve" if pid == 65432 else None,
+    )
+    monkeypatch.setattr(
+        launcher,
+        "health_payload",
+        lambda _url, timeout=1.0: (
+            None
+            if case == "unhealthy"
+            else {
+                "status": "ok",
+                "version": __version__,
+                "app_root": orphan_app_root,
+                "data_root": str(runtime.data_root),
+                "build_id": orphan_build,
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        launcher,
+        "signal_process",
+        lambda pid, _sig: terminated.append(pid) or alive_pids.discard(pid) or True,
+    )
+
+    class FakeServer:
+        pid = 77777
+
+        def poll(self) -> int | None:
+            return None
+
+    instance = Launcher(paths, open_browser=False, sleep=lambda _s: None)
+
+    def fake_start_server() -> None:
+        started_fresh.append(True)
+        instance._server = FakeServer()  # type: ignore[assignment]
+        instance._url = "http://127.0.0.1:50001/"
+        instance._url_event.set()
+
+    monkeypatch.setattr(instance, "_start_server", fake_start_server)
+    url = instance.start()
+    assert terminated == [65432]
+    assert started_fresh == [True]
+    assert url == "http://127.0.0.1:50001/"
+    instance._lock.release()
+
+
+def test_cli_serve_rejects_second_server_on_same_data_root(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Regression for F4: server-side run/server.lock blocks dual servers on one data root."""
+    from basseparate import cli
+    from basseparate.platform_support import FileLock
+
+    data_root = tmp_path / "data"
+    lock_path = data_root / "run" / "server.lock"
+    with FileLock(lock_path, blocking=False):
+        args = cli.build_parser().parse_args(
+            ["serve", "--no-browser", "--port", "0", "--data-root", str(data_root)]
+        )
+        code = cli.serve(args)
+    assert code == 1
+    assert "another server already owns data root" in capsys.readouterr().err
+
+
+def test_non_owning_controller_timeout_does_not_stop_existing_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for P2-5: duplicate launcher failing health probe must not kill primary."""
+    runtime = runtime_paths(mode="packaged", app_root=tmp_path / "app", data_root=tmp_path / "data")
+    paths = LauncherPaths.from_runtime(runtime)
+    paths.ensure()
+
+    stopped: list[bool] = []
+    controller = launcher.LauncherController(
+        paths,
+        open_browser=False,
+        health_check=lambda _url: False,
+        health_timeout=0.0,
+    )
+    monkeypatch.setattr(controller._launcher, "start", lambda: "http://127.0.0.1:41111/")
+    monkeypatch.setattr(controller._launcher, "stop", lambda: stopped.append(True))
+    controller._launcher._owns_instance = False
+
+    with pytest.raises(launcher.LauncherError, match="did not become healthy"):
+        controller.start()
+    assert stopped == []
+
+
+def test_env_palm_open_browser_zero_disables_browser_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for P3-2: PALM_OPEN_BROWSER=0 suppresses browser launch for Finder smokes."""
+    from basseparate import control
+
+    seen: list[bool] = []
+    monkeypatch.setenv("PALM_OPEN_BROWSER", "0")
+    monkeypatch.setattr(
+        control,
+        "run_control",
+        lambda _paths, *, open_browser=True, **_kw: seen.append(open_browser) or 0,
+    )
+    code = main(["--window", "--data-dir", str(tmp_path)])
+    assert code == 0
+    assert seen == [False]
+
+
+def test_launcher_includes_macos_quarantine_hint_on_server_block_or_sigkill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for F3: Gatekeeper blocking child python3.11 surfaces xattr hint."""
+    from basseparate import platform_support
+
+    monkeypatch.setattr(platform_support, "MACOS", True)
+    app_root = tmp_path / "PALM.app" / "Contents" / "Resources" / "app"
+    app_root.mkdir(parents=True)
+    runtime = runtime_paths(mode="packaged", app_root=app_root, data_root=tmp_path / "data")
+    paths = LauncherPaths.from_runtime(runtime)
+    paths.ensure()
+
+    # Case 1: Popen raises PermissionError.
+    def deny_popen(*_args: object, **_kwargs: object) -> object:
+        raise PermissionError("Operation not permitted")
+
+    blocked = launcher.Launcher(paths, open_browser=False, popen_factory=deny_popen)
+    with pytest.raises(launcher.LauncherError, match="xattr -dr com.apple.quarantine"):
+        blocked._start_server()
+
+    # Case 2: spawned server dies with SIGKILL (-9) before printing bootstrap URL.
+    class KilledServer:
+        returncode = -9
+
+        def poll(self) -> int:
+            return -9
+
+    killed = launcher.Launcher(paths, open_browser=False, startup_timeout=1.0)
+    killed._server = KilledServer()  # type: ignore[assignment]
+    killed._server_executable = str(app_root / "python" / "bin" / "python3.11")
+    with pytest.raises(launcher.LauncherError, match="xattr -dr com.apple.quarantine"):
+        killed._wait_for_url()

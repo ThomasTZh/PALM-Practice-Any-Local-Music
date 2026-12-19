@@ -192,7 +192,7 @@ button:disabled {
   cursor: pointer;
 }
 
-.setup-environment-card:has(input:checked) {
+.setup-environment-card--selected {
   border-color: var(--accent);
   background: rgba(49, 168, 136, 0.08);
 }

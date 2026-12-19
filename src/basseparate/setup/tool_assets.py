@@ -1,16 +1,19 @@
 """Pinned Windows/macOS tool assets and per-user extraction.
 
-Linux uses the preserved Sonic Visualiser/Piper AppImage installer. macOS uses
-the official Sonic Annotator and Vamp Plugin Pack releases after the setup
-licence gate, extracted below the writable data root. Windows analysis is
-intentionally blocked while the 64-bit plugin bundle is rebuilt; no Windows
-Vamp asset is offered and no elevation/manual DLL path is requested. No asset
-is installed system-wide.
+Linux uses the preserved Sonic Visualiser/Piper AppImage installer. Packaged
+macOS and Windows builds bundle prebuilt arm64/x64 Sonic Annotator and Vamp
+plugin payloads. In macOS source checkouts, Sonic Annotator is downloaded from
+the pinned release tarball and the pinned arm64 QM Vamp / NNLS-Chroma plugins
+are built locally via ``packaging/bundled-tools/build-macos-vamp.sh`` (the
+upstream Vamp Plugin Pack DMG is a GUI installer without standalone dylibs).
+Windows source-mode analysis remains blocked without the bundled 64-bit plugin
+payload. No asset is installed system-wide.
 """
 
 from __future__ import annotations
 
 import hashlib
+import platform as platform_module
 import shutil
 import subprocess
 import sys
@@ -24,7 +27,12 @@ from typing import Literal
 
 from basseparate import platform_support
 from basseparate.config import RuntimePaths
-from basseparate.platform_support import hidden_process_kwargs, plugin_suffix
+from basseparate.platform_support import (
+    hidden_process_kwargs,
+    isolated_process_kwargs,
+    plugin_suffix,
+    terminate_subprocess_tree,
+)
 from basseparate.setup.download import download_verified
 from basseparate.setup.errors import SetupCancelled, SetupInstallError
 
@@ -70,17 +78,6 @@ PLATFORM_ASSETS: dict[tuple[str, str], PinnedToolAsset] = {
         filename="sonic-annotator-1.7.0-macos.tar.gz",
         kind="tar.gz",
         install_name="sonic-annotator-1.7.0",
-    ),
-    ("macos", "vamp_plugin_pack"): PinnedToolAsset(
-        tool="vamp_plugin_pack",
-        platform="macos",
-        version="2.0",
-        url="https://github.com/vamp-plugins/vamp-plugin-pack/releases/download/v2.0/Vamp.Plugin.Pack.Installer-2.0.dmg",
-        sha256="60e2569ab064dbaf9ca8a4c3cf8465298b91ea3be1b34c5395d45c1ca4c53f10",
-        size=48_745_081,
-        filename="Vamp.Plugin.Pack.Installer-2.0.dmg",
-        kind="dmg",
-        install_name="vamp-plugins",
     ),
 }
 
@@ -151,14 +148,56 @@ def _verify_archive(asset: PinnedToolAsset, path: Path) -> None:
         )
 
 
-def _download(asset: PinnedToolAsset, path: Path) -> None:
+def _download(asset: PinnedToolAsset, path: Path, *, cancel: Cancel | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     download_verified(
         asset.url,
         path,
         size_bytes=asset.size,
         sha256=asset.sha256,
+        cancel=cancel,
     )
+
+
+def _cancellable_run(
+    command: list[str], *, cancel: Cancel | None = None
+) -> subprocess.CompletedProcess[str]:
+    if cancel is None:
+        return subprocess.run(
+            command, capture_output=True, text=True, check=False, **hidden_process_kwargs()
+        )
+    with (
+        tempfile.TemporaryFile(mode="w+") as stdout_file,
+        tempfile.TemporaryFile(mode="w+") as stderr_file,
+    ):
+        popen_kwargs = {**isolated_process_kwargs(), **hidden_process_kwargs()}
+        process = subprocess.Popen(
+            command,
+            stdout=stdout_file,
+            stderr=stderr_file,
+            text=True,
+            **popen_kwargs,
+        )
+        try:
+            while process.poll() is None:
+                if cancel():
+                    terminate_subprocess_tree(process, grace_seconds=2.0)
+                    raise SetupCancelled("tool installation cancelled")
+                try:
+                    process.wait(timeout=0.1)
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if process.poll() is None:
+                terminate_subprocess_tree(process, grace_seconds=0.0)
+        stdout_file.seek(0)
+        stderr_file.seek(0)
+        return subprocess.CompletedProcess(
+            command,
+            process.returncode if process.returncode is not None else 1,
+            stdout_file.read(),
+            stderr_file.read(),
+        )
 
 
 WINDOWS_ANALYSIS_BLOCKER = (
@@ -169,41 +208,86 @@ WINDOWS_ANALYSIS_BLOCKER = (
 )
 
 
-def _install_vamp_macos(
-    asset: PinnedToolAsset, archive: Path, target: Path, runner: Runner
+MACOS_SOURCE_VAMP_GUIDANCE = (
+    "Install Xcode Command Line Tools and Homebrew Boost (`brew install boost`), "
+    "then retry or run `packaging/bundled-tools/build-macos-vamp.sh`, or use the "
+    "packaged PALM.app bundle which includes prebuilt arm64 Vamp plugins."
+)
+
+
+def _ensure_tools_root(runtime: RuntimePaths) -> Path:
+    if runtime.packaged:
+        return runtime.ensure_data_path(runtime.tools_root)
+    runtime.tools_root.mkdir(parents=True, exist_ok=True)
+    return runtime.tools_root
+
+
+def _macos_vamp_complete(directory: Path, suffix: str) -> bool:
+    return (directory / f"qm-vamp-plugins{suffix}").is_file() and (
+        directory / f"nnls-chroma{suffix}"
+    ).is_file()
+
+
+def _install_vamp_macos_from_source(
+    runtime: RuntimePaths,
+    target: Path,
+    runner: Runner,
+    *,
+    which: Callable[[str], str | None] = shutil.which,
 ) -> None:
-    target.mkdir(parents=True, exist_ok=True)
-    mount = Path(tempfile.mkdtemp(prefix="palm-vamp-dmg-"))
-    expanded = Path(tempfile.mkdtemp(prefix="palm-vamp-pkg-"))
-    try:
-        result = runner(
-            ["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", str(mount), str(archive)]
+    suffix = plugin_suffix()
+    if platform_support.MACOS and platform_module.machine().lower() not in {"arm64", "aarch64"}:
+        raise SetupInstallError(
+            "PALM macOS Vamp plugin builds target Apple Silicon (arm64) only; "
+            f"detected {platform_module.machine()}."
         )
-        if result is not None and getattr(result, "returncode", 0) not in (0, None):
-            raise SetupInstallError(f"hdiutil could not mount {asset.url}")
-        package = next(iter(mount.rglob("*.pkg")), None)
-        if package is not None:
-            expanded_result = runner(["pkgutil", "--expand-full", str(package), str(expanded)])
-            if expanded_result is not None and getattr(expanded_result, "returncode", 0) not in (
-                0,
-                None,
-            ):
-                raise SetupInstallError(f"pkgutil could not expand {package}")
-            source_root = expanded
-        else:
-            source_root = mount
-        binaries = sorted(source_root.rglob(f"*{plugin_suffix()}"))
-        if not binaries:
+    prebuilt = runtime.app_root / "storage" / "bundled-tools" / "macos" / "vamp-plugins"
+    if _macos_vamp_complete(prebuilt, suffix):
+        _publish_tree(prebuilt, target)
+        return
+    script = runtime.app_root / "packaging" / "bundled-tools" / "build-macos-vamp.sh"
+    if not script.is_file():
+        raise SetupInstallError(
+            f"macOS Vamp source build helper is missing at {script}. {MACOS_SOURCE_VAMP_GUIDANCE}"
+        )
+    missing = [tool for tool in ("make", "clang++", "curl", "brew") if which(tool) is None]
+    if missing:
+        raise SetupInstallError(
+            "macOS source checkouts must compile pinned arm64 QM Vamp and NNLS-Chroma "
+            f"plugins locally, but {', '.join(missing)} is not on PATH. "
+            f"{MACOS_SOURCE_VAMP_GUIDANCE}"
+        )
+    brew_result = runner(["brew", "--prefix"])
+    brew_code = getattr(brew_result, "returncode", 0) if brew_result is not None else 0
+    brew_prefix = str(getattr(brew_result, "stdout", "") or "").strip()
+    if brew_code != 0 or not brew_prefix or not (Path(brew_prefix) / "include" / "boost").is_dir():
+        raise SetupInstallError(
+            "Homebrew Boost headers were not found for building macOS Vamp plugins. "
+            f"{MACOS_SOURCE_VAMP_GUIDANCE}"
+        )
+    _ensure_tools_root(runtime)
+    with tempfile.TemporaryDirectory(prefix=".vamp-build-", dir=runtime.tools_root) as scratch:
+        out_dir = Path(scratch) / "out"
+        build_result = runner(["/bin/sh", str(script), str(out_dir)])
+        build_code = getattr(build_result, "returncode", 0) if build_result is not None else 0
+        if build_code != 0:
+            raw_err = (
+                str(getattr(build_result, "stderr", "") or "")
+                or str(getattr(build_result, "stdout", "") or "")
+            ).strip()
+            tail = " | ".join(line.strip() for line in raw_err.splitlines()[-4:] if line.strip())
+            detail = f": {tail}" if tail else ""
             raise SetupInstallError(
-                "the Vamp Plugin Pack DMG contained no plugin libraries; install it "
-                "as the current user and retry."
+                f"macOS Vamp plugin build failed ({build_code}){detail}. "
+                f"{MACOS_SOURCE_VAMP_GUIDANCE}"
             )
-        for binary in binaries:
-            shutil.copy2(binary, target / binary.name)
-    finally:
-        runner(["hdiutil", "detach", str(mount), "-quiet"])
-        shutil.rmtree(mount, ignore_errors=True)
-        shutil.rmtree(expanded, ignore_errors=True)
+        built_plugins = out_dir / "vamp-plugins"
+        if not _macos_vamp_complete(built_plugins, suffix):
+            raise SetupInstallError(
+                f"macOS Vamp build did not produce qm-vamp-plugins{suffix} and "
+                f"nnls-chroma{suffix} under {built_plugins}. {MACOS_SOURCE_VAMP_GUIDANCE}"
+            )
+        _publish_tree(built_plugins, target)
 
 
 def install_sonic_annotator(
@@ -211,6 +295,7 @@ def install_sonic_annotator(
     *,
     platform: PlatformName | None = None,
     downloader: Downloader | None = None,
+    cancel: Cancel | None = None,
 ) -> Path:
     selected = platform or platform_name()
     asset = asset_for(selected, "sonic_annotator")
@@ -219,13 +304,13 @@ def install_sonic_annotator(
     executable = target / executable_name
     if executable.is_file():
         return executable
-    runtime.ensure_data_path(runtime.tools_root)
+    _ensure_tools_root(runtime)
     with tempfile.TemporaryDirectory(prefix=".sonic-annotator-", dir=runtime.tools_root) as tmp:
         archive = Path(tmp) / asset.filename
         if downloader is not None:
             downloader(asset, archive)
         else:
-            _download(asset, archive)
+            _download(asset, archive, cancel=cancel)
         _verify_archive(asset, archive)
         extracted = Path(tmp) / "extracted"
         extracted.mkdir()
@@ -250,35 +335,29 @@ def install_vamp_plugin_pack(
     platform: PlatformName | None = None,
     downloader: Downloader | None = None,
     runner: Runner | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    cancel: Cancel | None = None,
 ) -> Path:
+    del downloader  # macOS source builds compile pinned commits via build-macos-vamp.sh.
     selected = platform or platform_name()
     if selected == "windows":
         raise SetupInstallError(WINDOWS_ANALYSIS_BLOCKER)
-    asset = asset_for(selected, "vamp_plugin_pack")
-    target = runtime.tools_root / asset.install_name
-    plugin = target / f"qm-vamp-plugins{plugin_suffix()}"
-    if plugin.is_file():
+    if selected != "macos":
+        raise SetupInstallError("Vamp pack platform installation is only for macOS")
+    target = runtime.tools_root / "vamp-plugins"
+    suffix = plugin_suffix()
+    if _macos_vamp_complete(target, suffix):
         return target
-    runtime.ensure_data_path(runtime.tools_root)
-    run = runner or (
-        lambda command: subprocess.run(
-            command, capture_output=True, text=True, check=False, **hidden_process_kwargs()
+    if cancel is not None and cancel():
+        raise SetupCancelled("tool installation cancelled")
+    _ensure_tools_root(runtime)
+    run = runner or (lambda command: _cancellable_run(command, cancel=cancel))
+    _install_vamp_macos_from_source(runtime, target, run, which=which)
+    if not _macos_vamp_complete(target, suffix):
+        raise SetupInstallError(
+            f"Vamp plugin build did not install qm-vamp-plugins{suffix} and "
+            f"nnls-chroma{suffix} under {target}"
         )
-    )
-    cache = runtime.tools_root / "cache"
-    cache.mkdir(parents=True, exist_ok=True)
-    archive = cache / asset.filename
-    if downloader is not None:
-        downloader(asset, archive)
-    else:
-        _download(asset, archive)
-    _verify_archive(asset, archive)
-    if selected == "macos":
-        _install_vamp_macos(asset, archive, target, run)
-    else:
-        raise SetupInstallError("Vamp pack platform extraction is only for macOS")
-    if not plugin.is_file():
-        raise SetupInstallError(f"Vamp plugin pack did not install {plugin.name} under {target}")
     return target
 
 
@@ -296,7 +375,7 @@ def install_platform_tools(
         raise SetupInstallError("use the preserved Linux Piper installer")
     if progress is not None:
         progress(0.05, "installing Sonic Annotator")
-    install_sonic_annotator(runtime, platform=selected, downloader=downloader)
+    install_sonic_annotator(runtime, platform=selected, downloader=downloader, cancel=cancel)
     if cancel is not None and cancel():
         raise SetupCancelled("tool installation cancelled")
     if selected == "windows":
@@ -305,7 +384,9 @@ def install_platform_tools(
         return
     if progress is not None:
         progress(0.6, "installing Vamp plugin pack")
-    install_vamp_plugin_pack(runtime, platform=selected, downloader=downloader, runner=runner)
+    install_vamp_plugin_pack(
+        runtime, platform=selected, downloader=downloader, runner=runner, cancel=cancel
+    )
     if progress is not None:
         progress(1.0, "tools installed")
 

@@ -171,7 +171,12 @@ describe("SetupWizard", () => {
     expect(screen.queryByLabelText("Accept GPL tool licences")).toBeNull();
     expect(screen.queryByTestId("setup-tools-install")).toBeNull();
     expect(screen.getByText("Vamp Plugin Pack")).toBeInTheDocument();
-    expect(screen.getByText("Sonic Annotator")).toBeInTheDocument();
+    expect(
+      screen.getByTestId("licence-component-tool-sonic"),
+    ).toHaveTextContent("Sonic Annotator");
+    expect(
+      screen.getByTestId("bundled-component-bundled-sonic-annotator"),
+    ).toHaveTextContent("Sonic Annotator");
     expect(screen.getByTestId("setup-media-install")).toBeDisabled();
     expect(screen.getByTestId("setup-recommended-install")).toBeDisabled();
   });
@@ -504,7 +509,11 @@ describe("SetupWizard", () => {
     fireEvent.click(screen.getByTestId("setup-accept-required"));
     expect(screen.getByLabelText("Accept media tools licences")).toBeChecked();
     expect(screen.getByLabelText("Accept GPL tool licences")).toBeChecked();
-    expect(screen.getByLabelText("CPU environment")).toBeChecked();
+    const cpuRadio = screen.getByLabelText("CPU environment");
+    expect(cpuRadio).toBeChecked();
+    expect(cpuRadio.closest(".setup-environment-card")).toHaveClass(
+      "setup-environment-card--selected",
+    );
     expect(
       screen.getByLabelText("Accept CPU environment licence"),
     ).toBeChecked();
@@ -590,7 +599,11 @@ describe("SetupWizard", () => {
     renderWizard(client);
 
     fireEvent.click(screen.getByLabelText("CPU environment"));
-    expect(screen.getByLabelText("CPU environment")).toBeChecked();
+    const cpuRadio = screen.getByLabelText("CPU environment");
+    expect(cpuRadio).toBeChecked();
+    expect(cpuRadio.closest(".setup-environment-card")).toHaveClass(
+      "setup-environment-card--selected",
+    );
     expect(screen.getByTestId("setup-env-install")).toBeDisabled();
     fireEvent.click(screen.getByLabelText("Accept CPU environment licence"));
     expect(screen.getByTestId("setup-env-install")).toBeEnabled();
@@ -621,5 +634,231 @@ describe("SetupWizard", () => {
         ["scnet-xl-ihf"],
       ),
     );
+  });
+
+  it("treats bundled macOS tools as ready and installs only CPU + Demucs in recommended setup", async () => {
+    const base = incompleteSetupStatus();
+    const macStatus: SetupStatus = {
+      ...base,
+      mode: "packaged",
+      platform: "macos",
+      environments: { cpu: base.environments.cpu },
+      mediaTools: {
+        ffmpeg: {
+          installed: true,
+          path: "/Applications/PALM.app/Contents/Resources/app/tools/ffmpeg/ffmpeg",
+          version: "9.0.2",
+          license: "GPL-3.0-or-later",
+        },
+        ffprobe: {
+          installed: true,
+          path: "/Applications/PALM.app/Contents/Resources/app/tools/ffmpeg/ffprobe",
+          version: "9.0.2",
+          license: "GPL-3.0-or-later",
+        },
+      },
+      tools: {
+        sonic_visualiser: {
+          installed: true,
+          name: "Sonic Annotator",
+          path: "/Applications/PALM.app/Contents/Resources/app/tools/sonic-annotator/sonic-annotator",
+          license: "GPL-2.0-or-later",
+        },
+        vamp_plugin_pack: {
+          installed: true,
+          name: "Vamp Plugin Pack",
+          path: "/Applications/PALM.app/Contents/Resources/app/tools/vamp-plugins",
+          license: "AGPL-3.0",
+        },
+      },
+      readiness: {
+        ...base.readiness,
+        tools_ready: true,
+        media_tools_ready: true,
+      },
+    };
+    const client = createFakeSetupClient(macStatus);
+    const installOrder: string[] = [];
+    client.startMediaTools = vi.fn(async () => {
+      installOrder.push("media");
+      return job("queued", 0);
+    });
+    client.startTools = vi.fn(async () => {
+      installOrder.push("tools");
+      return job("queued", 0);
+    });
+    client.startEnvironment = vi.fn(async () => {
+      installOrder.push("environment");
+      return job("queued", 0);
+    });
+    client.startModels = vi.fn(async () => {
+      installOrder.push("models");
+      return job("queued", 0);
+    });
+
+    renderWizard(client);
+    expect(screen.queryByTestId("setup-media-install")).toBeNull();
+    expect(screen.queryByTestId("setup-tools-install")).toBeNull();
+    expect(screen.queryByLabelText("CUDA environment")).toBeNull();
+    expect(screen.getByTestId("setup-environments")).not.toHaveTextContent(
+      "NVIDIA",
+    );
+    const cpuRadio = screen.getByLabelText("CPU environment");
+    expect(cpuRadio).toBeChecked();
+    expect(cpuRadio.closest(".setup-environment-card")).toHaveClass(
+      "setup-environment-card--selected",
+    );
+    expect(screen.getByTestId("setup-tools")).toHaveTextContent(
+      "Bundled analysis tools",
+    );
+    expect(screen.getByTestId("setup-recommended-install")).toBeDisabled();
+
+    fireEvent.click(screen.getByLabelText("Accept CPU environment licence"));
+    fireEvent.click(screen.getByLabelText("Accept Demucs htdemucs_ft licence"));
+
+    const recommended = screen.getByTestId("setup-recommended-install");
+    expect(recommended).toBeEnabled();
+    fireEvent.click(recommended);
+
+    await waitFor(() =>
+      expect(installOrder).toEqual(["environment", "models"]),
+    );
+    expect(client.startMediaTools).not.toHaveBeenCalled();
+    expect(client.startTools).not.toHaveBeenCalled();
+
+    // Skipped banner on macOS accurately states bundled import & analysis are ready (F12).
+    renderWizard(createFakeSetupClient({ ...macStatus, skipped: true }));
+    expect(screen.getByTestId("setup-skipped")).toHaveTextContent(
+      "Importing and analysis are ready with bundled tools",
+    );
+  });
+
+  it("keeps job ID on polling error so Retry reconciles without duplicate downloads and Cancel cancels on server (M3)", async () => {
+    const client = createFakeSetupClient(incompleteSetupStatus());
+    const startTools = vi.fn(async () => job("running", 0.2, { id: "job-77" }));
+    let pollCount = 0;
+    const pollJob = vi.fn(async (id: string) => {
+      pollCount += 1;
+      if (pollCount === 1) {
+        throw new Error("temporary disconnect");
+      }
+      return job("running", 0.5, { id, message: "still downloading" });
+    });
+    const cancel = vi.fn(async (id: string) =>
+      job("cancelled", 0.5, { id, message: "cancelled" }),
+    );
+    client.startTools = startTools;
+    client.job = pollJob;
+    client.cancel = cancel;
+
+    render(
+      <SetupWizard
+        client={client}
+        status={client.getStatus()}
+        onStatus={vi.fn()}
+        onClose={vi.fn()}
+        pollIntervalMs={5}
+      />,
+    );
+
+    fireEvent.click(screen.getByLabelText("Accept GPL tool licences"));
+    fireEvent.click(screen.getByTestId("setup-tools-install"));
+
+    expect(await screen.findByTestId("setup-error")).toHaveTextContent(
+      "temporary disconnect",
+    );
+    expect(startTools).toHaveBeenCalledTimes(1);
+
+    // Retry reconciles with job-77 instead of starting a duplicate setup job.
+    fireEvent.click(screen.getByTestId("setup-retry"));
+    await waitFor(() => expect(pollJob).toHaveBeenCalledTimes(2));
+    expect(startTools).toHaveBeenCalledTimes(1);
+
+    // Cancel sends the real server job ID.
+    fireEvent.click(screen.getByTestId("setup-cancel"));
+    await waitFor(() => expect(cancel).toHaveBeenCalledWith("job-77"));
+  });
+
+  it("reattaches to an already-running setup job on mount after reload (M3)", async () => {
+    const client = createFakeSetupClient(incompleteSetupStatus());
+    client.activeJobs = vi.fn(async () => [
+      job("running", 0.4, {
+        id: "reattach-1",
+        kind: "setup_environments",
+        message: "syncing cpu env",
+      }),
+    ]);
+    client.job = vi.fn(async () =>
+      job("succeeded", 1, { id: "reattach-1", message: "done" }),
+    );
+    const onStatus = vi.fn();
+
+    render(
+      <SetupWizard
+        client={client}
+        status={client.getStatus()}
+        onStatus={onStatus}
+        onClose={vi.fn()}
+        pollIntervalMs={5}
+      />,
+    );
+
+    await waitFor(() => expect(client.job).toHaveBeenCalledWith("reattach-1"));
+    await waitFor(() => expect(onStatus).toHaveBeenCalled());
+  });
+
+  it("keeps Install controls disabled while a cancelled job is still stopping (F4)", async () => {
+    const client = createFakeSetupClient(incompleteSetupStatus());
+    let pollCalls = 0;
+    let resolveFinish!: (value: SetupJobState) => void;
+    const finishPromise = new Promise<SetupJobState>((resolve) => {
+      resolveFinish = resolve;
+    });
+    client.startTools = vi.fn(async () =>
+      job("running", 0.2, { id: "cancel-race-1" }),
+    );
+    client.cancel = vi.fn(async (id: string) =>
+      job("running", 0.2, { id, message: "cancellation requested" }),
+    );
+    client.job = vi.fn(async (id: string) => {
+      pollCalls += 1;
+      if (pollCalls === 1) {
+        return finishPromise;
+      }
+      return job("cancelled", 0.2, { id, message: "cancelled" });
+    });
+
+    render(
+      <SetupWizard
+        client={client}
+        status={client.getStatus()}
+        onStatus={vi.fn()}
+        onClose={vi.fn()}
+        pollIntervalMs={10}
+      />,
+    );
+
+    fireEvent.click(screen.getByLabelText("Accept GPL tool licences"));
+    fireEvent.click(screen.getByTestId("setup-tools-install"));
+    expect(await screen.findByTestId("setup-progress")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("setup-cancel"));
+    await waitFor(() =>
+      expect(client.cancel).toHaveBeenCalledWith("cancel-race-1"),
+    );
+    // Still tearing down on server: Install and Cancel buttons must remain disabled.
+    expect(screen.getByTestId("setup-tools-install")).toBeDisabled();
+    expect(screen.getByTestId("setup-cancel")).toBeDisabled();
+    expect(screen.getByTestId("setup-progress-stage")).toHaveTextContent(
+      /Cancelling/,
+    );
+
+    resolveFinish(
+      job("cancelled", 0.2, { id: "cancel-race-1", message: "cancelled" }),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("setup-error")).toHaveTextContent("cancelled"),
+    );
+    expect(screen.getByTestId("setup-tools-install")).toBeEnabled();
   });
 });

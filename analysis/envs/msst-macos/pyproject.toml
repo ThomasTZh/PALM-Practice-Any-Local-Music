@@ -20,6 +20,7 @@ dependencies = [
     "pydantic==2.13.5",
     "pydantic-settings==2.15.0",
     "platformdirs==4.12.1",
+    "psutil==7.2.2",
 ]
 
 # No build-system: this is a virtual environment project, not a package. The

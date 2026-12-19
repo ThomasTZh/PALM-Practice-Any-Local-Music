@@ -64,7 +64,12 @@ from basseparate.peaks import (
     decode_peaks,
     encode_peaks,
 )
-from basseparate.platform_support import fsync_directory, hidden_process_kwargs
+from basseparate.platform_support import (
+    MACOS,
+    fsync_directory,
+    isolated_process_kwargs,
+    terminate_subprocess_tree,
+)
 from basseparate.projects import Project, ProjectStore, RevisionConflict
 
 DEFAULT_MODEL_ID = "htdemucs_ft"
@@ -105,7 +110,7 @@ MODEL_METRICS: dict[str, dict[str, object]] = {
 DEFAULT_WINDOW_SECONDS = 120.0
 DEFAULT_OVERLAP_SECONDS = 8.0
 DEFAULT_SHIFTS = 0
-CANCEL_GRACE_SECONDS = 10.0
+CANCEL_GRACE_SECONDS = 2.0
 STDERR_TAIL_LIMIT = 4096
 READ_POLL_SECONDS = 0.1
 BINARY_MEDIA_TYPE = "application/octet-stream"
@@ -174,7 +179,7 @@ class StemSet:
                 "cache_key": self.key,
             }
             if project_id is not None:
-                entry["url"] = stem_url(project_id, stem.label)
+                entry["url"] = stem_url(project_id, stem.label, key=self.key)
             stems.append(entry)
         return {
             "key": self.key,
@@ -529,6 +534,11 @@ def _validate_worker_output(
     return meta
 
 
+def _runtime_for(paths: DataPaths) -> RuntimePaths:
+    base = runtime_paths()
+    return base.with_data_root(paths.root) if base.data_root != paths.root else base
+
+
 def resolve_model(model_id: str, *, registry: Registry | None = None) -> ModelEntry:
     """Look up a model id in the registry with a user-facing error."""
     try:
@@ -538,8 +548,10 @@ def resolve_model(model_id: str, *, registry: Registry | None = None) -> ModelEn
         raise StemError(str(error)) from error
 
 
-def require_model_installed(entry: ModelEntry) -> ModelState:
-    state = verify_model(entry)
+def require_model_installed(
+    entry: ModelEntry, *, runtime: RuntimePaths | None = None
+) -> ModelState:
+    state = verify_model(entry, root=runtime.models_root if runtime is not None else None)
     if not state.installed:
         raise SeparationSetupError(
             f"Stem separation needs the {entry.name} model ({state.detail}). "
@@ -563,16 +575,19 @@ def worker_command(
     analysis_python: Path | None = None,
     worker_script: Path | None = None,
     bundle_dir: Path | None = None,
+    runtime: RuntimePaths | None = None,
 ) -> list[str]:
     """Build the engine-specific child command for the selected model."""
-    runtime = runtime_paths()
+    active_runtime = runtime or runtime_paths()
     if model.engine == "demucs":
         interpreter = (
-            Path(analysis_python) if analysis_python is not None else runtime.demucs_python
+            Path(analysis_python) if analysis_python is not None else active_runtime.demucs_python
         )
-        worker = Path(worker_script) if worker_script is not None else runtime.demucs_worker
+        worker = Path(worker_script) if worker_script is not None else active_runtime.demucs_worker
         bundle = (
-            Path(bundle_dir) if bundle_dir is not None else runtime.models_root / model.install_dir
+            Path(bundle_dir)
+            if bundle_dir is not None
+            else active_runtime.models_root / model.install_dir
         )
         return [
             str(interpreter),
@@ -584,7 +599,7 @@ def worker_command(
             "--bundle-dir",
             str(bundle),
             "--manifest",
-            str(runtime.checkpoint_manifest),
+            str(active_runtime.checkpoint_manifest),
             "--device",
             device,
             "--sample-rate",
@@ -601,8 +616,10 @@ def worker_command(
             str(cancel_path),
         ]
     if model.engine == "msst":
-        interpreter = Path(analysis_python) if analysis_python is not None else runtime.msst_python
-        worker = Path(worker_script) if worker_script is not None else runtime.msst_worker
+        interpreter = (
+            Path(analysis_python) if analysis_python is not None else active_runtime.msst_python
+        )
+        worker = Path(worker_script) if worker_script is not None else active_runtime.msst_worker
         return [
             str(interpreter),
             str(worker),
@@ -617,9 +634,9 @@ def worker_command(
             "--channels",
             str(channels),
             "--models-root",
-            str(runtime.models_root),
+            str(active_runtime.models_root),
             "--registry",
-            str(runtime.registry_path),
+            str(active_runtime.registry_path),
             "--device",
             device,
         ]
@@ -671,7 +688,31 @@ def _read_worker_line(
     return dict(payload), False
 
 
+def _start_macos_sleep_guard(worker_pid: int) -> subprocess.Popen[bytes] | None:
+    """Keep macOS awake during active separation jobs without blocking shutdown."""
+    if not MACOS or worker_pid <= 0:
+        return None
+    caffeinate = Path("/usr/bin/caffeinate")
+    if not caffeinate.is_file():
+        return None
+    try:
+        return subprocess.Popen(
+            [str(caffeinate), "-i", "-w", str(worker_pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **isolated_process_kwargs(),
+        )
+    except OSError:
+        return None
+
+
 def _separation_analysis(runtime: RuntimePaths, engine: str) -> Path:
+    if runtime.packaged:
+        from basseparate.setup.environments import repair_relocated_venv
+
+        for variant in ("cuda", "cpu", "demucs"):
+            repair_relocated_venv(runtime.environments_root / variant, runtime.bundled_python)
     analysis = runtime.environment_python(engine)
     if analysis.is_file():
         return analysis
@@ -734,15 +775,17 @@ def separate_asset(
     is_cancelled: CancelCallback | None = None,
     analysis_python: Path | None = None,
     worker_script: Path | None = None,
+    runtime: RuntimePaths | None = None,
 ) -> StemSet:
     """Separate one prepared PCM into the selected model's cached f32 stems."""
+    active_runtime = runtime or _runtime_for(paths)
     if model is not None:
         entry = model
     else:
         if not model_id:
             raise StemError("model_id is required; choose a separation model in setup")
         entry = resolve_model(model_id, registry=registry)
-        require_model_installed(entry)
+        require_model_installed(entry, runtime=active_runtime)
     labels = entry.labels
     model_hashes = model_cache_hashes(entry)
     pcm = Path(pcm_path)
@@ -774,14 +817,19 @@ def separate_asset(
                 progress(1.0, "stems already cached")
             return cached
 
-    runtime = runtime_paths()
     analysis = (
         Path(analysis_python)
         if analysis_python is not None
-        else _separation_analysis(runtime, entry.engine)
+        else _separation_analysis(active_runtime, entry.engine)
     )
-    worker = Path(worker_script) if worker_script is not None else runtime.worker(entry.engine)
-    bundle = Path(bundle_dir) if bundle_dir is not None else runtime.models_root / entry.install_dir
+    worker = (
+        Path(worker_script) if worker_script is not None else active_runtime.worker(entry.engine)
+    )
+    bundle = (
+        Path(bundle_dir)
+        if bundle_dir is not None
+        else active_runtime.models_root / entry.install_dir
+    )
     if not analysis.is_file() or not os.access(analysis, os.X_OK):
         raise SeparationSetupError(
             "Stem separation needs the managed CPU environment. "
@@ -804,6 +852,7 @@ def separate_asset(
         stage=stage,
         sample_rate=sample_rate,
         channels=channels,
+        runtime=active_runtime,
         bundle_dir=bundle,
         device=device,
         window_seconds=window_seconds,
@@ -812,6 +861,10 @@ def separate_asset(
         cancel_path=cancel_path,
     )
     environment = dict(os.environ)
+    environment.pop("PYTHONHOME", None)
+    environment.pop("PYTHONEXECUTABLE", None)
+    environment.pop("TCL_LIBRARY", None)
+    environment.pop("TK_LIBRARY", None)
     environment.update(
         {
             "HF_HUB_OFFLINE": "1",
@@ -822,9 +875,14 @@ def separate_asset(
     )
     stderr_stream = tempfile.TemporaryFile()  # noqa: SIM115 - spans the child
     process: subprocess.Popen[bytes] | None = None
+    sleep_guard: subprocess.Popen[bytes] | None = None
     published = False
     started = time.monotonic()
-    deadline = started + timeout_seconds
+    effective_timeout = timeout_seconds
+    if entry.engine == "msst" and device != "cuda" and timeout_seconds >= 3600.0:
+        duration_seconds = frames / float(sample_rate)
+        effective_timeout = max(timeout_seconds, min(14400.0, duration_seconds * 20.0))
+    deadline = started + effective_timeout
     child_error: str | None = None
     cancelled = False
     try:
@@ -837,8 +895,9 @@ def separate_asset(
             stderr=stderr_stream,
             env=environment,
             bufsize=0,
-            **hidden_process_kwargs(),
+            **isolated_process_kwargs(),
         )
+        sleep_guard = _start_macos_sleep_guard(process.pid)
         if process.stdout is None:
             raise StemError("separation worker exposed no stdout")
         lines = _start_worker_reader(process.stdout)
@@ -848,8 +907,7 @@ def separate_asset(
                 cancelled = True
                 break
             if time.monotonic() > deadline:
-                process.kill()
-                process.wait()
+                terminate_subprocess_tree(process, grace_seconds=0.0)
                 raise StemError("separation timed out" + _stderr_tail(stderr_stream))
             event, eof = _read_worker_line(lines, deadline)
             if event is None:
@@ -879,17 +937,15 @@ def separate_asset(
         if cancelled:
             with contextlib.suppress(OSError):
                 cancel_path.write_text("cancel\n", encoding="utf-8")
-            try:
-                process.wait(timeout=CANCEL_GRACE_SECONDS)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+            # Terminate the worker's process group (SIGTERM -> SIGKILL after
+            # CANCEL_GRACE_SECONDS) so CPU-bound PyTorch workers cannot outlive
+            # server shutdown or orphan child processes.
+            terminate_subprocess_tree(process, grace_seconds=CANCEL_GRACE_SECONDS)
             raise StemsCancelled("separation cancelled")
         try:
             code = process.wait(timeout=max(1.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired as error:
-            process.kill()
-            process.wait()
+            terminate_subprocess_tree(process, grace_seconds=0.0)
             raise StemError("separation timed out" + _stderr_tail(stderr_stream)) from error
         tail = _stderr_tail(stderr_stream)
         if code == 2:
@@ -928,8 +984,13 @@ def separate_asset(
         return replace(result, cached=False)
     finally:
         if process is not None and process.poll() is None:
-            process.kill()
-            process.wait()
+            terminate_subprocess_tree(process, grace_seconds=0.0)
+        if sleep_guard is not None:
+            if sleep_guard.poll() is None:
+                terminate_subprocess_tree(sleep_guard, grace_seconds=1.0)
+            else:
+                with contextlib.suppress(OSError):
+                    sleep_guard.wait(timeout=0.5)
         if not published:
             shutil.rmtree(stage, ignore_errors=True)
         stderr_stream.close()
@@ -953,7 +1014,9 @@ def separate_project(
     is_cancelled: CancelCallback | None = None,
     analysis_python: Path | None = None,
     worker_script: Path | None = None,
+    runtime: RuntimePaths | None = None,
 ) -> StemSet:
+    active_runtime = runtime or _runtime_for(paths)
     pcm = paths.asset_dir(project.audio.asset_id) / "pcm.f32"
     if not pcm.is_file():
         raise StemError(f"decoded PCM for project {project.id} is missing")
@@ -969,7 +1032,7 @@ def separate_project(
         if not model_id:
             raise StemError("model_id is required; choose a separation model in setup")
         entry = resolve_model(model_id, registry=registry)
-        require_model_installed(entry)
+        require_model_installed(entry, runtime=active_runtime)
     return separate_asset(
         pcm,
         sample_rate=project.audio.sample_rate,
@@ -987,11 +1050,13 @@ def separate_project(
         is_cancelled=is_cancelled,
         analysis_python=analysis_python,
         worker_script=worker_script,
+        runtime=active_runtime,
     )
 
 
-def stem_url(project_id: str, label: str) -> str:
-    return f"/api/projects/{project_id}/stems/{label}/pcm"
+def stem_url(project_id: str, label: str, *, key: str | None = None) -> str:
+    base = f"/api/projects/{project_id}/stems/{label}/pcm"
+    return f"{base}?v={key}" if key else base
 
 
 def publish_project_stems(store: ProjectStore, project_id: str, stem_set: StemSet) -> Project:
@@ -1009,15 +1074,31 @@ def publish_project_stems(store: ProjectStore, project_id: str, stem_set: StemSe
     raise StemError(f"could not save stem metadata into project {project_id}")
 
 
+_SEPARATION_SERIAL_LOCK = threading.Lock()
+
+
+def _acquire_separation_slot(context: JobContext) -> None:
+    """Serialize heavy PyTorch separation jobs so 8 GB Macs avoid concurrent OOM."""
+    notified = False
+    while not _SEPARATION_SERIAL_LOCK.acquire(timeout=0.1):
+        context.check_cancelled()
+        if not notified:
+            context.progress(0.0, "waiting for another separation job to finish")
+            notified = True
+
+
 def _runner(
     store: ProjectStore, paths: DataPaths
 ) -> Callable[[JobContext, Mapping[str, Any]], object]:
     def run(context: JobContext, params: Mapping[str, Any]) -> object:
         request = SeparateRequest.model_validate(dict(params))
+        runtime = _runtime_for(paths)
         entry = resolve_model(request.model_id)
-        require_model_installed(entry)
+        require_model_installed(entry, runtime=runtime)
         project = store.get(request.project_id)
+        _acquire_separation_slot(context)
         try:
+            context.check_cancelled()
             stem_set = separate_project(
                 project,
                 paths=paths,
@@ -1026,9 +1107,12 @@ def _runner(
                 force=request.force,
                 progress=lambda fraction, message: context.progress(fraction, message),
                 is_cancelled=lambda: context.cancelled,
+                runtime=runtime,
             )
         except StemsCancelled as error:
             raise JobCancelled(str(error)) from error
+        finally:
+            _SEPARATION_SERIAL_LOCK.release()
         context.check_cancelled()
         publish_project_stems(store, request.project_id, stem_set)
         return stem_set.payload(request.project_id)
@@ -1105,9 +1189,10 @@ router = APIRouter(tags=["stems"])
 
 
 @router.get("/separation/models")
-def separation_models() -> dict[str, Any]:
-    registry = load_registry(runtime_paths().registry_path)
-    states = verify_registry(registry)
+def separation_models(paths: PathsDep) -> dict[str, Any]:
+    runtime = _runtime_for(paths)
+    registry = load_registry(runtime.registry_path)
+    states = verify_registry(registry, root=runtime.models_root)
     models = []
     for state in states:
         payload = state.to_dict()
@@ -1124,10 +1209,12 @@ def start_separation(
     body: SeparateRequest,
     jobs: JobsDep,
     store: StoreDep,
+    paths: PathsDep,
 ) -> dict[str, Any]:
+    runtime = _runtime_for(paths)
     try:
         entry = resolve_model(body.model_id)
-        require_model_installed(entry)
+        require_model_installed(entry, runtime=runtime)
     except StemError as error:
         raise HTTPException(
             status_code=400,
@@ -1135,7 +1222,7 @@ def start_separation(
         ) from error
     project = store.get(body.project_id)  # 404 before the job is queued
     del project
-    problem = separation_setup_problem(runtime_paths(), entry)
+    problem = separation_setup_problem(runtime, entry)
     if problem is not None:
         raise HTTPException(status_code=409, detail=problem)
     try:
@@ -1191,6 +1278,7 @@ def project_stem_peaks(
     paths: PathsDep,
     store: StoreDep,
     buckets: int = Query(default=1024),
+    v: str | None = Query(default=None),
 ) -> Response:
     if buckets not in PEAK_BUCKET_SIZES:
         choices = ", ".join(str(size) for size in PEAK_BUCKET_SIZES)
@@ -1209,6 +1297,7 @@ def project_stem_peaks(
         raise HTTPException(status_code=404, detail=f"unknown stem {label!r}")
     stem = stem_set.file(label)
     payload = ensure_stem_peaks(stem_set, stem, buckets)
+    cache_control = "private, max-age=3600, immutable" if v == key else "no-store"
     return Response(
         content=payload,
         media_type=BINARY_MEDIA_TYPE,
@@ -1217,7 +1306,8 @@ def project_stem_peaks(
             "x-channels": str(stem.channels),
             "x-sample-rate": str(stem_set.sample_rate),
             "x-stem-label": label,
-            "cache-control": "private, max-age=3600",
+            "etag": f'"{key}"',
+            "cache-control": cache_control,
         },
     )
 
@@ -1231,6 +1321,7 @@ def project_stem_pcm(
     store: StoreDep,
     start: int = Query(default=0),
     end: int | None = Query(default=None),
+    v: str | None = Query(default=None),
 ) -> Response:
     project = store.get(project_id)
     key = project.document.get("stemCacheKey")
@@ -1254,6 +1345,7 @@ def project_stem_pcm(
         )
     except RangeError as error:
         return _stem_range_error(error, total_bytes)
+    cache_control = "private, max-age=3600, immutable" if v == key else "no-store"
     return Response(
         content=sliced.payload,
         status_code=sliced.status_code,
@@ -1265,7 +1357,11 @@ def project_stem_pcm(
             sample_rate=stem_set.sample_rate,
             channels=stem.channels,
             content_range=sliced.content_range,
-            extra={"x-stem-label": label},
+            extra={
+                "x-stem-label": label,
+                "etag": f'"{key}"',
+                "cache-control": cache_control,
+            },
         ),
     )
 

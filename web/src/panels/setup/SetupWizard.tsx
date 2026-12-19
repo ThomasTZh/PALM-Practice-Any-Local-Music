@@ -59,9 +59,14 @@ export function SetupWizard({
   onClose,
   pollIntervalMs = 350,
 }: SetupWizardProps) {
+  const availableVariants = (["cpu", "cuda"] as const).filter(
+    (choice) => status.environments[choice] !== undefined,
+  );
+  const singleVariant =
+    availableVariants.length === 1 ? availableVariants[0] : null;
   const [mediaConsent, setMediaConsent] = useState(false);
   const [toolsConsent, setToolsConsent] = useState(false);
-  const [variant, setVariant] = useState<"cpu" | "cuda" | null>(null);
+  const [variant, setVariant] = useState<"cpu" | "cuda" | null>(singleVariant);
   const [environmentConsent, setEnvironmentConsent] = useState<
     "cpu" | "cuda" | null
   >(null);
@@ -70,6 +75,7 @@ export function SetupWizard({
   const [job, setJob] = useState<SetupJobState | null>(null);
   const [operation, setOperation] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [retry, setRetry] = useState<(() => void) | null>(null);
   const activeJobRef = useRef<string | null>(null);
@@ -84,29 +90,37 @@ export function SetupWizard({
     };
   }, []);
 
-  function toggle(list: string[], value: string): string[] {
-    return list.includes(value)
-      ? list.filter((entry) => entry !== value)
-      : [...list, value];
+  useEffect(() => {
+    if (variant === null && singleVariant !== null) {
+      setVariant(singleVariant);
+    }
+  }, [singleVariant, variant]);
+
+  function labelForJobKind(kind: string | undefined): string {
+    switch (kind) {
+      case "setup_tools":
+        return "Tool installation";
+      case "setup_media_tools":
+        return "FFmpeg installation";
+      case "setup_environments":
+        return "Environment installation";
+      case "setup_models":
+        return "Model installation";
+      default:
+        return "Setup";
+    }
   }
 
-  async function runJob(
-    _kind: SetupOperation,
+  async function pollTrackedJob(
+    token: number,
     label: string,
-    startJob: () => Promise<SetupJobState>,
+    initial: SetupJobState,
     retryAction: () => void,
   ): Promise<boolean> {
-    const token = runTokenRef.current + 1;
-    runTokenRef.current = token;
-    setBusy(true);
-    setError(null);
-    setRetry(null);
-    setOperation(label);
+    let state = initial;
+    activeJobRef.current = state.id;
+    setJob(state);
     try {
-      let state = await startJob();
-      activeJobRef.current = state.id;
-      if (!mountedRef.current || token !== runTokenRef.current) return false;
-      setJob(state);
       while (!isTerminal(state.status)) {
         await delay(pollIntervalMs);
         if (!mountedRef.current || token !== runTokenRef.current) return false;
@@ -132,14 +146,134 @@ export function SetupWizard({
     } catch (failure) {
       if (!mountedRef.current || token !== runTokenRef.current) return false;
       setError(errorMessage(failure));
-      setRetry(() => retryAction);
-      setOperation(null);
+      // If activeJobRef is still set (e.g. a transient polling error while the
+      // server job keeps running), Retry reconciles with the existing job first
+      // instead of spawning a duplicate download, and Cancel still stops it.
+      const trackedId = activeJobRef.current;
+      if (trackedId !== null) {
+        setRetry(() => () => {
+          void reconcileOrRetry(label, trackedId, retryAction);
+        });
+      } else {
+        setRetry(() => retryAction);
+        setOperation(null);
+      }
       return false;
     } finally {
-      activeJobRef.current = null;
       if (mountedRef.current && token === runTokenRef.current) {
         setBusy(false);
       }
+    }
+  }
+
+  async function reconcileOrRetry(
+    label: string,
+    existingJobId: string,
+    retryAction: () => void,
+  ): Promise<void> {
+    const token = runTokenRef.current + 1;
+    runTokenRef.current = token;
+    setBusy(true);
+    setError(null);
+    setRetry(null);
+    setOperation(label);
+    try {
+      const current = await client.job(existingJobId);
+      if (!mountedRef.current || token !== runTokenRef.current) return;
+      if (!isTerminal(current.status)) {
+        await pollTrackedJob(token, label, current, retryAction);
+        return;
+      }
+      activeJobRef.current = null;
+      if (current.status === "succeeded") {
+        const next = await client.status();
+        if (!mountedRef.current || token !== runTokenRef.current) return;
+        onStatus(next);
+        setJob(null);
+        setOperation(null);
+        setBusy(false);
+        return;
+      }
+      setBusy(false);
+      retryAction();
+    } catch {
+      if (!mountedRef.current || token !== runTokenRef.current) return;
+      // Cancel any lingering server job before starting fresh so Retry never
+      // writes duplicate .part files concurrently.
+      try {
+        await client.cancel(existingJobId);
+      } catch {
+        // Ignore if the job already ended or is unknown.
+      }
+      activeJobRef.current = null;
+      setBusy(false);
+      retryAction();
+    }
+  }
+
+  useEffect(() => {
+    if (!client.activeJobs) return;
+    let cancelled = false;
+    void client
+      .activeJobs()
+      .then((running) => {
+        if (
+          cancelled ||
+          !mountedRef.current ||
+          activeJobRef.current !== null ||
+          running.length === 0
+        ) {
+          return;
+        }
+        const existing = running[0];
+        const label = labelForJobKind(existing.kind);
+        const token = runTokenRef.current + 1;
+        runTokenRef.current = token;
+        setBusy(true);
+        setError(null);
+        setRetry(null);
+        setOperation(label);
+        void pollTrackedJob(token, label, existing, () => {
+          void client.status().then((next) => {
+            if (mountedRef.current) onStatus(next);
+          });
+        });
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  function toggle(list: string[], value: string): string[] {
+    return list.includes(value)
+      ? list.filter((entry) => entry !== value)
+      : [...list, value];
+  }
+
+  async function runJob(
+    _kind: SetupOperation,
+    label: string,
+    startJob: () => Promise<SetupJobState>,
+    retryAction: () => void,
+  ): Promise<boolean> {
+    const token = runTokenRef.current + 1;
+    runTokenRef.current = token;
+    setBusy(true);
+    setError(null);
+    setRetry(null);
+    setOperation(label);
+    try {
+      const started = await startJob();
+      if (!mountedRef.current || token !== runTokenRef.current) return false;
+      return await pollTrackedJob(token, label, started, retryAction);
+    } catch (failure) {
+      if (!mountedRef.current || token !== runTokenRef.current) return false;
+      setError(errorMessage(failure));
+      setRetry(() => retryAction);
+      setOperation(null);
+      setBusy(false);
+      return false;
     }
   }
 
@@ -172,13 +306,21 @@ export function SetupWizard({
   }
 
   async function installRecommended(): Promise<void> {
+    const mediaReady =
+      status.mediaTools.ffmpeg?.installed === true &&
+      status.mediaTools.ffprobe?.installed === true;
+    const toolsReady = Object.values(status.tools).every(
+      (tool) => tool.installed,
+    );
+    const cpuReady = status.environments.cpu?.complete === true;
+    const demucsInstalled =
+      status.models.find((model) => model.id === "htdemucs_ft")?.installed ===
+      true;
     if (
-      !mediaConsent ||
-      !toolsConsent ||
-      environmentConsent !== "cpu" ||
-      (!modelConsents.includes("htdemucs_ft") &&
-        status.models.find((model) => model.id === "htdemucs_ft")?.installed !==
-          true)
+      (!mediaReady && !mediaConsent) ||
+      (!toolsReady && !toolsConsent) ||
+      (!cpuReady && environmentConsent !== "cpu") ||
+      (!demucsInstalled && !modelConsents.includes("htdemucs_ft"))
     ) {
       return;
     }
@@ -190,34 +332,43 @@ export function SetupWizard({
     setModelConsents((current) =>
       current.includes("htdemucs_ft") ? current : [...current, "htdemucs_ft"],
     );
-    const steps: Array<{
+    const pending: Array<{
       kind: SetupOperation;
-      label: string;
+      title: string;
       start: () => Promise<SetupJobState>;
-    }> = [
-      {
+    }> = [];
+    if (!mediaReady) {
+      pending.push({
         kind: "media",
-        label: "Recommended 1/4 · Media tools",
+        title: "Media tools",
         start: () => client.startMediaTools(true),
-      },
-      {
+      });
+    }
+    if (!toolsReady) {
+      pending.push({
         kind: "tools",
-        label: "Recommended 2/4 · Analysis tools",
+        title: "Analysis tools",
         start: () => client.startTools(true),
-      },
-      {
+      });
+    }
+    if (!cpuReady) {
+      pending.push({
         kind: "environment",
-        label: "Recommended 3/4 · CPU environment",
+        title: "CPU environment",
         start: () => client.startEnvironment("cpu", true),
-      },
-      {
+      });
+    }
+    if (!demucsInstalled) {
+      pending.push({
         kind: "models",
-        label: "Recommended 4/4 · Demucs model",
+        title: "Demucs model",
         start: () => client.startModels(["htdemucs_ft"], ["htdemucs_ft"]),
-      },
-    ];
-    for (const step of steps) {
-      const ok = await runJob(step.kind, step.label, step.start, () => {
+      });
+    }
+    for (let index = 0; index < pending.length; index += 1) {
+      const step = pending[index];
+      const label = `Recommended ${index + 1}/${pending.length} · ${step.title}`;
+      const ok = await runJob(step.kind, label, step.start, () => {
         void installRecommended();
       });
       if (!ok || !mountedRef.current) return;
@@ -251,19 +402,70 @@ export function SetupWizard({
   }
 
   async function cancelJob(): Promise<void> {
+    if (cancelling) return;
     const id = activeJobRef.current;
-    runTokenRef.current += 1;
-    activeJobRef.current = null;
-    setBusy(false);
-    setJob(null);
-    setOperation(null);
-    setError("Setup was cancelled. You can retry when ready.");
+    const token = runTokenRef.current + 1;
+    runTokenRef.current = token;
     setRetry(null);
-    if (id !== null) {
+    if (id === null) {
+      setBusy(false);
+      setJob(null);
+      setOperation(null);
+      setError("Setup was cancelled. You can retry when ready.");
+      return;
+    }
+    setBusy(true);
+    setCancelling(true);
+    setError(null);
+    setJob((prev) =>
+      prev
+        ? { ...prev, message: "Cancelling…" }
+        : {
+            id,
+            status: "running",
+            progress: 0,
+            message: "Cancelling…",
+            error: null,
+          },
+    );
+    let cancelFailure: string | null = null;
+    try {
+      let current = await client.cancel(id);
+      const stepMs = Math.max(10, Math.min(pollIntervalMs, 250));
+      const deadline = Date.now() + 15_000;
+      while (
+        !isTerminal(current.status) &&
+        Date.now() < deadline &&
+        mountedRef.current &&
+        token === runTokenRef.current
+      ) {
+        await delay(stepMs);
+        if (!mountedRef.current || token !== runTokenRef.current) return;
+        current = await client.job(id);
+        if (!mountedRef.current || token !== runTokenRef.current) return;
+        setJob({ ...current, message: "Cancelling…" });
+      }
+      if (!mountedRef.current || token !== runTokenRef.current) return;
       try {
-        await client.cancel(id);
-      } catch (failure) {
-        if (mountedRef.current) setError(errorMessage(failure));
+        const next = await client.status();
+        if (mountedRef.current && token === runTokenRef.current) {
+          onStatus(next);
+        }
+      } catch {
+        // Ignore status refresh failures after cancel.
+      }
+    } catch (failure) {
+      cancelFailure = errorMessage(failure);
+    } finally {
+      if (mountedRef.current && token === runTokenRef.current) {
+        activeJobRef.current = null;
+        setCancelling(false);
+        setBusy(false);
+        setJob(null);
+        setOperation(null);
+        setError(
+          cancelFailure ?? "Setup was cancelled. You can retry when ready.",
+        );
       }
     }
   }
@@ -290,6 +492,11 @@ export function SetupWizard({
   const mediaToolsInstalled =
     status.mediaTools.ffmpeg?.installed === true &&
     status.mediaTools.ffprobe?.installed === true;
+  const bundledMediaTools = status.mode === "packaged" && mediaToolsInstalled;
+  const bundledAnalysisTools =
+    Object.keys(status.tools).length > 0 &&
+    (status.platform === "windows" ||
+      (status.mode === "packaged" && toolsInstalled));
   const demucs = status.models.find((model) => model.id === "htdemucs_ft");
   const demucsConsent =
     demucs?.installed === true || modelConsents.includes("htdemucs_ft");
@@ -324,7 +531,11 @@ export function SetupWizard({
     status.environments.cpu?.complete !== true &&
     environmentConsent !== "cpu"
   ) {
-    recommendedMissing.push("select CPU and accept its environment licence");
+    recommendedMissing.push(
+      singleVariant === "cpu"
+        ? "accept the CPU environment licence"
+        : "select CPU and accept its environment licence",
+    );
   }
   if (demucs?.installed !== true && !modelConsents.includes("htdemucs_ft")) {
     recommendedMissing.push("accept the Demucs licence");
@@ -332,7 +543,7 @@ export function SetupWizard({
 
   const progress = job === null ? 0 : Math.round(job.progress * 100);
   const licenceComponents = setupLicenceComponents(status);
-  const bundledComponents = setupBundledComponents();
+  const bundledComponents = setupBundledComponents(status);
   const licenceTextKeys = Array.from(
     new Set(
       licenceComponents.flatMap((component) => component.licenceTextKeys),
@@ -404,8 +615,9 @@ export function SetupWizard({
         )}
         {status.skipped && !status.ready && (
           <p className="setup-note" data-testid="setup-skipped">
-            Setup was skipped. Analysis, separation and import stay unavailable
-            until their requirements are installed.
+            {mediaToolsInstalled && toolsInstalled
+              ? "Setup was skipped. Importing and analysis are ready with bundled tools; stem separation stays unavailable until an inference environment and a model are installed."
+              : "Setup was skipped. Analysis, separation and import stay unavailable until their requirements are installed."}
           </p>
         )}
         {error !== null && (
@@ -441,11 +653,12 @@ export function SetupWizard({
               <button
                 type="button"
                 data-testid="setup-cancel"
+                disabled={cancelling}
                 onClick={() => {
                   void cancelJob();
                 }}
               >
-                Cancel
+                {cancelling ? "Cancelling…" : "Cancel"}
               </button>
             </div>
           </div>
@@ -504,11 +717,13 @@ export function SetupWizard({
               ))}
             </ul>
             <div className="setup-caveat" data-testid="setup-ffmpeg-nonfree">
-              <strong>FFmpeg build licence:</strong> GPL-3.0-or-later. Linux x64
-              and macOS arm64 use Martin Riedl 9.0.2; the Linux build is
-              configured with <code>--enable-nonfree</code> and is not legally
-              redistributable. PALM downloads it at setup time and does not
-              bundle or redistribute it. Windows uses gyan.dev 8.1.2 essentials.
+              <strong>FFmpeg build licence:</strong> GPL-3.0-or-later. The Linux
+              x64 Martin Riedl 9.0.2 build is configured with{" "}
+              <code>--enable-nonfree</code> and is not legally redistributable,
+              so PALM downloads it at setup time and does not bundle it in Linux
+              packages. Packaged macOS arm64 (Martin Riedl 9.0.2 GPL) and
+              Windows x64 (gyan.dev 9.0.2 essentials) releases bundle
+              redistributable GPL builds with corresponding source offers.
             </div>
             <details
               className="setup-licence-texts"
@@ -704,10 +919,11 @@ export function SetupWizard({
         </section>
 
         <section className="setup-section" data-testid="setup-media-tools">
-          <h2>Media tools</h2>
+          <h2>{bundledMediaTools ? "Bundled media tools" : "Media tools"}</h2>
           <p className="setup-note">
-            FFmpeg and FFprobe are downloaded by this setup. They are not a
-            system prerequisite and do not need to be installed beforehand.
+            {bundledMediaTools
+              ? "FFmpeg and FFprobe are bundled with PALM and ready to use. They are not a system prerequisite."
+              : "FFmpeg and FFprobe are downloaded by this setup. They are not a system prerequisite and do not need to be installed beforehand."}
           </p>
           <ul className="setup-tool-list">
             {Object.entries(status.mediaTools).map(([name, tool]) => (
@@ -723,25 +939,29 @@ export function SetupWizard({
               </li>
             ))}
           </ul>
-          <label className="setup-consent">
-            <input
-              type="checkbox"
-              aria-label="Accept media tools licences"
-              checked={mediaConsent}
-              onChange={(event) => setMediaConsent(event.target.checked)}
-            />
-            I accept the FFmpeg/FFprobe GPL-3.0 licences.
-          </label>
-          <button
-            type="button"
-            data-testid="setup-media-install"
-            disabled={busy || mediaToolsInstalled || !mediaConsent}
-            onClick={installMediaTools}
-          >
-            {mediaToolsInstalled
-              ? "Media tools installed"
-              : "Install media tools"}
-          </button>
+          {!bundledMediaTools && (
+            <>
+              <label className="setup-consent">
+                <input
+                  type="checkbox"
+                  aria-label="Accept media tools licences"
+                  checked={mediaConsent}
+                  onChange={(event) => setMediaConsent(event.target.checked)}
+                />
+                I accept the FFmpeg/FFprobe GPL-3.0 licences.
+              </label>
+              <button
+                type="button"
+                data-testid="setup-media-install"
+                disabled={busy || mediaToolsInstalled || !mediaConsent}
+                onClick={installMediaTools}
+              >
+                {mediaToolsInstalled
+                  ? "Media tools installed"
+                  : "Install media tools"}
+              </button>
+            </>
+          )}
           {mediaLicence && (
             <div className="setup-action-links" data-testid="setup-media-links">
               <a
@@ -786,15 +1006,14 @@ export function SetupWizard({
 
         <section className="setup-section" data-testid="setup-tools">
           <h2>
-            {status.platform === "windows" &&
-            Object.keys(status.tools).length > 0
+            {bundledAnalysisTools
               ? "Bundled analysis tools"
               : "Optional GPL tools"}
           </h2>
           <p className="setup-note">
             Sonic Annotator and the Vamp plugin pack provide chord, key and
-            tempo analysis. On Windows they are bundled with PALM and need no
-            download or administrator install.
+            tempo analysis. In packaged builds they are bundled with PALM and
+            need no download or administrator install.
           </p>
           <ul className="setup-tool-list">
             {Object.entries(status.tools).map(([name, tool]) => (
@@ -825,10 +1044,7 @@ export function SetupWizard({
               </li>
             ))}
           </ul>
-          {!(
-            status.platform === "windows" &&
-            Object.keys(status.tools).length > 0
-          ) && (
+          {!bundledAnalysisTools && (
             <>
               <label className="setup-consent">
                 <input
@@ -877,42 +1093,48 @@ export function SetupWizard({
         <section className="setup-section" data-testid="setup-environments">
           <h2>Inference environment</h2>
           <p className="setup-note">
-            Choose one PyTorch environment. CPU works everywhere; CUDA needs an
-            NVIDIA GPU and driver.
+            {singleVariant === "cpu"
+              ? "Install the local CPU PyTorch environment for stem separation."
+              : "Choose one PyTorch environment. CPU works everywhere; CUDA needs an NVIDIA GPU and driver."}
           </p>
           <div className="setup-environment-options">
-            {(["cpu", "cuda"] as const)
-              .filter((choice) => status.environments[choice] !== undefined)
-              .map((choice) => (
-                <label key={choice} className="setup-environment-card">
-                  <input
-                    type="radio"
-                    name="setup-environment"
-                    aria-label={`${choice.toUpperCase()} environment`}
-                    checked={variant === choice}
-                    onChange={() => {
-                      setVariant(choice);
-                      setEnvironmentConsent(null);
-                    }}
-                  />
-                  <span className="setup-environment-name">
-                    {choice.toUpperCase()}
-                  </span>
-                  <span className="setup-muted">
-                    {environmentEstimate(choice)}
-                  </span>
-                  <span
-                    className="setup-status"
-                    data-ok={status.environments[choice]?.complete === true}
-                  >
-                    {status.environments[choice]?.complete === true
-                      ? "Installed"
-                      : status.environments[choice]?.installed === true
-                        ? "Repair needed"
-                        : "Missing"}
-                  </span>
-                </label>
-              ))}
+            {availableVariants.map((choice) => (
+              <label
+                key={choice}
+                className={
+                  variant === choice
+                    ? "setup-environment-card setup-environment-card--selected"
+                    : "setup-environment-card"
+                }
+              >
+                <input
+                  type="radio"
+                  name="setup-environment"
+                  aria-label={`${choice.toUpperCase()} environment`}
+                  checked={variant === choice}
+                  onChange={() => {
+                    setVariant(choice);
+                    setEnvironmentConsent(null);
+                  }}
+                />
+                <span className="setup-environment-name">
+                  {choice.toUpperCase()}
+                </span>
+                <span className="setup-muted">
+                  {environmentEstimate(choice)}
+                </span>
+                <span
+                  className="setup-status"
+                  data-ok={status.environments[choice]?.complete === true}
+                >
+                  {status.environments[choice]?.complete === true
+                    ? "Installed"
+                    : status.environments[choice]?.installed === true
+                      ? "Repair needed"
+                      : "Missing"}
+                </span>
+              </label>
+            ))}
           </div>
           {environmentNeedsRepair && (
             <p className="setup-note" data-testid="setup-env-repair-note">

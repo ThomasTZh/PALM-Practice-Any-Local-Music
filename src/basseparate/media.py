@@ -24,6 +24,7 @@ from basseparate.platform_support import (
     ffprobe_binary,
     fsync_directory,
     hidden_process_kwargs,
+    macos_quarantine_hint,
 )
 
 # A decoded block is read and fed to the peak accumulator in chunks. 1 Mi
@@ -357,15 +358,22 @@ def probe_media(path: Path, *, ffprobe: str | None = None) -> MediaInfo:
     except FileNotFoundError as error:
         raise MediaError(f"FFprobe is not available at {ffprobe}. {MEDIA_SETUP_HINT}") from error
     except PermissionError as error:
-        raise MediaError(f"FFprobe is not executable at {ffprobe}. {MEDIA_SETUP_HINT}") from error
+        hint = macos_quarantine_hint(ffprobe, permission_error=True)
+        raise MediaError(
+            f"FFprobe is not executable at {ffprobe}. {MEDIA_SETUP_HINT}{hint}"
+        ) from error
     except OSError as error:
-        raise MediaError(f"FFprobe could not be started ({error}). {MEDIA_SETUP_HINT}") from error
+        hint = macos_quarantine_hint(ffprobe, detail=str(error))
+        raise MediaError(
+            f"FFprobe could not be started ({error}). {MEDIA_SETUP_HINT}{hint}"
+        ) from error
     except subprocess.TimeoutExpired as error:
         raise MediaError(f"ffprobe timed out reading {path.name}") from error
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip().splitlines()
         message = detail[-1] if detail else f"exit {result.returncode}"
-        raise MediaError(f"ffprobe could not read {path.name}: {message}")
+        hint = macos_quarantine_hint(ffprobe, returncode=result.returncode, detail=message)
+        raise MediaError(f"ffprobe could not read {path.name}: {message}{hint}")
     try:
         payload = json.loads(result.stdout)
     except json.JSONDecodeError as error:
@@ -513,9 +521,15 @@ def decode_to_pcm(
     except FileNotFoundError as error:
         raise MediaError(f"FFmpeg is not available at {ffmpeg}. {MEDIA_SETUP_HINT}") from error
     except PermissionError as error:
-        raise MediaError(f"FFmpeg is not executable at {ffmpeg}. {MEDIA_SETUP_HINT}") from error
+        hint = macos_quarantine_hint(ffmpeg, permission_error=True)
+        raise MediaError(
+            f"FFmpeg is not executable at {ffmpeg}. {MEDIA_SETUP_HINT}{hint}"
+        ) from error
     except OSError as error:
-        raise MediaError(f"FFmpeg could not be started ({error}). {MEDIA_SETUP_HINT}") from error
+        hint = macos_quarantine_hint(ffmpeg, detail=str(error))
+        raise MediaError(
+            f"FFmpeg could not be started ({error}). {MEDIA_SETUP_HINT}{hint}"
+        ) from error
     except subprocess.TimeoutExpired as error:
         raise MediaError(f"ffmpeg timed out decoding {source.name}") from error
     finally:
@@ -533,7 +547,8 @@ def decode_to_pcm(
             detail = log_path.read_text("utf-8", "replace").strip().splitlines()
         target.unlink(missing_ok=True)
         message = detail[-1] if detail else f"ffmpeg exited with {returncode}"
-        raise MediaError(f"ffmpeg could not decode {source.name}: {message}")
+        hint = macos_quarantine_hint(ffmpeg, returncode=returncode, detail=message)
+        raise MediaError(f"ffmpeg could not decode {source.name}: {message}{hint}")
     log_path.unlink(missing_ok=True)
     size = target.stat().st_size
     frame_size = channels * 4
@@ -596,6 +611,22 @@ def _check_cancelled(is_cancelled: Callable[[], bool] | None) -> None:
         raise MediaCancelled("import was cancelled")
 
 
+MAX_CANONICAL_SAMPLE_RATE = 48_000
+
+
+def canonical_sample_rate(source_rate: int, requested_rate: int | None = None) -> int:
+    """Cap canonical PCM at <= 48 kHz so the fixed-heap WASM stretcher and worklet
+    rings stay within bounds while preserving exact 2x/4x decimation families."""
+    rate = requested_rate if requested_rate is not None else source_rate
+    if rate <= 0:
+        raise MediaError(f"invalid project sample rate: {rate}")
+    if rate <= MAX_CANONICAL_SAMPLE_RATE:
+        return rate
+    if rate % 44_100 == 0:
+        return 44_100
+    return MAX_CANONICAL_SAMPLE_RATE
+
+
 def import_media(
     source: Path,
     *,
@@ -628,9 +659,7 @@ def import_media(
     report(0.08, "hashing source")
     digest = file_sha256(source)
 
-    target_rate = sample_rate if sample_rate is not None else info.sample_rate
-    if target_rate <= 0:
-        raise MediaError(f"invalid project sample rate: {target_rate}")
+    target_rate = canonical_sample_rate(info.sample_rate, sample_rate)
     channels = canonical_channels(info.channels)
     asset_id = f"{digest[:16]}-{target_rate}-{channels}"
     directory = Path(assets_root) / asset_id

@@ -461,6 +461,11 @@ def _state_for_file(
     )
 
 
+def _is_os_metadata_file(name: str) -> bool:
+    """Ignore OS directory metadata created by Finder or Explorer."""
+    return name in {".DS_Store", "Thumbs.db", "desktop.ini"} or name.startswith("._")
+
+
 def _downloadable_states(
     entry: ModelEntry, root: Path
 ) -> tuple[tuple[FileState, ...], tuple[str, ...], list[FileState]]:
@@ -479,7 +484,11 @@ def _downloadable_states(
     extras: list[FileState] = []
     if model_dir.is_dir():
         for child in sorted(model_dir.iterdir()):
-            if child.is_file() and child.name not in expected:
+            if (
+                child.is_file()
+                and child.name not in expected
+                and not _is_os_metadata_file(child.name)
+            ):
                 extras.append(
                     FileState(
                         role="extra",

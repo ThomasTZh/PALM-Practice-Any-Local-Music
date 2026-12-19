@@ -41,7 +41,7 @@ make build-web
 `http://127.0.0.1:8765`; start the API on that fixed port and Vite separately:
 
 ```sh
-.venv/bin/basseparate serve --no-browser --port 8765 --data-root ./.data-dev
+PYTHONPATH=src .venv/bin/python -m basseparate.cli serve --no-browser --port 8765 --data-root ./.data-dev
 cd web && ./node_modules/.bin/vite
 ```
 
@@ -59,7 +59,7 @@ The default data root is the per-user application directory. In a sandboxed or
 read-only home, pass an explicit writable root:
 
 ```sh
-.venv/bin/basseparate serve --no-browser --port 0 --data-root ./.data-dev
+PYTHONPATH=src .venv/bin/python -m basseparate.cli serve --no-browser --port 0 --data-root ./.data-dev
 ```
 
 `make e2e` and the tests already use temporary/scratch roots.

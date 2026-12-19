@@ -25,9 +25,9 @@ uploading recordings to an online service.
 
 - **Native control window and launcher:** Launch `bin/palm` (Linux), `PALM.exe`
   (Windows beta, built from `packaging/windows/palm_launcher.c`), or `PALM.app`
-  (macOS experimental) to start the loopback server, open the browser once, view
-  logs, and stop cleanly via **Quit** (closing only the browser tab leaves the
-  server running).
+  (macOS experimental, built from `packaging/macos/palm_launcher.c`) to start
+  the loopback server, open the browser once, view logs, and stop cleanly via
+  **Quit** or `Cmd+Q` (closing only the browser tab leaves the server running).
 - **Local import and project store:** `basseparate serve` probes local audio or
   video files with FFprobe, decodes one canonical PCM copy at the project rate,
   writes waveform peaks, and stores atomic versioned projects.
@@ -45,7 +45,7 @@ uploading recordings to an online service.
   Signalsmith Stretch [9], metronome, count-in (audible even with the metronome
   off), bar-snapped sections with drag-to-move/resize and chain looping, synced
   stem waveforms, chord ribbon, C1-C8 semitone spectrogram, and 16-bit WAV
-  mixdown export.
+  mixdown export (via API).
 - **Offline verification harness:** `Makefile` targets (`make doctor`,
   `make fixtures`, `make test-backend`, `make test-web`, `make build-web`,
   `make gate`) and `packaging/verify-clean-room.sh` check linting, strict
@@ -127,8 +127,13 @@ verify the SHA-256 checksum, then launch the native control window:
   QM/Chordino Vamp plugins with their licences and source archives; setup
   downloads only the CPU runtime and chosen separation model after consent.
 - **macOS Apple Silicon (unsigned experimental):** Open
-  `PALM-<version>-macos-arm64.dmg`, drag `PALM.app` onto **Applications**, and
-  use right-click **Open** on first launch.
+  `PALM-<version>-macos-arm64.dmg` and drag `PALM.app` onto **Applications**.
+  Because this experimental build is ad-hoc signed and not notarized, macOS 15+
+  attaches `com.apple.quarantine` to nested libraries/executables on browser
+  downloads and **System Settings > Privacy & Security > Open Anyway** may still
+  block nested libraries. Run once in Terminal:
+  `xattr -dr com.apple.quarantine /Applications/PALM.app`, then double-click
+  `PALM.app` in Finder (subsequent launches open directly with no Terminal).
 
 See [docs/portable.md](docs/portable.md),
 [packaging/release-notes.md](packaging/release-notes.md),
@@ -143,7 +148,7 @@ See [docs/portable.md](docs/portable.md),
 git clone https://github.com/ThomasTZh/PALM-Practice-Any-Local-Music.git
 cd PALM-Practice-Any-Local-Music
 
-# 2. Install Python and web dependencies
+# 2. Install Python (uv >= 0.11.0) and web dependencies
 uv sync
 pnpm install
 
@@ -152,14 +157,14 @@ make build-web
 .venv/bin/python scripts/studio.py fixtures-check
 
 # 4. Run the local server (isolated data directory)
-.venv/bin/python -m basseparate.cli serve --no-browser --port 0 --data-root /tmp/palm-demo
+PYTHONPATH=src .venv/bin/python -m basseparate.cli serve --no-browser --port 0 --data-root /tmp/palm-demo
 ```
 
 Optional external tools and separation models (downloaded only on explicit user
 request into gitignored `storage/` and `models/` directories; never committed):
 
 ```bash
-make install-tools                        # Sonic Visualiser/Piper and Vamp Plugin Pack (SHA-256 verified)
+make install-tools                        # Linux x86_64: Sonic Visualiser/Piper + Vamp pack; macOS arm64: Sonic Annotator + source-built QM/NNLS-Chroma plugins (needs Xcode CLT + brew install boost)
 make install-tools ACCEPT_MODEL_TERMS=1   # also fetch Demucs htdemucs_ft weights after reviewing terms
 make models-list                          # list available separation models and status
 make models-install ID=scnet-xl-ihf       # or ID=bs-roformer-sw (optional models)

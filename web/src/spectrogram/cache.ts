@@ -1,12 +1,16 @@
 import type { SpectrogramImage } from "./stft";
 
-/** Cache identity: a view is (start time, pixel width, FFT size). */
+/** Cache identity: a view is (start time, zoom scale, pixel width, FFT size). */
 export function spectrogramCacheKey(
   startSeconds: number,
   widthPx: number,
   fftSize: number,
+  secondsPerPixel?: number,
 ): string {
-  return `${startSeconds}:${widthPx}:${fftSize}`;
+  if (secondsPerPixel === undefined) {
+    return `${startSeconds}:${widthPx}:${fftSize}`;
+  }
+  return `${startSeconds}:${secondsPerPixel}:${widthPx}:${fftSize}`;
 }
 
 /**

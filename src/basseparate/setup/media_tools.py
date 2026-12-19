@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import platform as platform_module
 import shutil
 import tempfile
 import zipfile
@@ -17,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from basseparate import platform_support
 from basseparate.config import RuntimePaths, runtime_paths
 from basseparate.setup.download import download_verified
 from basseparate.setup.errors import SetupCancelled, SetupInstallError
@@ -157,12 +159,19 @@ def media_tools_status(runtime: RuntimePaths | None = None) -> dict[str, dict[st
                 )
         except (OSError, json.JSONDecodeError):
             bundled_metadata = {}
+        current_platform = platform_name()
+        platform_label = {
+            "macos": "macOS",
+            "windows": "Windows",
+            "linux": "Linux",
+        }.get(current_platform, current_platform)
+        build_label = bundled_metadata.get("build") or f"bundled {platform_label} FFmpeg"
         return {
             "ffmpeg": {
                 "installed": True,
                 "path": str(bundled / f"ffmpeg{suffix}"),
                 "version": bundled_metadata.get("version", "9.0.2"),
-                "build": "bundled Windows FFmpeg",
+                "build": build_label,
                 "license": bundled_metadata.get("license", "GPL-3.0-or-later"),
                 "source_url": bundled_metadata.get("source"),
             },
@@ -170,7 +179,7 @@ def media_tools_status(runtime: RuntimePaths | None = None) -> dict[str, dict[st
                 "installed": True,
                 "path": str(bundled / f"ffprobe{suffix}"),
                 "version": bundled_metadata.get("version", "9.0.2"),
-                "build": "bundled Windows FFmpeg",
+                "build": build_label,
                 "license": bundled_metadata.get("license", "GPL-3.0-or-later"),
                 "source_url": bundled_metadata.get("source"),
             },
@@ -243,6 +252,15 @@ def install_media_tools(
     """Download and verify managed FFmpeg/FFprobe under the data root."""
     active = runtime or runtime_paths()
     selected = platform or _platform()
+    if (
+        selected == "macos"
+        and platform_support.MACOS
+        and platform_module.machine().lower() not in {"arm64", "aarch64"}
+    ):
+        raise SetupInstallError(
+            "PALM managed macOS FFmpeg/FFprobe binaries target Apple Silicon (arm64) only; "
+            f"detected {platform_module.machine()}. Install ffmpeg via Homebrew instead."
+        )
     existing = media_tools_status(active)
     if all(item["installed"] for item in existing.values()):
         if progress is not None:
@@ -272,6 +290,7 @@ def install_media_tools(
                         archive,
                         size_bytes=asset.size,
                         sha256=asset.sha256,
+                        cancel=cancel,
                     )
                 _verify(asset, archive)
                 downloaded[asset.url] = archive

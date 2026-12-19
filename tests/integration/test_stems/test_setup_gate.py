@@ -125,7 +125,7 @@ def test_separate_route_returns_actionable_409_before_queue(
         project_id = imported.json()["id"]
         entry = _model()
         monkeypatch.setattr(stems, "resolve_model", lambda _model_id: entry)
-        monkeypatch.setattr(stems, "require_model_installed", lambda _entry: None)
+        monkeypatch.setattr(stems, "require_model_installed", lambda _entry, **_kw: None)
         monkeypatch.setattr(stems, "runtime_paths", lambda: _runtime(tmp_path))
         response = client.post(
             "/api/separate",

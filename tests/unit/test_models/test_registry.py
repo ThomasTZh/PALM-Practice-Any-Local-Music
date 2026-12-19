@@ -364,3 +364,11 @@ def test_runtime_resolver_drives_default_registry_and_model_root(
     assert [model.id for model in registry.models] == ["runtime-model"]
     assert model_directory(registry.models[0]) == model_dir
     assert verify_model(registry.models[0]).status == "installed"
+
+    # macOS Finder / AppleDouble metadata files must not trigger hash-mismatch.
+    (model_dir / ".DS_Store").write_bytes(b"finder")
+    (model_dir / "._model.ckpt").write_bytes(b"appledouble")
+    (model_dir / "Thumbs.db").write_bytes(b"thumbs")
+    verified = verify_model(registry.models[0])
+    assert verified.status == "installed"
+    assert verified.installed is True

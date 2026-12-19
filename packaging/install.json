@@ -11,7 +11,8 @@
     },
     "macos-arm64": {
       "kind": "zip",
-      "asset": "PALM-{version}-macos-arm64.zip"
+      "asset": "PALM-{version}-macos-arm64.zip",
+      "dmg_asset": "PALM-{version}-macos-arm64.dmg"
     }
   }
 }

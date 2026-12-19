@@ -46,10 +46,37 @@ export interface FetchedChunk {
   channels?: Float32Array[];
 }
 
+const CONTENT_RANGE_PATTERN = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i;
+
+function isAbortError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.name === "AbortError" || /aborted/i.test(error.message))
+  );
+}
+
+function isTransientRangeError(error: unknown): boolean {
+  if (
+    error instanceof StaleGenerationError ||
+    error instanceof RangeError ||
+    isAbortError(error)
+  ) {
+    return false;
+  }
+  if (error instanceof TypeError) return true;
+  if (error instanceof Error) {
+    return /HTTP 5\d\d|network|timeout|failed to fetch|load failed/i.test(
+      error.message,
+    );
+  }
+  return false;
+}
+
 /**
- * Default `FetchBytes`: HTTP Range over the source URL. A 416 response
- * means the range lies outside the asset; other failures are plain
- * errors. No retries here — the transport owns prefetch policy.
+ * Default `FetchBytes`: HTTP Range over the source URL. Requires `206 Partial
+ * Content`, bypasses the HTTP cache so overlapping ranges cannot collide in
+ * Safari, validates `Content-Range` when supplied, and rejects oversized or
+ * misaligned payloads before they reach the audio thread.
  */
 export const fetchBytesWithRange: FetchBytes = async (
   url,
@@ -58,6 +85,7 @@ export const fetchBytesWithRange: FetchBytes = async (
   signal,
 ) => {
   const response = await fetch(url, {
+    cache: "no-store",
     headers: { Range: `bytes=${startByte}-${endByteInclusive}` },
     ...(signal ? { signal } : {}),
   });
@@ -67,7 +95,44 @@ export const fetchBytesWithRange: FetchBytes = async (
   if (!response.ok) {
     throw new Error(`asset bytes failed (HTTP ${response.status})`);
   }
-  return response.arrayBuffer();
+  if (response.status !== 206) {
+    throw new Error(
+      `expected 206 Partial Content for range bytes=${startByte}-${endByteInclusive}, got HTTP ${response.status}`,
+    );
+  }
+  const maxBytes = endByteInclusive - startByte + 1;
+  const contentRange = response.headers.get("content-range");
+  let expectedBytes: number | null = null;
+  if (contentRange !== null) {
+    const match = CONTENT_RANGE_PATTERN.exec(contentRange.trim());
+    if (!match) {
+      throw new Error(`malformed Content-Range header: ${contentRange}`);
+    }
+    const respStart = Number(match[1]);
+    const respEnd = Number(match[2]);
+    if (
+      respStart !== startByte ||
+      respEnd < respStart ||
+      respEnd > endByteInclusive
+    ) {
+      throw new Error(
+        `unexpected Content-Range ${contentRange} for bytes=${startByte}-${endByteInclusive}`,
+      );
+    }
+    expectedBytes = respEnd - respStart + 1;
+  }
+  const buffer = await response.arrayBuffer();
+  if (expectedBytes !== null && buffer.byteLength !== expectedBytes) {
+    throw new Error(
+      `range body length ${buffer.byteLength} does not match Content-Range (${expectedBytes} bytes)`,
+    );
+  }
+  if (buffer.byteLength > maxBytes) {
+    throw new Error(
+      `range body length ${buffer.byteLength} exceeds requested ${maxBytes} bytes`,
+    );
+  }
+  return buffer;
 };
 
 export interface RangedPcmFetcherOptions {
@@ -77,8 +142,9 @@ export interface RangedPcmFetcherOptions {
 }
 
 /**
- * One source's ranged fetcher. `setGeneration` is the stale-audio
- * barrier; `attachShared` switches the destination to a SAB ring.
+ * One source's ranged fetcher. `setGeneration` is the stale-audio barrier and
+ * aborts any in-flight HTTP request for the superseded generation;
+ * `attachShared` switches the destination to a SAB ring.
  */
 export class RangedPcmFetcher {
   readonly url: string;
@@ -86,6 +152,7 @@ export class RangedPcmFetcher {
   readonly fetchBytes: FetchBytes;
   private ring: SharedRing | null = null;
   private generation = -1;
+  private abortController: AbortController | null = null;
 
   constructor({
     url,
@@ -111,7 +178,14 @@ export class RangedPcmFetcher {
     return this.ring;
   }
 
+  abort(): void {
+    this.abortController?.abort();
+    this.abortController = null;
+  }
+
   setGeneration(generation: number): void {
+    this.abortController?.abort();
+    this.abortController = new AbortController();
     this.generation = generation;
   }
 
@@ -137,9 +211,47 @@ export class RangedPcmFetcher {
       end,
       this.channelCount,
     );
-    const bytes = await this.fetchBytes(this.url, startByte, endByte);
-    if (generation !== this.generation) throw new StaleGenerationError();
+    if (!this.abortController) {
+      this.abortController = new AbortController();
+    }
+    const signal = this.abortController.signal;
+    let bytes: ArrayBuffer;
+    try {
+      bytes = await this.fetchBytes(this.url, startByte, endByte, signal);
+    } catch (error) {
+      if (
+        signal.aborted ||
+        generation !== this.generation ||
+        isAbortError(error)
+      ) {
+        throw new StaleGenerationError();
+      }
+      if (!isTransientRangeError(error)) {
+        throw error;
+      }
+      try {
+        bytes = await this.fetchBytes(this.url, startByte, endByte, signal);
+      } catch (retryError) {
+        if (
+          signal.aborted ||
+          generation !== this.generation ||
+          isAbortError(retryError)
+        ) {
+          throw new StaleGenerationError();
+        }
+        throw retryError;
+      }
+    }
+    if (signal.aborted || generation !== this.generation) {
+      throw new StaleGenerationError();
+    }
     const bytesPerFrame = BYTES_PER_SAMPLE * this.channelCount;
+    const maxBytes = Math.max(0, end - start) * bytesPerFrame;
+    if (bytes.byteLength > maxBytes) {
+      throw new RangeError(
+        `range response (${bytes.byteLength} bytes) exceeds requested ${maxBytes} bytes`,
+      );
+    }
     if (bytes.byteLength % bytesPerFrame !== 0) {
       throw new RangeError("range response is not a whole number of frames");
     }

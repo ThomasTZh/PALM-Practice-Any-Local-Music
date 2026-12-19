@@ -117,6 +117,10 @@ describe("LibraryPanel", () => {
 
     await screen.findByText("No recordings yet.");
     const input = screen.getByLabelText("Import recording");
+    expect(input.getAttribute("accept")).toContain(".ogg");
+    expect(input.getAttribute("accept")).toContain(".opus");
+    expect(input.getAttribute("accept")).toContain(".flac");
+    expect(input.getAttribute("accept")).toContain(".m4a");
     const file = new File([new Uint8Array([1, 2, 3])], "demo.wav", {
       type: "audio/wav",
     });

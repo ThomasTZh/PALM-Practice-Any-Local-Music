@@ -114,45 +114,148 @@ export function WaveformPane({
     onViewportChange,
   ]);
 
+  const viewportRef = useRef(viewport);
+  const durationSecondsRef = useRef(durationSeconds);
+  const widthPxRef = useRef(widthPx);
+  const onViewportChangeRef = useRef(onViewportChange);
+  const lastGestureScaleRef = useRef(1);
+  const lastWheelPinchAtRef = useRef(0);
+  viewportRef.current = viewport;
+  durationSecondsRef.current = durationSeconds;
+  widthPxRef.current = widthPx;
+  onViewportChangeRef.current = onViewportChange;
+
   useEffect(() => {
     const element = paneRef.current;
     if (element === null) {
       return;
     }
     const pane: HTMLDivElement = element;
+    function applyViewport(next: Viewport): void {
+      viewportRef.current = next;
+      onViewportChangeRef.current(next);
+    }
     function handleWheel(event: WheelEvent): void {
+      const currentViewport = viewportRef.current;
+      const currentDuration = durationSecondsRef.current;
+      const currentWidthPx = widthPxRef.current;
       const rect = pane.getBoundingClientRect();
-      const width = rect.width > 0 ? rect.width : widthPx;
+      const width = rect.width > 0 ? rect.width : currentWidthPx;
       if (event.ctrlKey || event.metaKey) {
         event.preventDefault();
+        if (event.deltaY === 0) {
+          return;
+        }
         const anchor = clamp(event.clientX - rect.left, 0, width);
-        const factor = event.deltaY < 0 ? 1.2 : 1 / 1.2;
-        onViewportChange(
-          zoomViewport(viewport, durationSeconds, widthPx, factor, anchor),
+        // Scale pinch/wheel zoom smoothly by deltaY so high-frequency MacBook
+        // trackpad pinch gestures (small fractional deltaY) do not runaway-zoom
+        // while discrete wheel detents (~100 px) still zoom ~1.2x.
+        const unitScale =
+          event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 120 : 1;
+        const scaledDelta = clamp(event.deltaY * unitScale, -120, 120);
+        const factor = Math.exp(-scaledDelta * 0.002);
+        applyViewport(
+          zoomViewport(
+            currentViewport,
+            currentDuration,
+            currentWidthPx,
+            factor,
+            anchor,
+          ),
         );
         return;
       }
       const horizontal = event.deltaX !== 0 ? event.deltaX : event.deltaY;
       if (Math.abs(horizontal) >= 1) {
         const next = scrollViewport(
-          viewport,
-          durationSeconds,
-          widthPx,
+          currentViewport,
+          currentDuration,
+          currentWidthPx,
           horizontal,
         );
         // At fit the timeline cannot scroll horizontally, so leave the wheel
         // to the page's vertical scroll container instead of trapping it.
-        if (next !== viewport) {
+        if (next !== currentViewport) {
           event.preventDefault();
-          onViewportChange(next);
+          applyViewport(next);
         }
       }
     }
-    element.addEventListener("wheel", handleWheel, { passive: false });
+    // On macOS Safari, trackpad pinch gestures emit proprietary WebKit
+    // gesturestart/gesturechange events in addition to (or instead of) wheel.
+    // Keep gesture state in refs so viewport updates never reset cumulative
+    // Safari scale or defeat wheel/gesture deduplication mid-pinch (F1).
+    function handleWheelWithStamp(event: WheelEvent): void {
+      if (event.ctrlKey || event.metaKey) {
+        lastWheelPinchAtRef.current = Date.now();
+      }
+      handleWheel(event);
+    }
+    function handleGestureStart(event: Event): void {
+      event.preventDefault();
+      const scale = Number((event as { scale?: unknown }).scale);
+      lastGestureScaleRef.current =
+        Number.isFinite(scale) && scale > 0 ? scale : 1;
+    }
+    function handleGestureChange(event: Event): void {
+      event.preventDefault();
+      const scale = Number((event as { scale?: unknown }).scale);
+      // If Safari also delivered a ctrl+wheel event for this pinch, avoid double-zooming.
+      if (Date.now() - lastWheelPinchAtRef.current < 60) {
+        if (Number.isFinite(scale) && scale > 0) {
+          lastGestureScaleRef.current = scale;
+        }
+        return;
+      }
+      const previousScale = lastGestureScaleRef.current;
+      if (!Number.isFinite(scale) || scale <= 0 || previousScale <= 0) {
+        return;
+      }
+      const ratio = clamp(scale / previousScale, 0.75, 1.35);
+      lastGestureScaleRef.current = scale;
+      if (Math.abs(ratio - 1) < 1e-4) {
+        return;
+      }
+      const currentViewport = viewportRef.current;
+      const currentDuration = durationSecondsRef.current;
+      const currentWidthPx = widthPxRef.current;
+      const rect = pane.getBoundingClientRect();
+      const width = rect.width > 0 ? rect.width : currentWidthPx;
+      const clientX = Number((event as { clientX?: unknown }).clientX);
+      const anchor = Number.isFinite(clientX)
+        ? clamp(clientX - rect.left, 0, width)
+        : width / 2;
+      applyViewport(
+        zoomViewport(
+          currentViewport,
+          currentDuration,
+          currentWidthPx,
+          ratio,
+          anchor,
+        ),
+      );
+    }
+    function handleGestureEnd(event: Event): void {
+      event.preventDefault();
+      lastGestureScaleRef.current = 1;
+    }
+    element.addEventListener("wheel", handleWheelWithStamp, { passive: false });
+    element.addEventListener("gesturestart", handleGestureStart, {
+      passive: false,
+    });
+    element.addEventListener("gesturechange", handleGestureChange, {
+      passive: false,
+    });
+    element.addEventListener("gestureend", handleGestureEnd, {
+      passive: false,
+    });
     return () => {
-      element.removeEventListener("wheel", handleWheel);
+      element.removeEventListener("wheel", handleWheelWithStamp);
+      element.removeEventListener("gesturestart", handleGestureStart);
+      element.removeEventListener("gesturechange", handleGestureChange);
+      element.removeEventListener("gestureend", handleGestureEnd);
     };
-  }, [viewport, durationSeconds, widthPx, onViewportChange]);
+  }, []);
 
   function timeAtClientX(event: MouseEvent<HTMLElement>): number {
     const element = event.currentTarget;

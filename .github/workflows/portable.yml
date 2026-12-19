@@ -30,8 +30,13 @@ jobs:
         run: |
           python -m pip install uv==0.12.0
           uv sync --frozen
-      - name: Native control tests
-        run: .venv/bin/python -m pytest -q tests/unit/test_control
+      - name: Native control, launcher, platform, and setup tests
+        run: |
+          .venv/bin/python -m pytest -q \
+            tests/unit/test_control \
+            tests/unit/test_launcher \
+            tests/unit/test_platform_support \
+            tests/unit/test_setup
       - name: Licence audit
         run: .venv/bin/python -m pytest -q tests/unit/test_licenses
       - name: Web tests and build
@@ -74,5 +79,20 @@ jobs:
         run: |
           python -m pip install uv==0.12.0
           uv sync --frozen
-      - name: Native control tests
-        run: .venv/bin/python -m pytest -q tests/unit/test_control
+      - name: Compile native macOS launcher
+        run: |
+          clang -arch arm64 -mmacosx-version-min=11.0 -O2 -Wall -Wextra -Werror \
+            -framework CoreFoundation \
+            packaging/macos/palm_launcher.c \
+            -o /tmp/palm-launcher-check
+          file /tmp/palm-launcher-check | grep -q "Mach-O 64-bit executable arm64"
+          rm -f /tmp/palm-launcher-check
+      - name: Native launcher, control, setup, and macOS RSS tests
+        run: |
+          .venv/bin/python -m pytest -q \
+            tests/unit/test_control \
+            tests/unit/test_launcher \
+            tests/unit/test_platform_support \
+            tests/unit/test_setup \
+            tests/unit/test_analysis_models/test_msst_worker_portability.py \
+            tests/integration/test_package_macos

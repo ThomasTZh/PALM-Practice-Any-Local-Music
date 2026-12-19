@@ -6,6 +6,7 @@ import {
   createStudioPlayer,
   studioPlayerOptionsFromProject,
 } from "./player/studio-player";
+import type { AudioContextLike } from "./player/transport";
 import type { AnalysisSnapshot } from "./state/analysis";
 import { createAnalysisJobClient } from "./state/analysisApi";
 import {
@@ -21,12 +22,30 @@ import "./styles.css";
 const api = createShellApi();
 const analysisClient = createAnalysisJobClient();
 
+// Reuse one AudioContext across project switches and post-separation stem
+// activation so Safari's autoplay unlock survives async runtime reloads (F5).
+let sharedAudioContext: AudioContextLike | null = null;
+function getSharedAudioContext(): AudioContextLike {
+  if (typeof AudioContext === "undefined") {
+    throw new Error("AudioContext is not available");
+  }
+  if (sharedAudioContext === null || sharedAudioContext.state === "closed") {
+    sharedAudioContext = new AudioContext({
+      latencyHint: "interactive",
+    }) as unknown as AudioContextLike;
+  }
+  return sharedAudioContext;
+}
+
 /** Real runtime: t9's engine mapped onto the shell's player/mixer/practice seams. */
 const transport = createShellTransport(
   (project: StudioProject, analysis: AnalysisSnapshot | null): StudioRuntime => {
     const options = studioPlayerOptionsFromProject(project, {
       frameCount: project.frames,
       channelCount: project.asset.channels,
+      transportOptions: {
+        contextFactory: getSharedAudioContext,
+      },
       ...(analysis !== null
         ? {
             grid: {

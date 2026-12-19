@@ -165,6 +165,20 @@
       ]
     },
     {
+      "id": "truststore",
+      "name": "truststore",
+      "version": "0.10.5",
+      "copyright": "Seth Michael Larson and contributors",
+      "license": "MIT",
+      "license_file": "licenses/third_party/licenses/MIT.txt",
+      "source_url": "https://github.com/sethmlarson/truststore",
+      "distribution": "bundled",
+      "component_type": "runtime",
+      "bundled_paths": [
+        "python"
+      ]
+    },
+    {
       "id": "react",
       "name": "React",
       "version": "19.3.0",

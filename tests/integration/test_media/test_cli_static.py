@@ -185,12 +185,23 @@ def test_in_process_app_serves_ui_from_configured_dist(tmp_path: Path) -> None:
     web_dir = tmp_path / "dist"
     web_dir.mkdir()
     (web_dir / "index.html").write_text("<html><body>marker</body></html>")
+    (web_dir / "app.js").write_text("console.log('ok');")
     app = create_app(Settings(data_dir=tmp_path / "data", web_dir=web_dir))
     with TestClient(app) as client:
         response = client.get("/")
         assert response.status_code == 200
         assert "marker" in response.text
-        assert client.get("/api/health").json()["status"] == "ok"
+        assert response.headers.get("cache-control") == "no-cache"
+        explicit = client.get("/index.html")
+        assert explicit.status_code == 200
+        assert explicit.headers.get("cache-control") == "no-cache"
+        asset = client.get("/app.js")
+        assert asset.status_code == 200
+        assert asset.headers.get("cache-control") != "no-cache"
+        health = client.get("/api/health").json()
+        assert health["status"] == "ok"
+        assert health["app_root"]
+        assert isinstance(health["build_id"], str) and len(health["build_id"]) == 16
 
 
 def test_service_modules_do_not_import_torch_demucs_or_the_analysis_package() -> None:

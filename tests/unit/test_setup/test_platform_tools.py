@@ -52,9 +52,9 @@ def test_all_platform_assets_are_pinned() -> None:
     expected = {
         ("windows", "sonic_annotator"),
         ("macos", "sonic_annotator"),
-        ("macos", "vamp_plugin_pack"),
     }
     assert set(PLATFORM_ASSETS) == expected
+    assert ("macos", "vamp_plugin_pack") not in PLATFORM_ASSETS
     for asset in PLATFORM_ASSETS.values():
         assert asset.url.startswith("https://github.com/")
         assert len(asset.sha256) == 64 and int(asset.sha256, 16) >= 0
@@ -165,59 +165,84 @@ def test_windows_tools_install_sonic_and_leave_analysis_blocked(
     assert not (runtime.tools_root / "vamp-plugins" / "qm-vamp-plugins.dll").exists()
 
 
-def test_macos_dmg_uses_hdiutil_and_pkgutil(
+def test_macos_source_vamp_reuses_prebuilt_bundled_tools(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    data = b"dmg"
-    monkeypatch.setitem(
-        PLATFORM_ASSETS, ("macos", "vamp_plugin_pack"), _asset("vamp_plugin_pack", "macos", data)
-    )
+    """Regression for F1: macOS source mode reuses prebuilt bundled-tools dylibs without DMG."""
     monkeypatch.setattr(tool_assets, "plugin_suffix", lambda: ".dylib")
     runtime = RuntimePaths.from_environment(
-        mode="packaged", app_root=tmp_path / "app", data_root=tmp_path / "data"
+        mode="source", app_root=tmp_path / "app", data_root=tmp_path / "data"
     )
-    runtime.app_root.mkdir()
-    commands: list[list[str]] = []
-
-    def runner(command: list[str]):
-        commands.append(command)
-        if command[0] == "hdiutil" and command[1] == "attach":
-            mount = Path(command[command.index("-mountpoint") + 1])
-            (mount / "Vamp.pkg").write_bytes(b"pkg")
-        elif command[0] == "pkgutil":
-            expanded = Path(command[-1])
-            expanded.mkdir(parents=True, exist_ok=True)
-            (expanded / "qm-vamp-plugins.dylib").write_bytes(b"dylib")
+    prebuilt = runtime.app_root / "storage" / "bundled-tools" / "macos" / "vamp-plugins"
+    prebuilt.mkdir(parents=True)
+    (prebuilt / "qm-vamp-plugins.dylib").write_bytes(b"qm")
+    (prebuilt / "nnls-chroma.dylib").write_bytes(b"nnls")
 
     target = install_vamp_plugin_pack(
         runtime,
         platform="macos",
-        downloader=lambda _asset, path: path.write_bytes(data),
-        runner=runner,
+        runner=lambda _cmd: (_ for _ in ()).throw(AssertionError("should not run build script")),
     )
-    assert (target / "qm-vamp-plugins.dylib").is_file()
-    assert commands[0][0] == "hdiutil"
-    assert any(command[0] == "pkgutil" for command in commands)
+    assert (target / "qm-vamp-plugins.dylib").read_bytes() == b"qm"
+    assert (target / "nnls-chroma.dylib").read_bytes() == b"nnls"
 
 
-def test_macos_dmg_without_plugins_fails_clearly(
+def test_macos_source_vamp_builds_via_helper_script(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    data = b"dmg"
-    monkeypatch.setitem(
-        PLATFORM_ASSETS, ("macos", "vamp_plugin_pack"), _asset("vamp_plugin_pack", "macos", data)
-    )
+    """Regression for F1: macOS source mode invokes build-macos-vamp.sh instead of broken Qt DMG."""
     monkeypatch.setattr(tool_assets, "plugin_suffix", lambda: ".dylib")
     runtime = RuntimePaths.from_environment(
-        mode="packaged", app_root=tmp_path / "app", data_root=tmp_path / "data"
+        mode="source", app_root=tmp_path / "app", data_root=tmp_path / "data"
     )
-    runtime.app_root.mkdir()
-    with pytest.raises(SetupInstallError, match="no plugin libraries"):
+    script = runtime.app_root / "packaging" / "bundled-tools" / "build-macos-vamp.sh"
+    script.parent.mkdir(parents=True)
+    script.write_text("#!/bin/sh\n", encoding="utf-8")
+    brew_prefix = tmp_path / "homebrew"
+    (brew_prefix / "include" / "boost").mkdir(parents=True)
+
+    commands: list[list[str]] = []
+
+    def runner(command: list[str]):
+        commands.append(command)
+        if command == ["brew", "--prefix"]:
+            return tool_assets.subprocess.CompletedProcess(command, 0, f"{brew_prefix}\n", "")
+        if command[:2] == ["/bin/sh", str(script)]:
+            out_plugins = Path(command[2]) / "vamp-plugins"
+            out_plugins.mkdir(parents=True)
+            (out_plugins / "qm-vamp-plugins.dylib").write_bytes(b"qm-built")
+            (out_plugins / "nnls-chroma.dylib").write_bytes(b"nnls-built")
+            return tool_assets.subprocess.CompletedProcess(command, 0, "ok\n", "")
+        raise AssertionError(f"unexpected command: {command}")
+
+    target = install_vamp_plugin_pack(
+        runtime,
+        platform="macos",
+        runner=runner,
+        which=lambda tool: f"/usr/bin/{tool}",
+    )
+    assert (target / "qm-vamp-plugins.dylib").read_bytes() == b"qm-built"
+    assert (target / "nnls-chroma.dylib").read_bytes() == b"nnls-built"
+    assert commands[0] == ["brew", "--prefix"]
+    assert commands[1][:2] == ["/bin/sh", str(script)]
+
+
+def test_macos_source_vamp_reports_missing_prerequisites(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for F1: missing Homebrew/Xcode tools fails fast with actionable instructions."""
+    monkeypatch.setattr(tool_assets, "plugin_suffix", lambda: ".dylib")
+    runtime = RuntimePaths.from_environment(
+        mode="source", app_root=tmp_path / "app", data_root=tmp_path / "data"
+    )
+    script = runtime.app_root / "packaging" / "bundled-tools" / "build-macos-vamp.sh"
+    script.parent.mkdir(parents=True)
+    script.write_text("#!/bin/sh\n", encoding="utf-8")
+    with pytest.raises(SetupInstallError, match="brew install boost"):
         install_vamp_plugin_pack(
             runtime,
             platform="macos",
-            downloader=lambda _asset, path: path.write_bytes(data),
-            runner=lambda _command: None,
+            which=lambda _tool: None,
         )
 
 
@@ -398,6 +423,7 @@ def test_windows_bundled_tools_resolve_from_app_payload(
     (app / "tools" / "ffmpeg" / "ffprobe.exe").write_bytes(b"MZ")
     (app / "tools" / "sonic-annotator" / "sonic-annotator.exe").write_bytes(b"MZ")
     (app / "tools" / "vamp-plugins" / "qm-vamp-plugins.dll").write_bytes(b"MZ")
+    (app / "tools" / "vamp-plugins" / "nnls-chroma.dll").write_bytes(b"MZ")
     (app / "tools" / "bundled-tools.json").write_text('{"ffmpeg":{"version":"9.0.2"}}')
     monkeypatch.setattr(platform_support, "WINDOWS", True)
     monkeypatch.setattr(tool_assets, "plugin_suffix", lambda: ".dll")
@@ -405,6 +431,46 @@ def test_windows_bundled_tools_resolve_from_app_payload(
     status = tools.tools_status(runtime)
     assert status["sonic_visualiser"]["installed"] is True
     assert status["vamp_plugin_pack"]["installed"] is True
+    assert status["vamp_plugin_pack"]["license"] == "GPL-2.0-or-later"
+    assert status["vamp_plugin_pack"]["name"] == "QM Vamp & NNLS-Chroma Plugins"
     media = media_tools.media_tools_status(runtime)
     assert media["ffmpeg"]["installed"] is True
     assert media["ffmpeg"]["version"] == "9.0.2"
+
+    # Missing nnls-chroma.dll must mark vamp_plugin_pack as not installed (M4).
+    (app / "tools" / "vamp-plugins" / "nnls-chroma.dll").unlink()
+    assert tools.tools_status(runtime)["vamp_plugin_pack"]["installed"] is False
+
+
+def test_msst_macos_environment_pins_psutil() -> None:
+    """Regression for F12: analysis/envs/msst-macos includes psutil==7.2.2 in lockfile."""
+    project, lock = _managed_environment_project("msst-macos")
+    assert "psutil==7.2.2" in project["project"]["dependencies"]
+    packages = {entry["name"]: entry for entry in lock["package"]}
+    assert packages["psutil"]["version"] == "7.2.2"
+
+
+def test_macos_disk_check_uses_important_available_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for M3: APFS purgeable space reported via CoreFoundation avoids false lockout."""
+    from types import SimpleNamespace
+
+    from basseparate.setup import checks
+
+    app = tmp_path / "app"
+    data = tmp_path / "data"
+    app.mkdir()
+    data.mkdir()
+    runtime = RuntimePaths.from_environment(mode="packaged", app_root=app, data_root=data)
+    monkeypatch.setattr(checks, "MACOS", True)
+    monkeypatch.setattr(checks, "WINDOWS", False)
+    monkeypatch.setattr(
+        checks.shutil,
+        "disk_usage",
+        lambda _p: SimpleNamespace(total=100 * 1024**3, used=98 * 1024**3, free=2 * 1024**3),
+    )
+    monkeypatch.setattr(checks, "_macos_important_available_bytes", lambda _p: 20 * 1024**3)
+    report = checks.system_checks(runtime)
+    assert report["disk"]["ok"] is True
+    assert "20480 MiB" in str(report["disk"]["detail"])

@@ -14,7 +14,7 @@ export interface AnalysisPanelProps {
   client: AnalysisJobClient;
   defaultBpb?: number;
   pollIntervalMs?: number;
-  onAnalyzed?: (snapshot: AnalysisSnapshot) => void;
+  onAnalyzed?: (snapshot: AnalysisSnapshot, projectId: string) => void;
   disabled?: boolean;
   setupHint?: string | null;
   onSetup?: () => void;
@@ -58,6 +58,8 @@ export function AnalysisPanel({
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
+  const projectIdRef = useRef(projectId);
+  projectIdRef.current = projectId;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -66,6 +68,15 @@ export function AnalysisPanel({
       abortRef.current?.abort();
     };
   }, []);
+
+  useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setJob(null);
+    setRunning(false);
+    setError(null);
+    setBpb(analysis?.bpb ?? defaultBpb);
+  }, [projectId, defaultBpb]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const analysisBpb = analysis?.bpb ?? null;
   useEffect(() => {
@@ -78,6 +89,7 @@ export function AnalysisPanel({
     if (running) {
       return;
     }
+    const originProjectId = projectId;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -85,28 +97,32 @@ export function AnalysisPanel({
     setError(null);
     setJob(null);
     try {
-      const finished = await runAnalysisJob(client, projectId, bpb, {
+      const finished = await runAnalysisJob(client, originProjectId, bpb, {
         pollIntervalMs,
         signal: controller.signal,
         onUpdate: (state) => {
-          if (mountedRef.current) {
+          if (mountedRef.current && projectIdRef.current === originProjectId) {
             setJob(state);
           }
         },
       });
-      if (!mountedRef.current) {
+      if (!mountedRef.current || projectIdRef.current !== originProjectId) {
         return;
       }
       setJob(finished);
       if (finished.snapshot !== null) {
-        onAnalyzed?.(finished.snapshot);
+        onAnalyzed?.(finished.snapshot, originProjectId);
       }
     } catch (failure) {
-      if (mountedRef.current && !isAbort(failure)) {
+      if (
+        mountedRef.current &&
+        projectIdRef.current === originProjectId &&
+        !isAbort(failure)
+      ) {
         setError(messageOf(failure));
       }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && projectIdRef.current === originProjectId) {
         setRunning(false);
       }
     }

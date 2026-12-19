@@ -215,4 +215,4 @@ def test_stem_set_payload_exposes_model_labels_and_cache_paths(tmp_path: Path) -
     assert payload["labels"] == ["bass", "drums", "guitar", "piano"]
     assert [entry["label"] for entry in payload["stems"]] == list(stem_set.labels)
     assert payload["stems"][0]["path"] == "stems/key/bass.f32"
-    assert payload["stems"][0]["url"] == "/api/projects/p1/stems/bass/pcm"
+    assert payload["stems"][0]["url"] == "/api/projects/p1/stems/bass/pcm?v=key"

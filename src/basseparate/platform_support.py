@@ -11,7 +11,9 @@ from __future__ import annotations
 import contextlib
 import importlib
 import os
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -263,11 +265,11 @@ def plugin_glob(stem: str = "*") -> str:
     return f"{stem}{plugin_suffix()}"
 
 
-def managed_media_binary(name: str) -> Path | None:
+def managed_media_binary(name: str, *, runtime: Any = None) -> Path | None:
     """The setup-managed FFmpeg/FFprobe under the runtime data root."""
     from basseparate.config import runtime_paths
 
-    active = runtime_paths()
+    active = runtime if runtime is not None else runtime_paths()
     suffix = ".exe" if WINDOWS else ""
     bundled = active.app_root / "tools" / "ffmpeg" / f"{name}{suffix}"
     if bundled.is_file():
@@ -276,24 +278,24 @@ def managed_media_binary(name: str) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
-def ffmpeg_binary(*, which: Any = None) -> str:
+def ffmpeg_binary(*, which: Any = None, runtime: Any = None) -> str:
     for key in ("PALM_FFMPEG", "BASSEPARATE_FFMPEG"):
         override = os.environ.get(key)
         if override:
             return override
-    managed = managed_media_binary("ffmpeg")
+    managed = managed_media_binary("ffmpeg", runtime=runtime)
     if managed is not None:
         return str(managed)
     find = which or shutil.which
     return find("ffmpeg") or "ffmpeg"
 
 
-def ffprobe_binary(*, which: Any = None) -> str:
+def ffprobe_binary(*, which: Any = None, runtime: Any = None) -> str:
     for key in ("PALM_FFPROBE", "BASSEPARATE_FFPROBE"):
         override = os.environ.get(key)
         if override:
             return override
-    managed = managed_media_binary("ffprobe")
+    managed = managed_media_binary("ffprobe", runtime=runtime)
     if managed is not None:
         return str(managed)
     find = which or shutil.which
@@ -314,6 +316,194 @@ def hidden_process_kwargs() -> dict[str, Any]:
     }
 
 
+def isolated_process_kwargs() -> dict[str, Any]:
+    """Subprocess kwargs placing POSIX children in their own session/process group."""
+    kwargs = hidden_process_kwargs()
+    if POSIX and not WINDOWS:
+        kwargs["start_new_session"] = True
+    return kwargs
+
+
+def terminate_subprocess_tree(
+    process: subprocess.Popen[Any],
+    *,
+    grace_seconds: float = 2.0,
+) -> None:
+    """Terminate a subprocess and its process group/children, then force-kill."""
+    if process.poll() is not None:
+        return
+    raw_pid = getattr(process, "pid", None)
+    pid = raw_pid if isinstance(raw_pid, int) and raw_pid > 1 else None
+    if POSIX:
+        pgid: int | None = None
+        if pid is not None:
+            with contextlib.suppress(OSError):
+                pgid = os.getpgid(pid)
+        if grace_seconds > 0:
+            if pgid is not None and pgid == pid:
+                with contextlib.suppress(OSError):
+                    os.killpg(pgid, signal.SIGTERM)
+            else:
+                with contextlib.suppress(OSError):
+                    process.terminate()
+            try:
+                process.wait(timeout=grace_seconds)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+        if pgid is not None and pgid == pid:
+            with contextlib.suppress(OSError):
+                os.killpg(pgid, signal.SIGKILL)
+        else:
+            with contextlib.suppress(OSError):
+                process.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            process.wait(timeout=2.0)
+        return
+
+    children: list[Any] = []
+    if pid is not None:
+        with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            children = psutil.Process(pid).children(recursive=True)
+    if grace_seconds > 0:
+        for child in children:
+            with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                child.terminate()
+        with contextlib.suppress(OSError):
+            process.terminate()
+        try:
+            process.wait(timeout=grace_seconds)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    for child in children:
+        with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            child.kill()
+    with contextlib.suppress(OSError):
+        process.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        process.wait(timeout=2.0)
+
+
+@contextlib.contextmanager
+def macos_sleep_guard(pid: int | None = None) -> Iterator[None]:
+    """Prevent macOS idle system sleep for the lifetime of a long job.
+
+    Spawns ``/usr/bin/caffeinate -i -w <pid>`` so the power assertion is tied
+    to ``pid`` (defaulting to the current process) and exits automatically if
+    the process dies unexpectedly. No-op outside macOS.
+    """
+    if not MACOS:
+        yield
+        return
+    target_pid = os.getpid() if pid is None else pid
+    caffeinate = Path("/usr/bin/caffeinate")
+    if target_pid <= 0 or not caffeinate.is_file():
+        yield
+        return
+    guard: subprocess.Popen[bytes] | None = None
+    try:
+        guard = subprocess.Popen(
+            [str(caffeinate), "-i", "-w", str(target_pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **isolated_process_kwargs(),
+        )
+    except OSError:
+        guard = None
+    try:
+        yield
+    finally:
+        if guard is not None:
+            if guard.poll() is None:
+                terminate_subprocess_tree(guard, grace_seconds=1.0)
+            else:
+                with contextlib.suppress(OSError):
+                    guard.wait(timeout=0.5)
+
+
+MACOS_QUARANTINE_HINT = (
+    " On macOS unsigned builds, Gatekeeper may have blocked a bundled binary; "
+    "run: xattr -dr com.apple.quarantine /Applications/PALM.app"
+)
+
+
+def macos_app_bundle_path(candidate: str | Path | None = None) -> Path | None:
+    """Return the enclosing .app bundle path for candidate or the active app_root."""
+    probe_paths: list[Path] = []
+    if candidate is not None:
+        probe_paths.append(Path(candidate))
+    else:
+        app_root = os.environ.get("PALM_APP_ROOT")
+        if app_root:
+            probe_paths.append(Path(app_root))
+    for path in probe_paths:
+        for parent in (path, *path.parents):
+            if parent.suffix == ".app" and parent.name:
+                return parent
+    if candidate is not None:
+        app_root = os.environ.get("PALM_APP_ROOT")
+        if app_root:
+            root_path = Path(app_root)
+            for parent in (root_path, *root_path.parents):
+                if parent.suffix == ".app" and parent.name:
+                    return parent
+    return None
+
+
+def _quarantine_hint_for(binary: str | Path | None) -> str:
+    bundle = macos_app_bundle_path(binary)
+    target = shlex.quote(str(bundle)) if bundle is not None else "/Applications/PALM.app"
+    return (
+        " On macOS unsigned builds, Gatekeeper may have blocked a bundled binary; "
+        f"run: xattr -dr com.apple.quarantine {target}"
+    )
+
+
+def _has_macos_quarantine(binary: Path) -> bool:
+    xattr = Path("/usr/bin/xattr")
+    if not binary.exists() or not xattr.is_file():
+        return False
+    try:
+        result = subprocess.run(
+            [str(xattr), "-p", "com.apple.quarantine", str(binary)],
+            capture_output=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def macos_quarantine_hint(
+    binary: str | Path | None = None,
+    *,
+    returncode: int | None = None,
+    detail: str = "",
+    permission_error: bool = False,
+) -> str:
+    """Return an actionable xattr hint when macOS Gatekeeper likely killed a tool."""
+    if not MACOS:
+        return ""
+    lowered = detail.lower()
+    if (
+        permission_error
+        or returncode in (-9, 137)
+        or "code signature" in lowered
+        or "quarantine" in lowered
+        or "library validation" in lowered
+        or "not valid for use in process" in lowered
+        or "developer cannot be verified" in lowered
+        or "unidentified developer" in lowered
+    ):
+        return _quarantine_hint_for(binary)
+    if binary is not None and _has_macos_quarantine(Path(binary)):
+        return _quarantine_hint_for(binary)
+    return ""
+
+
 def native_data_root(app_name: str = "palm") -> Path | None:
     """Platform-native per-user data directory, or None for platformdirs."""
     if WINDOWS:
@@ -327,6 +517,7 @@ def native_data_root(app_name: str = "palm") -> Path | None:
 __all__ = [
     "FileLock",
     "MACOS",
+    "MACOS_QUARANTINE_HINT",
     "POSIX",
     "WINDOWS",
     "PlatformError",
@@ -335,7 +526,11 @@ __all__ = [
     "file_lock",
     "fsync_directory",
     "hidden_process_kwargs",
+    "isolated_process_kwargs",
     "kill_process",
+    "macos_app_bundle_path",
+    "macos_quarantine_hint",
+    "macos_sleep_guard",
     "managed_media_binary",
     "native_data_root",
     "plugin_glob",
@@ -346,6 +541,7 @@ __all__ = [
     "python_executable",
     "signal_process",
     "terminate_process",
+    "terminate_subprocess_tree",
     "venv_python",
     "wait_process",
 ]
